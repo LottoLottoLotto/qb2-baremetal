@@ -2108,25 +2108,81 @@ static inline uint32_t far_kv_half_ring_addr(uint32_t scratch_dram_addr, uint32_
                 FENCE();
             }
 
-            float lmax = (chunk == 0u) ? meta.sinks[h] : -1.0e30f;
-            for (uint32_t j = 0u; j < nk; ++j) {
-                const float sc = dot_bf16_512_o2(qh, (const uint16_t *)(kv_local + j * 1024u)) * kAttnScale;
-                scores[j] = sc;
-                if (sc > lmax) {
-                    lmax = sc;
-                }
-            }
-
             const uint32_t slot_addr = DS_L1_SCRATCH_ADDR + chunk * kPartStride;
             auto *part = (AttnChunkPartial *)slot_addr;
-            float lsum = (chunk == 0u) ? ds_math::fast_exp(meta.sinks[h] - lmax) : 0.0f;
-            for (uint32_t d = 0u; d < 512u; ++d) {
-                part->o[d] = 0.0f;
-            }
-            for (uint32_t j = 0u; j < nk; ++j) {
-                const float pk = ds_math::fast_exp(scores[j] - lmax);
-                lsum += pk;
-                axpy_bf16_512_o2(part->o, pk, (const uint16_t *)(kv_local + j * 1024u));
+            float lmax = (chunk == 0u) ? meta.sinks[h] : -1.0e30f;
+            float lsum = 0.0f;
+            if (nk >= 16u && nk <= 512u) {
+                // Stage-6C: Dual-RISC parallel B=1 attention! BRISC computes [0, kmid), NCRISC computes [kmid, nk).
+                constexpr uint32_t kNcPartialAddr = DS_L1_OUT_RING_ADDR + 0x3000u;
+                const uint32_t kmid = nk >> 1;
+                volatile DsAttnHalfDesc &ad = *(volatile DsAttnHalfDesc *)DS_L1_HC4_DESC_ADDR;
+                ad.qh_l1_addr = uint32_t((uintptr_t)qh);
+                ad.kv_swa_base_addr = kv_local;
+                ad.kv_far_base_addr = kv_local;
+                ad.scores_l1_addr = DS_L1_SCRATCH_ADDR + 0x3400u;
+                ad.out_partial_l1_addr = kNcPartialAddr;
+                ad.swa_r0 = kmid;
+                ad.swa_r1 = nk;
+                ad.far_r0 = 0u;
+                ad.far_r1 = 0u;
+                FENCE();
+                volatile DsWorkerMailbox &wm = wmb();
+                const uint32_t seq = ++g_worker_seq;
+                wm.cmd = DS_WCMD_ATTN_HALF;
+                FENCE();
+                wm.go = seq;
+                FENCE();
+
+                for (uint32_t j = 0u; j < kmid; ++j) {
+                    const float sc = dot_bf16_512_o2(qh, (const uint16_t *)(kv_local + j * 1024u)) * kAttnScale;
+                    scores[j] = sc;
+                    if (sc > lmax) {
+                        lmax = sc;
+                    }
+                }
+                lsum = (chunk == 0u) ? ds_math::fast_exp(meta.sinks[h] - lmax) : 0.0f;
+                for (uint32_t d = 0u; d < 512u; ++d) {
+                    part->o[d] = 0.0f;
+                }
+                for (uint32_t j = 0u; j < kmid; ++j) {
+                    const float pk = ds_math::fast_exp(scores[j] - lmax);
+                    lsum += pk;
+                    axpy_bf16_512_o2(part->o, pk, (const uint16_t *)(kv_local + j * 1024u));
+                }
+
+                for (uint32_t r = 1u; r <= 4u; ++r) {
+                    while (wm.done[r] != seq) {
+                        FENCE();
+                    }
+                }
+                FENCE();
+                const auto *nc_p = (const DsAttnChunkPartial *)kNcPartialAddr;
+                const float gmax = (nc_p->lmax > lmax) ? nc_p->lmax : lmax;
+                const float w_br = ds_math::fast_exp(lmax - gmax);
+                const float w_nc = ds_math::fast_exp(nc_p->lmax - gmax);
+                for (uint32_t d = 0u; d < 512u; ++d) {
+                    part->o[d] = w_br * part->o[d] + w_nc * nc_p->o[d];
+                }
+                lmax = gmax;
+                lsum = w_br * lsum + w_nc * nc_p->lsum;
+            } else {
+                for (uint32_t j = 0u; j < nk; ++j) {
+                    const float sc = dot_bf16_512_o2(qh, (const uint16_t *)(kv_local + j * 1024u)) * kAttnScale;
+                    scores[j] = sc;
+                    if (sc > lmax) {
+                        lmax = sc;
+                    }
+                }
+                lsum = (chunk == 0u) ? ds_math::fast_exp(meta.sinks[h] - lmax) : 0.0f;
+                for (uint32_t d = 0u; d < 512u; ++d) {
+                    part->o[d] = 0.0f;
+                }
+                for (uint32_t j = 0u; j < nk; ++j) {
+                    const float pk = ds_math::fast_exp(scores[j] - lmax);
+                    lsum += pk;
+                    axpy_bf16_512_o2(part->o, pk, (const uint16_t *)(kv_local + j * 1024u));
+                }
             }
 
             if (cph == 1u) {

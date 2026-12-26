@@ -183,6 +183,7 @@
 #define DS_WCMD_MXFP4_UNPACK_MATMUL 3u // 182-cycle MXFP4 SFPU unpack + Tensix FPU MVMUL
 #define DS_WCMD_BFP8_MVMUL          4u // Proven 5-RISC lockstep BFP8 MVMUL (B=1, chunk_tiles=128 or 4)
 #define DS_WCMD_MXFP4_EXPAND        5u // 5-RISC 8,704 B MXFP4 page -> 16 x 1,088 B BFP8 4-face chunks
+#define DS_WCMD_ATTN_HALF           6u // Stage-6C: Dual-RISC (NCRISC) second half of MLA attention KV range
 
 // Layer flags in DsLayerDesc::flags
 #define DS_LAYER_FLAG_HAS_FAR_SRC   (1u << 0) // Source layer (2, 8, 14, 20)
@@ -399,6 +400,31 @@ struct alignas(64) DsHc4OpDesc {
     uint32_t _pad[4];
 };
 static_assert(sizeof(DsHc4OpDesc) <= 256u, "DsHc4OpDesc exceeds 256 B");
+
+// Shared online-softmax partial output (2,064 B, 16B aligned) for Split-KV & Dual-RISC attention.
+struct alignas(16) DsAttnChunkPartial {
+    float lmax;
+    float lsum;
+    uint32_t valid;
+    uint32_t _pad;
+    float o[DS_HEAD_DIM];
+};
+static_assert(sizeof(DsAttnChunkPartial) == 2064u, "DsAttnChunkPartial must be 2064 B");
+
+// Descriptor for DS_WCMD_ATTN_HALF at DS_L1_HC4_DESC_ADDR (256 B, idle during attention).
+struct alignas(64) DsAttnHalfDesc {
+    uint32_t qh_l1_addr;          // finalized BF16-rounded + RoPE'd qh[512] FP32 in L1
+    uint32_t kv_swa_base_addr;    // L1 base address of SWA KV rows (1024 B/row)
+    uint32_t kv_far_base_addr;    // L1 base address of Far KV rows (1024 B/row)
+    uint32_t scores_l1_addr;      // L1 FP32 scores scratch (disjoint from BRISC)
+    uint32_t out_partial_l1_addr; // L1 DsAttnChunkPartial output (e.g. DS_L1_OUT_RING_ADDR + 0x3000u)
+    uint32_t swa_r0;              // first SWA row index (relative to kv_swa_base_addr)
+    uint32_t swa_r1;              // end SWA row index (exclusive)
+    uint32_t far_r0;              // first Far row index (relative to kv_far_base_addr)
+    uint32_t far_r1;              // end Far row index (exclusive)
+    uint32_t _pad[7];
+};
+static_assert(sizeof(DsAttnHalfDesc) <= 256u, "DsAttnHalfDesc exceeds 256 B");
 
 // Descriptor for DS_WCMD_MXFP4_UNPACK_MATMUL at DS_L1_MXFP4_DESC_ADDR (256 B).
 struct alignas(64) DsMxfp4OpDesc {

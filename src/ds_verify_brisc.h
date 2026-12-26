@@ -144,6 +144,41 @@ constexpr uint32_t kDspHNormUntiledSave = DS_L1_Y_ADDR + 0x1C000u; // 60 KiB sav
     }
 }
 
+using VfyAttnChunkPartial = DsAttnChunkPartial;
+
+static inline uint32_t attn_kick_ncrisc_half(const float *qh, const uint8_t *kv_swa_base, const uint8_t *kv_far_base,
+                                             float *scores, uint32_t out_partial_l1_addr, uint32_t swa_r0,
+                                             uint32_t swa_r1, uint32_t far_r0, uint32_t far_r1) {
+    volatile DsAttnHalfDesc &ad = *(volatile DsAttnHalfDesc *)DS_L1_HC4_DESC_ADDR;
+    ad.qh_l1_addr = uint32_t((uintptr_t)qh);
+    ad.kv_swa_base_addr = uint32_t((uintptr_t)kv_swa_base);
+    ad.kv_far_base_addr = uint32_t((uintptr_t)kv_far_base);
+    ad.scores_l1_addr = uint32_t((uintptr_t)scores) + 0x0400u;
+    ad.out_partial_l1_addr = out_partial_l1_addr;
+    ad.swa_r0 = swa_r0;
+    ad.swa_r1 = swa_r1;
+    ad.far_r0 = far_r0;
+    ad.far_r1 = far_r1;
+    FENCE();
+    volatile DsWorkerMailbox &m = wmb();
+    const uint32_t seq = ++g_worker_seq;
+    m.cmd = DS_WCMD_ATTN_HALF;
+    FENCE();
+    m.go = seq;
+    FENCE();
+    return seq;
+}
+
+static inline void attn_wait_ncrisc_half(uint32_t seq) {
+    volatile DsWorkerMailbox &m = wmb();
+    for (uint32_t r = 1u; r <= 4u; ++r) {
+        while (m.done[r] != seq) {
+            FENCE();
+        }
+    }
+    FENCE();
+}
+
 [[gnu::noinline, gnu::optimize("O2")]] static void attn_head_compute_o2(float *qh, const uint8_t *kv_swa_base,
                                                                          uint32_t n_swa, const uint8_t *kv_far_base,
                                                                          uint32_t n_far, float sink, const float *cs64,
@@ -154,35 +189,90 @@ constexpr uint32_t kDspHNormUntiledSave = DS_L1_Y_ADDR + 0x1C000u; // 60 KiB sav
     }
     apply_rope_64(qh + 448u, cs64, cs64 + 32u, false);
 
-    float lmax = sink;
-    for (uint32_t j = 0u; j < n_swa; ++j) {
-        const float sc = dot_bf16_512_o2(qh, (const uint16_t *)(kv_swa_base + j * 1024u)) * kAttnScale;
-        scores[j] = sc;
-        if (sc > lmax) lmax = sc;
-    }
-    for (uint32_t j = 0u; j < n_far; ++j) {
-        const float sc = dot_bf16_512_o2(qh, (const uint16_t *)(kv_far_base + j * 1024u)) * kAttnScale;
-        scores[n_swa + j] = sc;
-        if (sc > lmax) lmax = sc;
-    }
+    const uint32_t n_kv = n_swa + n_far;
+    if (n_kv >= 16u) {
+        // Stage-6C: Dual-RISC parallel attention! BRISC computes [0, kmid), NCRISC computes [kmid, n_kv).
+        constexpr uint32_t kNcPartialAddr = DS_L1_OUT_RING_ADDR + 0x3000u;
+        const uint32_t kmid = n_kv >> 1;
+        const uint32_t br_swa_b = (kmid < n_swa) ? kmid : n_swa;
+        const uint32_t br_far_b = (kmid > n_swa) ? (kmid - n_swa) : 0u;
+        const uint32_t nc_swa_a = br_swa_b;
+        const uint32_t nc_swa_b = n_swa;
+        const uint32_t nc_far_a = br_far_b;
+        const uint32_t nc_far_b = n_far;
 
-    float lsum = ds_math::fast_exp(sink - lmax);
-    for (uint32_t d = 0u; d < DS_HEAD_DIM; ++d) {
-        oh[d] = 0.0f;
-    }
-    for (uint32_t j = 0u; j < n_swa; ++j) {
-        const float pk = ds_math::fast_exp(scores[j] - lmax);
-        lsum += pk;
-        axpy_bf16_512_o2(oh, pk, (const uint16_t *)(kv_swa_base + j * 1024u));
-    }
-    for (uint32_t j = 0u; j < n_far; ++j) {
-        const float pk = ds_math::fast_exp(scores[n_swa + j] - lmax);
-        lsum += pk;
-        axpy_bf16_512_o2(oh, pk, (const uint16_t *)(kv_far_base + j * 1024u));
-    }
-    const float inv = ds_math::fast_rcp(lsum);
-    for (uint32_t d = 0u; d < DS_HEAD_DIM; ++d) {
-        oh[d] *= inv;
+        const uint32_t seq = attn_kick_ncrisc_half(qh, kv_swa_base, kv_far_base, scores, kNcPartialAddr,
+                                                   nc_swa_a, nc_swa_b, nc_far_a, nc_far_b);
+
+        float lmax = sink;
+        for (uint32_t j = 0u; j < br_swa_b; ++j) {
+            const float sc = dot_bf16_512_o2(qh, (const uint16_t *)(kv_swa_base + j * 1024u)) * kAttnScale;
+            scores[j] = sc;
+            if (sc > lmax) lmax = sc;
+        }
+        for (uint32_t j = 0u; j < br_far_b; ++j) {
+            const float sc = dot_bf16_512_o2(qh, (const uint16_t *)(kv_far_base + j * 1024u)) * kAttnScale;
+            scores[br_swa_b + j] = sc;
+            if (sc > lmax) lmax = sc;
+        }
+
+        float lsum = ds_math::fast_exp(sink - lmax);
+        for (uint32_t d = 0u; d < DS_HEAD_DIM; ++d) {
+            oh[d] = 0.0f;
+        }
+        for (uint32_t j = 0u; j < br_swa_b; ++j) {
+            const float pk = ds_math::fast_exp(scores[j] - lmax);
+            lsum += pk;
+            axpy_bf16_512_o2(oh, pk, (const uint16_t *)(kv_swa_base + j * 1024u));
+        }
+        for (uint32_t j = 0u; j < br_far_b; ++j) {
+            const float pk = ds_math::fast_exp(scores[br_swa_b + j] - lmax);
+            lsum += pk;
+            axpy_bf16_512_o2(oh, pk, (const uint16_t *)(kv_far_base + j * 1024u));
+        }
+
+        attn_wait_ncrisc_half(seq);
+        const auto *nc_p = (const DsAttnChunkPartial *)kNcPartialAddr;
+        const float gmax = (nc_p->lmax > lmax) ? nc_p->lmax : lmax;
+        const float w_br = ds_math::fast_exp(lmax - gmax);
+        const float w_nc = ds_math::fast_exp(nc_p->lmax - gmax);
+        const float inv = ds_math::fast_rcp(w_br * lsum + w_nc * nc_p->lsum);
+        const float s_br = w_br * inv;
+        const float s_nc = w_nc * inv;
+        for (uint32_t d = 0u; d < DS_HEAD_DIM; ++d) {
+            oh[d] = s_br * oh[d] + s_nc * nc_p->o[d];
+        }
+    } else {
+        float lmax = sink;
+        for (uint32_t j = 0u; j < n_swa; ++j) {
+            const float sc = dot_bf16_512_o2(qh, (const uint16_t *)(kv_swa_base + j * 1024u)) * kAttnScale;
+            scores[j] = sc;
+            if (sc > lmax) lmax = sc;
+        }
+        for (uint32_t j = 0u; j < n_far; ++j) {
+            const float sc = dot_bf16_512_o2(qh, (const uint16_t *)(kv_far_base + j * 1024u)) * kAttnScale;
+            scores[n_swa + j] = sc;
+            if (sc > lmax) lmax = sc;
+        }
+
+        float lsum = ds_math::fast_exp(sink - lmax);
+        for (uint32_t d = 0u; d < DS_HEAD_DIM; ++d) {
+            oh[d] = 0.0f;
+        }
+        for (uint32_t j = 0u; j < n_swa; ++j) {
+            const float pk = ds_math::fast_exp(scores[j] - lmax);
+            lsum += pk;
+            axpy_bf16_512_o2(oh, pk, (const uint16_t *)(kv_swa_base + j * 1024u));
+        }
+        for (uint32_t j = 0u; j < n_far; ++j) {
+            const float pk = ds_math::fast_exp(scores[n_swa + j] - lmax);
+            lsum += pk;
+            axpy_bf16_512_o2(oh, pk, (const uint16_t *)(kv_far_base + j * 1024u));
+        }
+        const float inv = ds_math::fast_rcp(lsum);
+        for (uint32_t d = 0u; d < DS_HEAD_DIM; ++d) {
+            oh[d] *= inv;
+        }
     }
     apply_rope_64(oh + 448u, cs64, cs64 + 32u, true);
     auto *o32 = (uint32_t *)o_stg;
@@ -190,15 +280,6 @@ constexpr uint32_t kDspHNormUntiledSave = DS_L1_Y_ADDR + 0x1C000u; // 60 KiB sav
         o32[d >> 1] = uint32_t(ds_math::f32_to_bf16(oh[d])) | (uint32_t(ds_math::f32_to_bf16(oh[d + 1u])) << 16);
     }
 }
-
-struct alignas(16) VfyAttnChunkPartial {
-    float lmax;
-    float lsum;
-    uint32_t valid;
-    uint32_t _pad;
-    float o[DS_HEAD_DIM];
-};
-static_assert(sizeof(VfyAttnChunkPartial) == 2064u, "VfyAttnChunkPartial must be 2064 B");
 
 [[gnu::noinline, gnu::optimize("O2")]] static void attn_head_chunk_o2(
     float *qh, const uint8_t *kv_swa_base, uint32_t n_swa, const uint8_t *kv_far_base,
@@ -209,6 +290,68 @@ static_assert(sizeof(VfyAttnChunkPartial) == 2064u, "VfyAttnChunkPartial must be
         qh[d] = ds_math::bf16_to_f32(ds_math::f32_to_bf16(qh[d]));
     }
     apply_rope_64(qh + 448u, cs64, cs64 + 32u, false);
+
+    const uint32_t nk_total = (k1 > k0) ? (k1 - k0) : 0u;
+    if (nk_total >= 16u) {
+        // Stage-6C: Dual-RISC Split-KV! BRISC computes [k0, kmid), NCRISC computes [kmid, k1).
+        constexpr uint32_t kNcPartialAddr = DS_L1_OUT_RING_ADDR + 0x3000u;
+        const uint32_t kmid = k0 + (nk_total >> 1);
+        const uint32_t br_swa_a = (k0 < n_swa) ? k0 : n_swa;
+        const uint32_t br_swa_b = (kmid < n_swa) ? kmid : n_swa;
+        const uint32_t br_far_a = (k0 > n_swa) ? (k0 - n_swa) : 0u;
+        const uint32_t br_far_b = (kmid > n_swa) ? (kmid - n_swa) : 0u;
+        const uint32_t br_nk_swa = br_swa_b - br_swa_a;
+        const uint32_t br_nk_far = br_far_b - br_far_a;
+
+        const uint32_t nc_swa_a = (kmid < n_swa) ? kmid : n_swa;
+        const uint32_t nc_swa_b = (k1 < n_swa) ? k1 : n_swa;
+        const uint32_t nc_far_a = (kmid > n_swa) ? (kmid - n_swa) : 0u;
+        const uint32_t nc_far_b = (k1 > n_swa) ? (k1 - n_swa) : 0u;
+
+        const uint32_t seq = attn_kick_ncrisc_half(qh, kv_swa_base, kv_far_base, scores, kNcPartialAddr,
+                                                   nc_swa_a, nc_swa_b, nc_far_a, nc_far_b);
+
+        float lmax = has_sink ? sink : -1.0e30f;
+        for (uint32_t j = 0u; j < br_nk_swa; ++j) {
+            const float sc = dot_bf16_512_o2(qh, (const uint16_t *)(kv_swa_base + (br_swa_a + j) * 1024u)) * kAttnScale;
+            scores[j] = sc;
+            if (sc > lmax) lmax = sc;
+        }
+        for (uint32_t j = 0u; j < br_nk_far; ++j) {
+            const float sc = dot_bf16_512_o2(qh, (const uint16_t *)(kv_far_base + (br_far_a + j) * 1024u)) * kAttnScale;
+            scores[br_nk_swa + j] = sc;
+            if (sc > lmax) lmax = sc;
+        }
+
+        float lsum = has_sink ? ds_math::fast_exp(sink - lmax) : 0.0f;
+        for (uint32_t d = 0u; d < DS_HEAD_DIM; ++d) {
+            part->o[d] = 0.0f;
+        }
+        for (uint32_t j = 0u; j < br_nk_swa; ++j) {
+            const float pk = ds_math::fast_exp(scores[j] - lmax);
+            lsum += pk;
+            axpy_bf16_512_o2(part->o, pk, (const uint16_t *)(kv_swa_base + (br_swa_a + j) * 1024u));
+        }
+        for (uint32_t j = 0u; j < br_nk_far; ++j) {
+            const float pk = ds_math::fast_exp(scores[br_nk_swa + j] - lmax);
+            lsum += pk;
+            axpy_bf16_512_o2(part->o, pk, (const uint16_t *)(kv_far_base + (br_far_a + j) * 1024u));
+        }
+
+        attn_wait_ncrisc_half(seq);
+        const auto *nc_p = (const DsAttnChunkPartial *)kNcPartialAddr;
+        const float gmax = (nc_p->lmax > lmax) ? nc_p->lmax : lmax;
+        const float w_br = ds_math::fast_exp(lmax - gmax);
+        const float w_nc = ds_math::fast_exp(nc_p->lmax - gmax);
+        for (uint32_t d = 0u; d < DS_HEAD_DIM; ++d) {
+            part->o[d] = w_br * part->o[d] + w_nc * nc_p->o[d];
+        }
+        part->lmax = gmax;
+        part->lsum = w_br * lsum + w_nc * nc_p->lsum;
+        part->valid = 1u;
+        part->_pad = 0u;
+        return;
+    }
 
     const uint32_t swa_a = (k0 < n_swa) ? k0 : n_swa;
     const uint32_t swa_b = (k1 < n_swa) ? k1 : n_swa;

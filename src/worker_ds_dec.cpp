@@ -29,6 +29,10 @@ static inline volatile DsHc4OpDesc &hc4_desc() {
     return *(volatile DsHc4OpDesc *)DS_L1_HC4_DESC_ADDR;
 }
 
+static inline volatile DsAttnHalfDesc &attn_half_desc() {
+    return *(volatile DsAttnHalfDesc *)DS_L1_HC4_DESC_ADDR;
+}
+
 static inline volatile DsMxfp4OpDesc &mx_desc() {
     return *(volatile DsMxfp4OpDesc *)DS_L1_MXFP4_DESC_ADDR;
 }
@@ -358,6 +362,103 @@ static void run_mxfp4_expand_ncrisc() {
         m.out_ready = p + 1u;
         FENCE();
     }
+}
+
+// ============================================================================
+// Primitive 6 (NCRISC): Stage-6C Dual-RISC MLA Attention Second Half
+//   Executes [kmid, k1) on NCRISC simultaneously while BRISC executes [k0, kmid).
+//   Bit-identical paired-uint32_t 8x unrolled dot_bf16_512 + fast_exp + axpy_bf16_512.
+// ============================================================================
+[[gnu::noinline, gnu::optimize("O2")]] static float dot_bf16_512_nc_o2(const float *qh, const uint16_t *kvk) {
+    const auto *kv32 = (const uint32_t *)kvk;
+    constexpr uint32_t kHiMask = 0xFFFF0000u;
+    float d0 = 0.0f;
+    float d1 = 0.0f;
+    float d2 = 0.0f;
+    float d3 = 0.0f;
+    for (uint32_t d = 0u; d < 512u; d += 8u) {
+        const uint32_t p0 = kv32[(d >> 1) + 0u];
+        const uint32_t p1 = kv32[(d >> 1) + 1u];
+        const uint32_t p2 = kv32[(d >> 1) + 2u];
+        const uint32_t p3 = kv32[(d >> 1) + 3u];
+        d0 += qh[d + 0u] * ds_math::u2f(p0 << 16);
+        d1 += qh[d + 1u] * ds_math::u2f(p0 & kHiMask);
+        d2 += qh[d + 2u] * ds_math::u2f(p1 << 16);
+        d3 += qh[d + 3u] * ds_math::u2f(p1 & kHiMask);
+        d0 += qh[d + 4u] * ds_math::u2f(p2 << 16);
+        d1 += qh[d + 5u] * ds_math::u2f(p2 & kHiMask);
+        d2 += qh[d + 6u] * ds_math::u2f(p3 << 16);
+        d3 += qh[d + 7u] * ds_math::u2f(p3 & kHiMask);
+    }
+    return (d0 + d1) + (d2 + d3);
+}
+
+[[gnu::noinline, gnu::optimize("O2")]] static void axpy_bf16_512_nc_o2(float *o_h, float pk, const uint16_t *kvk) {
+    const auto *kv32 = (const uint32_t *)kvk;
+    constexpr uint32_t kHiMask = 0xFFFF0000u;
+    for (uint32_t d = 0u; d < 512u; d += 8u) {
+        const uint32_t p0 = kv32[(d >> 1) + 0u];
+        const uint32_t p1 = kv32[(d >> 1) + 1u];
+        const uint32_t p2 = kv32[(d >> 1) + 2u];
+        const uint32_t p3 = kv32[(d >> 1) + 3u];
+        o_h[d + 0u] += pk * ds_math::u2f(p0 << 16);
+        o_h[d + 1u] += pk * ds_math::u2f(p0 & kHiMask);
+        o_h[d + 2u] += pk * ds_math::u2f(p1 << 16);
+        o_h[d + 3u] += pk * ds_math::u2f(p1 & kHiMask);
+        o_h[d + 4u] += pk * ds_math::u2f(p2 << 16);
+        o_h[d + 5u] += pk * ds_math::u2f(p2 & kHiMask);
+        o_h[d + 6u] += pk * ds_math::u2f(p3 << 16);
+        o_h[d + 7u] += pk * ds_math::u2f(p3 & kHiMask);
+    }
+}
+
+[[gnu::noinline, gnu::optimize("O2,no-tree-loop-distribute-patterns")]] static void run_attn_half_ncrisc() {
+    const volatile DsAttnHalfDesc &ad = attn_half_desc();
+    const auto *qh = (const float *)ad.qh_l1_addr;
+    const auto *kv_swa = (const uint8_t *)ad.kv_swa_base_addr;
+    const auto *kv_far = (const uint8_t *)ad.kv_far_base_addr;
+    auto *scores = (float *)ad.scores_l1_addr;
+    auto *part = (DsAttnChunkPartial *)ad.out_partial_l1_addr;
+    const uint32_t swa_a = ad.swa_r0;
+    const uint32_t swa_b = ad.swa_r1;
+    const uint32_t far_a = ad.far_r0;
+    const uint32_t far_b = ad.far_r1;
+    const uint32_t nk_swa = swa_b - swa_a;
+    const uint32_t nk_far = far_b - far_a;
+    const uint32_t nk = nk_swa + nk_far;
+
+    constexpr float kAttnScale = 0.04419417382415922f; // 512^-0.5
+    float lmax = -1.0e30f;
+    for (uint32_t j = 0u; j < nk_swa; ++j) {
+        const float sc = dot_bf16_512_nc_o2(qh, (const uint16_t *)(kv_swa + (swa_a + j) * 1024u)) * kAttnScale;
+        scores[j] = sc;
+        if (sc > lmax) lmax = sc;
+    }
+    for (uint32_t j = 0u; j < nk_far; ++j) {
+        const float sc = dot_bf16_512_nc_o2(qh, (const uint16_t *)(kv_far + (far_a + j) * 1024u)) * kAttnScale;
+        scores[nk_swa + j] = sc;
+        if (sc > lmax) lmax = sc;
+    }
+
+    float lsum = 0.0f;
+    for (uint32_t d = 0u; d < DS_HEAD_DIM; ++d) {
+        part->o[d] = 0.0f;
+    }
+    for (uint32_t j = 0u; j < nk_swa; ++j) {
+        const float pk = ds_math::fast_exp(scores[j] - lmax);
+        lsum += pk;
+        axpy_bf16_512_nc_o2(part->o, pk, (const uint16_t *)(kv_swa + (swa_a + j) * 1024u));
+    }
+    for (uint32_t j = 0u; j < nk_far; ++j) {
+        const float pk = ds_math::fast_exp(scores[nk_swa + j] - lmax);
+        lsum += pk;
+        axpy_bf16_512_nc_o2(part->o, pk, (const uint16_t *)(kv_far + (far_a + j) * 1024u));
+    }
+    part->lmax = lmax;
+    part->lsum = lsum;
+    part->valid = (nk > 0u) ? 1u : 0u;
+    part->_pad = 0u;
+    FENCE();
 }
 
 #elif DS_WORKER_RISC == DS_RISC_TRISC0
@@ -1005,6 +1106,10 @@ extern "C" [[gnu::optimize("Os")]] void worker_5r_main() {
             run_mxfp4_expand_trisc1();
 #elif DS_WORKER_RISC == DS_RISC_TRISC2
             run_mxfp4_expand_trisc2();
+#endif
+        } else if (m.cmd == DS_WCMD_ATTN_HALF) {
+#if DS_WORKER_RISC == DS_RISC_NCRISC
+            run_attn_half_ncrisc();
 #endif
         }
         FENCE();
