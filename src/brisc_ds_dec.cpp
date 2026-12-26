@@ -1249,6 +1249,12 @@ static inline void noc_drain_all() {
     }
 }
 
+[[gnu::noinline, gnu::optimize("O2")]] static void add_f32_o2(float *dst, const float *src, uint32_t n) {
+    for (uint32_t i = 0u; i < n; ++i) {
+        dst[i] += src[i];
+    }
+}
+
 [[gnu::noinline, gnu::optimize("O2")]] static void accum_6experts_o2(float *acc, const float *scratch_base) {
     const float *p0 = scratch_base + 0u * DS_DIM;
     const float *p1 = scratch_base + 1u * DS_DIM;
@@ -2408,14 +2414,17 @@ static inline uint32_t far_kv_half_ring_addr(uint32_t scratch_dram_addr, uint32_
         }
 
         // 7. Wait for host slots_ready_seq == router_seq and mcast slot_addrs + router_weights (H_NORM already on all cores!)
+        uint32_t target_seq = 0u;
+        bool has_cpu_miss = false;
         if (rank == 0u) {
             if (!bypass_host_dma) {
                 const uint32_t t_w0 = wall_clock();
-                const uint32_t target_seq = mb.router_seq;
+                target_seq = mb.router_seq;
                 while (mb.slots_ready_seq != target_seq) {
                     FENCE();
                 }
                 host_wait_cyc += (wall_clock() - t_w0);
+                has_cpu_miss = (c.chip_rank == 0u && mb.cpu_miss_active != 0u);
             }
             noc0_mcast_all(DS_L1_STEP_MB_ADDR + offsetof(DsStepMailbox, router_weights),
                            DS_L1_STEP_MB_ADDR + offsetof(DsStepMailbox, router_weights), 32u, false);
@@ -2432,8 +2441,18 @@ static inline uint32_t far_kv_half_ring_addr(uint32_t scratch_dram_addr, uint32_
             if (rank == 0u) mxfp4_cyc += uint64_t(wall_clock() - ts);
         }
 
-        // 9. Single 4-chip ERISC1 All-Reduce over shared + 6 routed experts -> parallel post-FFN Sinkhorn update
+        // 9. Single 4-chip ERISC1 All-Reduce over shared + hit routed experts (+ Zen-5 cold misses on chip 0)
         if (rank == 0u) {
+            if (has_cpu_miss) {
+                const uint32_t t_w0 = wall_clock();
+                while (mb.cpu_miss_seq != target_seq) {
+                    FENCE();
+                }
+                host_wait_cyc += (wall_clock() - t_w0);
+                noc0_read_sync(c.dram_noc0[0], c.scratch_dram_addr + DS_CPU_MISS_OUT_OFF, DS_L1_SCRATCH_ADDR,
+                               DS_DIM * 4u);
+                add_f32_o2((float *)DS_L1_FFN_ACC_ADDR, (const float *)DS_L1_SCRATCH_ADDR, DS_DIM);
+            }
             memcpy((void *)DS_L1_OUT_RING_ADDR, (const void *)DS_L1_FFN_ACC_ADDR, DS_DIM * 4u);
             FENCE();
             if (c.num_chips > 1u) {

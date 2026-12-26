@@ -6,11 +6,15 @@
 
 #include "ds_c_api.h"
 #include "ds_config.h"
+#include "ds_cpu_experts.h"
 #include "ds_expert_store.h"
 #include "ds_safetensors.h"
 
+#include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <string>
 #include <vector>
 
@@ -302,6 +306,127 @@ void test_packed_experts_and_store(const ds::DsSafetensors &st) {
                 mock_uploads);
 }
 
+void test_cpu_experts_avx512(const ds::DsSafetensors &st) {
+    std::string err;
+    ds::DsCpuExperts cpu;
+    const auto t_init0 = std::chrono::steady_clock::now();
+    if (!cpu.init(st, 0u, &err)) {
+        fail("DsCpuExperts::init failed: " + err);
+    }
+    const double init_ms =
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_init0).count();
+
+    // Deterministic synthetic BF16 input for 6 rows
+    constexpr uint32_t kRows = 6u;
+    std::vector<uint16_t> x_bf16(kRows * ds::DS_WIDTH);
+    for (uint32_t r = 0u; r < kRows; ++r) {
+        for (uint32_t i = 0u; i < ds::DS_WIDTH; ++i) {
+            const float v = std::sin(float((r + 1u) * (i + 1u)) * 0.0137f) * 0.75f;
+            uint32_t u = 0u;
+            std::memcpy(&u, &v, sizeof(u));
+            u += 0x7FFFu + ((u >> 16u) & 1u);
+            x_bf16[size_t(r) * ds::DS_WIDTH + i] = static_cast<uint16_t>(u >> 16u);
+        }
+    }
+
+    // 1. Verify PCC >= 0.9999 on real expert (0, 102) vs scalar FP32 reference
+    constexpr uint32_t kLayer = 0u;
+    constexpr uint16_t kExpert = 102u;
+    constexpr float kWeight = 0.42f;
+    std::vector<float> ref_out(ds::DS_WIDTH, 0.0f);
+    if (!cpu.compute_expert_ref_fp32(kLayer, kExpert, x_bf16.data(), kWeight, ref_out.data())) {
+        fail("compute_expert_ref_fp32 failed");
+    }
+
+    ds::DsCpuExpertTask task{};
+    task.expert_id = kExpert;
+    task.weights[0] = kWeight;
+    std::vector<float> avx_out(ds::DS_WIDTH, 0.0f);
+    cpu.compute_layer(kLayer, x_bf16.data(), 1u, &task, 1u, avx_out.data());
+
+    double mean_a = 0.0, mean_b = 0.0;
+    for (uint32_t i = 0u; i < ds::DS_WIDTH; ++i) {
+        mean_a += double(ref_out[i]);
+        mean_b += double(avx_out[i]);
+    }
+    mean_a /= double(ds::DS_WIDTH);
+    mean_b /= double(ds::DS_WIDTH);
+    double num = 0.0, da = 0.0, db = 0.0, max_abs = 0.0;
+    for (uint32_t i = 0u; i < ds::DS_WIDTH; ++i) {
+        const double a = double(ref_out[i]) - mean_a;
+        const double b = double(avx_out[i]) - mean_b;
+        num += a * b;
+        da += a * a;
+        db += b * b;
+        max_abs = std::max(max_abs, std::abs(double(ref_out[i]) - double(avx_out[i])));
+    }
+    const double pcc = (da > 0.0 && db > 0.0) ? (num / std::sqrt(da * db)) : 0.0;
+    if (pcc < 0.9999) {
+        fail("DsCpuExperts AVX-512 PCC too low on expert (0, 102): " + std::to_string(pcc));
+    }
+
+    // 2. Verify multi-row (6-row) multi-expert (3 cold experts) accumulation matches sum of refs!
+    ds::DsCpuExpertTask batch[3]{};
+    batch[0].expert_id = 102u;
+    batch[0].weights[0] = 0.35f;
+    batch[0].weights[3] = 0.25f;
+    batch[1].expert_id = 17u;
+    batch[1].weights[0] = 0.40f;
+    batch[1].weights[5] = 0.30f;
+    batch[2].expert_id = 255u;
+    batch[2].weights[2] = 0.50f;
+
+    std::vector<float> multi_avx(kRows * ds::DS_WIDTH, 0.0f);
+    cpu.compute_layer(kLayer, x_bf16.data(), kRows, batch, 3u, multi_avx.data());
+
+    std::vector<float> multi_ref(kRows * ds::DS_WIDTH, 0.0f);
+    std::vector<float> tmp_ref(ds::DS_WIDTH, 0.0f);
+    for (int t = 0; t < 3; ++t) {
+        for (uint32_t r = 0u; r < kRows; ++r) {
+            if (batch[t].weights[r] == 0.0f) continue;
+            cpu.compute_expert_ref_fp32(kLayer, batch[t].expert_id, x_bf16.data() + size_t(r) * ds::DS_WIDTH,
+                                        batch[t].weights[r], tmp_ref.data());
+            for (uint32_t i = 0u; i < ds::DS_WIDTH; ++i) {
+                multi_ref[size_t(r) * ds::DS_WIDTH + i] += tmp_ref[i];
+            }
+        }
+    }
+    double m_num = 0.0, m_da = 0.0, m_db = 0.0;
+    for (size_t i = 0u; i < multi_ref.size(); ++i) {
+        m_num += double(multi_ref[i]) * double(multi_avx[i]);
+        m_da += double(multi_ref[i]) * double(multi_ref[i]);
+        m_db += double(multi_avx[i]) * double(multi_avx[i]);
+    }
+    const double multi_pcc = (m_da > 0.0 && m_db > 0.0) ? (m_num / std::sqrt(m_da * m_db)) : 0.0;
+    if (multi_pcc < 0.9999) {
+        fail("DsCpuExperts 6-row multi-expert PCC too low: " + std::to_string(multi_pcc));
+    }
+
+    // 3. Benchmark latency on Ryzen 7 9700X (1 cold expert x 1 row, and 3 cold experts x 6 rows)
+    for (int w = 0; w < 3; ++w) {
+        cpu.compute_layer(kLayer, x_bf16.data(), 1u, &task, 1u, avx_out.data());
+    }
+    constexpr int kIters = 20;
+    const auto t1 = std::chrono::steady_clock::now();
+    for (int it = 0; it < kIters; ++it) {
+        cpu.compute_layer(kLayer, x_bf16.data(), 1u, &task, 1u, avx_out.data());
+    }
+    const double ms_1exp =
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t1).count() / double(kIters);
+
+    const auto t2 = std::chrono::steady_clock::now();
+    for (int it = 0; it < kIters; ++it) {
+        cpu.compute_layer(kLayer, x_bf16.data(), kRows, batch, 3u, multi_avx.data());
+    }
+    const double ms_3exp =
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t2).count() / double(kIters);
+
+    std::printf("[PASS] cpu_experts (Zen-5 AVX-512, %u threads, init=%.1f ms): "
+                "expert(0,102) PCC=%.6f (max_abs=%.6f), 6-row 3-exp PCC=%.6f | "
+                "1-exp=%.3f ms, 3-exp(6-row)=%.3f ms (%.3f ms/exp)\n",
+                cpu.num_threads(), init_ms, pcc, max_abs, multi_pcc, ms_1exp, ms_3exp, ms_3exp / 3.0);
+}
+
 } // namespace
 
 int main() {
@@ -312,6 +437,7 @@ int main() {
     }
     test_safetensors_schema(st);
     test_packed_experts_and_store(st);
+    test_cpu_experts_avx512(st);
     std::printf("ALL DS-STORE TESTS PASSED\n");
     return 0;
 }

@@ -1920,28 +1920,42 @@ constexpr uint32_t kDspHNormUntiledSave = DS_L1_Y_ADDR + 0x1C000u; // 60 KiB sav
             if (rank == 0u) shared_cyc += uint64_t(wall_clock() - ts);
         }
 
-        // 7. Wait for host slots_ready_seq == router_seq & broadcast VfyRoutePlan to all cores!
+        // 7. Wait for host slots_ready_seq == router_seq, compact out slot_addrs==0 (Zen-5 cold misses), & broadcast!
+        uint32_t target_seq = 0u;
+        bool has_cpu_miss = false;
         if (rank == 0u) {
             if (!bypass_host_dma) {
                 const uint32_t t_w0 = wall_clock();
-                const uint32_t target_seq = mb.router_seq;
+                target_seq = mb.router_seq;
                 while (mb.slots_ready_seq != target_seq) {
                     FENCE();
                 }
                 host_wait_cyc += (wall_clock() - t_w0);
+                has_cpu_miss = (c.chip_rank == 0u && mb.cpu_miss_active != 0u);
             }
             auto *rp = (VfyRoutePlan *)DS_L1_SCALAR_ADDR;
+            uint32_t n_hit = 0u;
             for (uint32_t u = 0u; u < rp->n_uniq; ++u) {
                 const bool missing = (u < 32u) ? ((mb.missing_mask & (1u << u)) != 0u)
                                                : ((mb.missing_mask_hi & (1u << (u - 32u))) != 0u);
-                rp->slot_addrs[u] = missing ? 0u : mb.slot_addrs[u];
+                const uint32_t addr = missing ? 0u : mb.slot_addrs[u];
+                if (addr != 0u) {
+                    rp->slot_addrs[n_hit] = addr;
+                    if (n_hit != u) {
+                        for (uint32_t r = 0u; r < m_rows; ++r) {
+                            rp->weights[n_hit][r] = rp->weights[u][r];
+                        }
+                    }
+                    ++n_hit;
+                }
             }
+            rp->n_uniq = n_hit;
             FENCE();
             noc0_mcast_all(DS_L1_SCALAR_ADDR, DS_L1_SCALAR_ADDR, sizeof(VfyRoutePlan), false);
         }
         sync_chip();
 
-        // 8. Deduplicated Routed MXFP4 Experts (batched up to 6 unique experts at a time across all m_rows!)
+        // 8. Deduplicated Routed MXFP4 Experts (compacted hit-only experts, batched up to 6 at a time!)
         //    Tiled h_norm is ALREADY permanently resident on all cores at kDspHNormTiledSave!
         {
             const uint32_t ts = wall_clock();
@@ -1962,10 +1976,26 @@ constexpr uint32_t kDspHNormUntiledSave = DS_L1_Y_ADDR + 0x1C000u; // 60 KiB sav
             if (rank == 0u) mxfp4_cyc += uint64_t(wall_clock() - ts);
         }
 
-        // 9. Gather 20-core FFN accumulators -> Lead Core 0 + Single 4-chip ERISC1 All-Reduce + Post-FFN Sinkhorn!
+        // 9. Gather 20-core FFN accumulators -> Lead Core 0 + Fold Zen-5 Cold Misses (Chip 0) + Single ERISC1 AR!
         ffn_chunk_acc_gather_to_scratch(m_rows, scr + kDspScrFfnAcc);
-        if (rank == 0u && c.num_chips > 1u) {
-            erisc_all_reduce_f32_lead(DS_L1_SCRATCH_ADDR, m_rows * DS_DIM);
+        if (rank == 0u) {
+            if (has_cpu_miss) {
+                const uint32_t t_w0 = wall_clock();
+                while (mb.cpu_miss_seq != target_seq) {
+                    FENCE();
+                }
+                host_wait_cyc += (wall_clock() - t_w0);
+                for (uint32_t r = 0u; r < m_rows; ++r) {
+                    noc0_read_sync(c.dram_noc0[0], scr + DS_CPU_MISS_OUT_OFF + r * DS_DIM * 4u,
+                                   DS_L1_Y_ADDR, DS_DIM * 4u);
+                    add_f32_o2((float *)(DS_L1_SCRATCH_ADDR + r * DS_DIM * 4u),
+                               (const float *)DS_L1_Y_ADDR, DS_DIM);
+                }
+                FENCE();
+            }
+            if (c.num_chips > 1u) {
+                erisc_all_reduce_f32_lead(DS_L1_SCRATCH_ADDR, m_rows * DS_DIM);
+            }
         }
         sync_chip();
         {

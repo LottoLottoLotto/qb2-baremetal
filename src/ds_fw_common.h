@@ -145,6 +145,11 @@
 #define DS_OUT_RING_SLOTS          4u
 #define DS_OUT_RING_STRIDE         0x004000u // 16,384 B
 
+// Stage-5E: Scratch DRAM offset (Chip 0 ch0) for host Zen-5 AVX-512 cold-miss partial sum [m_rows, 5120] FP32
+#define DS_CPU_MISS_OUT_OFF        0x080000u // 512 KiB into c.scratch_dram_addr (up to 8 * 20,480 = 160 KiB)
+// Untiled h_norm[m_rows, 5120] BF16 L1 address on Lead Core 0 during m_rows > 1 verify (matches kDspHNormUntiledSave)
+#define DS_L1_HNORM_UNTILED_SAVE   (DS_L1_Y_ADDR + 0x1C000u) // 0x084000..0x093000 (60 KiB)
+
 // Boot sentinel written to DsStepMailbox::done on Lead Core 0 after all 120 cores + 4 workers are ready.
 #define DS_BOOT_READY_MAGIC 0xB007D541u
 
@@ -339,7 +344,9 @@ struct alignas(64) DsStepMailbox {
     float draft_confidences[DS_DSPARK_BLOCK_SIZE];   // DSpark 5 confidences (DS_OP_STEP_DSPARK)
     uint32_t verified_tokens[DS_MAX_ROWS];           // 4-chip global argmax token IDs for m_rows verify (DS_OP_STEP_DECODE_40L)
     float verified_logits[DS_MAX_ROWS];              // 4-chip global max logits for m_rows verify
-    uint32_t _pad_tail[4];
+    volatile uint32_t cpu_miss_seq;                  // Stage-5E: host writes == router_seq once cold-miss partial sum is in Chip 0 DRAM
+    uint32_t cpu_miss_active;                        // Stage-5E: 1 if host computed >= 1 cold-miss expert for this layer, 0 otherwise
+    uint32_t _pad_tail[2];
 };
 static_assert(sizeof(DsStepMailbox) <= 2048u, "DsStepMailbox exceeds 2 KiB L1 slot");
 

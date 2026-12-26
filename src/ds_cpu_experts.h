@@ -1,0 +1,58 @@
+// SPDX-FileCopyrightText: 2026 Tenstorrent USA, Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// Stage-5E: Zero-Wait Zen-5 AVX-512 Direct-Safetensors MXFP4 CPU Expert Engine.
+// Computes cold-miss routed experts directly from row-major mmapped safetensors
+// (`layers.L.ffn.experts.E.w{1,3,2}.{weight,scale}`) using AVX-512 BF16 (`vdpbf16ps`)
+// in parallel on host CPU while the 4 Blackhole chips execute shared + hot GDDR6 experts.
+#pragma once
+
+#include "ds_config.h"
+
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <string>
+
+namespace ds {
+
+class DsSafetensors;
+
+struct DsCpuExpertTask {
+    uint16_t expert_id = 0u;
+    float weights[8]{}; // per-row routing weights (0.0f => row inactive for this expert)
+};
+
+class DsCpuExperts {
+  public:
+    DsCpuExperts();
+    ~DsCpuExperts();
+    DsCpuExperts(const DsCpuExperts &) = delete;
+    DsCpuExperts &operator=(const DsCpuExperts &) = delete;
+
+    // Pre-indexes all 40 x 384 = 15,360 routed expert safetensors pointers and spawns
+    // a persistent worker pool (0 => auto-select optimal thread count for Zen 5).
+    bool init(const DsSafetensors &sf, uint32_t num_threads = 0u, std::string *err = nullptr);
+    void shutdown() noexcept;
+
+    bool is_ready() const noexcept;
+    uint32_t num_threads() const noexcept;
+
+    // Computes the sum of `num_tasks` cold-miss routed experts in `layer` for `m_rows` (1..8) rows:
+    //   h = bf16(silu(min(x @ w1^T, 10)) * clamp(x @ w3^T, -10, 10) * weight)
+    //   out_f32[r] = sum_{t: weights[r] != 0} (h @ w2^T)
+    // `h_norm_bf16` is [m_rows, 5120] row-major BF16.
+    // `out_f32` is [m_rows, 5120] row-major FP32 (overwritten with the cold-miss partial sum).
+    void compute_layer(uint32_t layer, const uint16_t *h_norm_bf16, uint32_t m_rows,
+                       const DsCpuExpertTask *tasks, uint32_t num_tasks, float *out_f32) const;
+
+    // Scalar FP32 reference implementation for one expert on one BF16 input row (for unit tests).
+    bool compute_expert_ref_fp32(uint32_t layer, uint32_t expert_id, const uint16_t *x_bf16,
+                                 float weight, float *out_f32) const;
+
+  private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
+} // namespace ds
