@@ -1490,6 +1490,164 @@ int main(int argc, char **argv) {
                         throw std::runtime_error("SIM Stage-15B DECODE_40L vs PREFILL_32 parity FAILED!");
                     }
                 }
+
+                // 5. Stage-16B: Non-zero Flash-Decoding KV-Split Decode attn_core parity (k_splits=4 at pos=70,
+                //    k_splits=6 at pos=130) vs PREFILL_32 reference!
+                {
+                    constexpr uint32_t kDecRows = 6u;
+                    // Fill all 160 SWA ring slots with varied non-zero BF16 KV vectors so every KV split is non-zero!
+                    for (uint32_t sl = 0u; sl < DS_SWA_RING; ++sl) {
+                        std::vector<uint16_t> kv_slot(DS_HEAD_DIM);
+                        for (uint32_t d = 0u; d < DS_HEAD_DIM; ++d) {
+                            const int32_t v = int32_t((sl * 37u + d * 17u + 13u) % 61u) - 30;
+                            kv_slot[d] = ds_math::f32_to_bf16(float(v) * 0.03f);
+                        }
+                        sess.write_dram(0u, sl & 7u, plan.layers[0].swa_ring_addr + (sl >> 3) * 1024u, kv_slot.data(),
+                                        kv_slot.size() * sizeof(uint16_t));
+                    }
+                    // Seed non-zero wo_a (both groups: heads 0..7 & 8..15) and wo_b so ALL 16 heads flow into x_streams!
+                    {
+                        auto seed_some_strips = [&](uint32_t dram_base, uint32_t n_strips_seed, uint32_t K,
+                                                    uint32_t seed_mul) {
+                            const uint32_t strip_b = (K >> 4) * 272u;
+                            std::vector<float> rows16(size_t(16u) * K);
+                            std::vector<uint8_t> strip(strip_b);
+                            for (uint32_t s = 0u; s < n_strips_seed; ++s) {
+                                for (uint32_t r = 0u; r < 16u; ++r) {
+                                    const uint32_t gr = s * 16u + r;
+                                    for (uint32_t k = 0u; k < K; ++k) {
+                                        rows16[size_t(r) * K + k] =
+                                            0.05f * std::sin(float((gr + 1u) * seed_mul + (k + 1u) * 17u) * 0.019f);
+                                    }
+                                }
+                                nc::pack_bfp8_strip_chunked(rows16.data(), K, strip.data());
+                                sess.write_dram(0u, s & 7u, dram_base + (s >> 3) * strip_b, strip.data(), strip.size());
+                            }
+                        };
+                        seed_some_strips(plan.layers[0].attn_wo_a_addr, 8u, 4096u, 23u);
+                        seed_some_strips(plan.layers[0].attn_wo_a_addr + 8u * (4096u * 17u), 8u, 4096u, 29u);
+                        seed_some_strips(plan.layers[0].attn_wo_b_addr, 16u, 2048u, 31u);
+                    }
+
+                    const uint32_t test_positions[2] = {70u, 130u};
+                    for (uint32_t tp_idx = 0u; tp_idx < 2u; ++tp_idx) {
+                        const uint32_t test_pos = test_positions[tp_idx];
+                        std::printf("[ds-stage5-spec:SIM] Testing Stage-16B Flash-Decoding KV-Split "
+                                    "(m_rows=%u, start_pos=%u, 1L) vs PREFILL_32 parity...\n",
+                                    kDecRows, test_pos);
+
+                        // Reference: DS_OP_STEP_PREFILL_32 (m_rows=6, start_pos=test_pos, 1L) using test_emb[0..5]
+                        for (uint32_t lr = 0u; lr < kDecRows; ++lr) {
+                            sess.write_dram(0u, lr & 7u,
+                                            plan.scratch_dram_addr + DS_PF32_EMBED_IN_OFF + (lr >> 3) * (DS_DIM * 2u),
+                                            test_emb.data() + size_t(lr) * DS_DIM, DS_DIM * sizeof(uint16_t));
+                        }
+                        ++step_seq;
+                        DsStepMailbox cmd_pf{};
+                        cmd_pf.op = DS_OP_STEP_PREFILL_32;
+                        cmd_pf.m_rows = kDecRows;
+                        cmd_pf.start_pos = test_pos;
+                        cmd_pf.max_layers = 1u;
+                        cmd_pf.flags = 0u;
+                        sess.write_l1(0, lead[0], DS_L1_STEP_MB_ADDR + 8u,
+                                      reinterpret_cast<const uint8_t *>(&cmd_pf) + 8u, 56u);
+                        sess.write_l1_u32(0, lead[0], DS_L1_STEP_MB_ADDR, step_seq);
+                        ++rseq;
+                        if (!wait_router_seq(sess, lead, 1u, rseq, 180000)) {
+                            throw std::runtime_error("SIM Stage-16B timeout waiting for pf32 router_seq");
+                        }
+                        DsPf32RouterOut rout_pf{};
+                        sess.read_dram(0u, 0u, plan.scratch_dram_addr + DS_PF32_EXCHANGE_OFF, &rout_pf, sizeof(rout_pf));
+                        DsPf32SlotsIn sin_pf{};
+                        for (uint32_t u = 0u; u < rout_pf.num_unique_experts; ++u) {
+                            sin_pf.slot_addrs[u] =
+                                plan.expert_pool_dram_addr + (rout_pf.unique_experts[u] % 16u) * plan.expert_slot_stride;
+                        }
+                        sess.write_dram(0u, 0u, plan.scratch_dram_addr + DS_PF32_SLOTS_IN_OFF, &sin_pf, sizeof(sin_pf));
+                        sess.write_l1_u32(0, lead[0],
+                                          DS_L1_STEP_MB_ADDR + uint32_t(offsetof(DsStepMailbox, cpu_miss_active)), 0u);
+                        sess.write_l1_u32(0, lead[0],
+                                          DS_L1_STEP_MB_ADDR + uint32_t(offsetof(DsStepMailbox, cpu_miss_seq)), rseq);
+                        sess.write_l1_u32(0, lead[0],
+                                          DS_L1_STEP_MB_ADDR + uint32_t(offsetof(DsStepMailbox, slots_ready_seq)),
+                                          rseq);
+                        if (!wait_done(sess, lead, 1u, step_seq, 240000)) {
+                            throw std::runtime_error("SIM Stage-16B timeout waiting for pf32 done");
+                        }
+                        std::vector<uint16_t> ref_x(size_t(kDecRows) * 4u * DS_DIM);
+                        for (uint32_t r = 0u; r < kDecRows; ++r) {
+                            sess.read_dram(0u, r & 7u, plan.scratch_dram_addr + DS_PF32_X_STREAMS_OFF,
+                                           ref_x.data() + size_t(r) * 4u * DS_DIM, 4u * DS_DIM * sizeof(uint16_t));
+                        }
+
+                        // Candidate: DS_OP_STEP_DECODE_40L (m_rows=6, start_pos=test_pos, 1L)
+                        sess.write_l1(0, lead[0], DS_L1_X_ACT_ADDR, test_emb.data(),
+                                      size_t(kDecRows) * DS_DIM * sizeof(uint16_t));
+                        ++step_seq;
+                        DsStepMailbox cmd_dec{};
+                        cmd_dec.op = DS_OP_STEP_DECODE_40L;
+                        cmd_dec.m_rows = kDecRows;
+                        cmd_dec.start_pos = test_pos;
+                        cmd_dec.max_layers = 1u;
+                        cmd_dec.flags = 0u;
+                        sess.write_l1(0, lead[0], DS_L1_STEP_MB_ADDR + 8u,
+                                      reinterpret_cast<const uint8_t *>(&cmd_dec) + 8u, 56u);
+                        sess.write_l1_u32(0, lead[0], DS_L1_STEP_MB_ADDR, step_seq);
+
+                        ++rseq;
+                        if (!wait_router_seq(sess, lead, 1u, rseq, 180000)) {
+                            throw std::runtime_error("SIM Stage-16B timeout waiting for decode router_seq");
+                        }
+                        DsStepMailbox rmb{};
+                        sess.read_l1(0, lead[0], DS_L1_STEP_MB_ADDR, &rmb, sizeof(rmb));
+                        const uint32_t n_uniq = rmb.num_unique_experts;
+                        std::vector<uint32_t> slot_addrs(n_uniq);
+                        for (uint32_t u = 0u; u < n_uniq; ++u) {
+                            slot_addrs[u] = plan.expert_pool_dram_addr + (rmb.unique_expert_ids[u] % 16u) * plan.expert_slot_stride;
+                        }
+                        sess.write_l1(0, lead[0], DS_L1_STEP_MB_ADDR + uint32_t(offsetof(DsStepMailbox, slot_addrs)),
+                                      slot_addrs.data(), n_uniq * sizeof(uint32_t));
+                        sess.write_l1_u32(0, lead[0], DS_L1_STEP_MB_ADDR + uint32_t(offsetof(DsStepMailbox, missing_mask)), 0u);
+                        sess.write_l1_u32(0, lead[0], DS_L1_STEP_MB_ADDR + uint32_t(offsetof(DsStepMailbox, missing_mask_hi)), 0u);
+                        sess.write_l1_u32(0, lead[0], DS_L1_STEP_MB_ADDR + uint32_t(offsetof(DsStepMailbox, cpu_miss_active)), 0u);
+                        sess.write_l1_u32(0, lead[0], DS_L1_STEP_MB_ADDR + uint32_t(offsetof(DsStepMailbox, cpu_miss_seq)), rseq);
+                        sess.write_l1_u32(0, lead[0], DS_L1_STEP_MB_ADDR + uint32_t(offsetof(DsStepMailbox, slots_ready_seq)), rseq);
+
+                        if (!wait_done(sess, lead, 1u, step_seq, 240000)) {
+                            throw std::runtime_error("SIM Stage-16B timeout waiting for decode done");
+                        }
+                        DsStepMailbox dec_mb{};
+                        sess.read_l1(0, lead[0], DS_L1_STEP_MB_ADDR, &dec_mb, sizeof(dec_mb));
+                        DsProfCounters dec_prof{};
+                        sess.read_l1(0, lead[0], DS_L1_PROF_ADDR, &dec_prof, sizeof(dec_prof));
+
+                        std::vector<uint16_t> dec_x(size_t(kDecRows) * 4u * DS_DIM);
+                        for (uint32_t r = 0u; r < kDecRows; ++r) {
+                            sess.read_dram(0u, r, plan.scratch_dram_addr + 0x000000u,
+                                           dec_x.data() + size_t(r) * 4u * DS_DIM, 4u * DS_DIM * sizeof(uint16_t));
+                        }
+
+                        double dx_sa = 0.0, dx_sb = 0.0, dx_sab = 0.0, dx_sa2 = 0.0, dx_sb2 = 0.0;
+                        uint32_t dx_diff = 0u;
+                        for (size_t i = 0; i < ref_x.size(); ++i) {
+                            if (ref_x[i] != dec_x[i]) ++dx_diff;
+                            const double a = double(ds_math::bf16_to_f32(ref_x[i]));
+                            const double b = double(ds_math::bf16_to_f32(dec_x[i]));
+                            dx_sa += a; dx_sb += b; dx_sab += a * b; dx_sa2 += a * a; dx_sb2 += b * b;
+                        }
+                        const double dx_n = double(ref_x.size());
+                        const double dx_den = std::sqrt((dx_n * dx_sa2 - dx_sa * dx_sa) * (dx_n * dx_sb2 - dx_sb * dx_sb));
+                        const double x_pcc = (dx_den > 0.0) ? ((dx_n * dx_sab - dx_sa * dx_sb) / dx_den) : 1.0;
+
+                        std::printf("[PASS:SIM] Stage-16B Flash-Decoding KV-Split (m_rows=%u, start_pos=%u) "
+                                    "vs PREFILL_32: x_pcc=%.6f diff_bf16=%u/%zu attn_core_cyc=%llu total_cyc=%u\n",
+                                    kDecRows, test_pos, x_pcc, dx_diff, ref_x.size(),
+                                    (unsigned long long)dec_prof.attn_core_cycles, dec_mb.total_cycles);
+                        if (x_pcc < 0.99999) {
+                            throw std::runtime_error("SIM Stage-16B Flash-Decoding KV-Split parity FAILED!");
+                        }
+                    }
+                }
             }
 
             // Clean stop in SIM

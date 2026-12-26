@@ -1976,6 +1976,233 @@ static inline uint32_t hc_kick_ncrisc_post_half(uint32_t s_base_addr, uint32_t s
 }
 
 // ============================================================================
+// Stage-16B: Multi-Core Flash-Decoding KV-Split Helpers (up to 96 active cores!)
+// ============================================================================
+struct alignas(16) VfyFpuSplitMeta {
+    float lmax[6];
+    float lsum[6];
+    uint32_t valid[6];
+    uint32_t _pad[2]; // 80 B (16B aligned)
+};
+
+struct alignas(16) VfyFpuSplitRow {
+    float o[DS_HEAD_DIM]; // 2,048 B
+    float lmax;           //     4 B
+    float lsum;           //     4 B
+    uint32_t valid;       //     4 B
+    uint32_t _pad;        //     4 B -> 2,064 B (16B aligned)
+};
+
+// Tile a sub-chunk [kt0, kt0 + kt_cnt) of K-strip `st` ([kt_cnt][16_nn][16_kk] BF16) for wfmt=2.
+[[gnu::noinline, gnu::optimize("O2")]] static void pf32_tile_k_chunk_o2(const uint16_t *kv_local, uint32_t st,
+                                                                        uint32_t kt0, uint32_t kt_cnt,
+                                                                        uint32_t n_kv_all, uint16_t *dst) {
+    const uint32_t k_base = st << 4;
+    for (uint32_t lkt = 0u; lkt < kt_cnt; ++lkt) {
+        const uint32_t d0 = (kt0 + lkt) << 4;
+        for (uint32_t nn = 0u; nn < 16u; ++nn) {
+            auto *row_d = (uint32_t *)(dst + (lkt * 16u + nn) * 16u);
+            const uint32_t k_idx = k_base + nn;
+            if (k_idx < n_kv_all) {
+                const auto *sr = (const uint32_t *)(kv_local + k_idx * DS_HEAD_DIM + d0);
+                for (uint32_t c = 0u; c < 8u; ++c) {
+                    row_d[c] = sr[c];
+                }
+            } else {
+                for (uint32_t c = 0u; c < 8u; ++c) {
+                    row_d[c] = 0u;
+                }
+            }
+        }
+    }
+    FENCE();
+}
+
+// Tile K-tiles [kt0, kt1) of V D-strip `st` ([kt1 - kt0][16_kk][16_dd] BF16) for wfmt=3.
+[[gnu::noinline, gnu::optimize("O2")]] static void pf32_tile_v_chunk_o2(const uint16_t *kv_local, uint32_t st,
+                                                                        uint32_t kt0, uint32_t kt1, uint32_t n_kv_all,
+                                                                        uint16_t *dst) {
+    const uint32_t d0 = st << 4;
+    for (uint32_t kt = kt0; kt < kt1; ++kt) {
+        const uint32_t k_base = kt << 4;
+        const uint32_t lkt = kt - kt0;
+        for (uint32_t kk = 0u; kk < 16u; ++kk) {
+            auto *row_d = (uint32_t *)(dst + (lkt * 16u + kk) * 16u);
+            const uint32_t k_idx = k_base + kk;
+            if (k_idx < n_kv_all) {
+                const auto *sr = (const uint32_t *)(kv_local + k_idx * DS_HEAD_DIM + d0);
+                for (uint32_t c = 0u; c < 8u; ++c) {
+                    row_d[c] = sr[c];
+                }
+            } else {
+                for (uint32_t c = 0u; c < 8u; ++c) {
+                    row_d[c] = 0u;
+                }
+            }
+        }
+    }
+    FENCE();
+}
+
+// Split-KV causal masked softmax over strips [strip0, strip0 + my_strips) -> normalized BF16 P_tiled
+// ([my_strips_pad][8][16]) + per-row (lmax, lsum, valid) for exact online-softmax Flash-Decoding merge!
+[[gnu::noinline, gnu::optimize("O2")]] static void pf32_attn_softmax_split_o2(
+    const float *scores_fpu, uint32_t m_rows, uint32_t pos_base, uint32_t layer_idx, uint32_t t_start_0,
+    uint32_t n_swa_all, uint32_t strip0, uint32_t my_strips, uint32_t my_strips_pad, bool has_sink, float sink,
+    float *pk_row, uint16_t *p_tiled, VfyFpuSplitMeta *smeta) {
+    constexpr float kAttnScale = 0.04419417382415922f; // 512^-0.5
+    auto *p32 = (uint32_t *)p_tiled;
+    const uint32_t total_u32 = my_strips_pad * 64u;
+    for (uint32_t idx = 0u; idx < total_u32; ++idx) {
+        p32[idx] = 0u;
+    }
+
+    const uint32_t k_lo = strip0 << 4;
+    const uint32_t k_hi = (strip0 + my_strips) << 4;
+
+    for (uint32_t i = 0u; i < m_rows; ++i) {
+        const uint32_t p_r = pos_base + i;
+        const uint32_t t_start = (p_r >= (DS_SWA_WINDOW - 1u)) ? (p_r - (DS_SWA_WINDOW - 1u)) : 0u;
+        const uint32_t n_swa = p_r - t_start + 1u;
+        const uint32_t swa_a = t_start - t_start_0;
+        const uint32_t swa_b = swa_a + n_swa;
+        uint32_t n_far = 0u;
+        if (layer_idx >= 2u) {
+            const uint32_t comp_len = (layer_idx < 20u) ? ((p_r + 1u) >> 1) : (p_r + 1u);
+            const uint32_t max_far = (160u > n_swa) ? (160u - n_swa) : 0u;
+            n_far = (comp_len <= max_far) ? comp_len : max_far;
+        }
+        const uint32_t far_a = n_swa_all;
+        const uint32_t far_b = n_swa_all + n_far;
+
+        const uint32_t s_a = (swa_a > k_lo) ? swa_a : k_lo;
+        const uint32_t s_b = (swa_b < k_hi) ? swa_b : k_hi;
+        const uint32_t f_a = (far_a > k_lo) ? far_a : k_lo;
+        const uint32_t f_b = (far_b < k_hi) ? far_b : k_hi;
+
+        if (!has_sink && s_a >= s_b && f_a >= f_b) {
+            smeta->lmax[i] = -1.0e30f;
+            smeta->lsum[i] = 0.0f;
+            smeta->valid[i] = 0u;
+            continue;
+        }
+
+        float lmax = has_sink ? sink : -1.0e30f;
+        for (uint32_t k = s_a; k < s_b; ++k) {
+            const uint32_t lk = k - k_lo;
+            const float sc = scores_fpu[((lk >> 4) * 8u + i) * 16u + (lk & 15u)] * kAttnScale;
+            pk_row[lk] = sc;
+            if (sc > lmax) lmax = sc;
+        }
+        for (uint32_t k = f_a; k < f_b; ++k) {
+            const uint32_t lk = k - k_lo;
+            const float sc = scores_fpu[((lk >> 4) * 8u + i) * 16u + (lk & 15u)] * kAttnScale;
+            pk_row[lk] = sc;
+            if (sc > lmax) lmax = sc;
+        }
+
+        float lsum = has_sink ? ds_math::fast_exp(sink - lmax) : 0.0f;
+        for (uint32_t k = s_a; k < s_b; ++k) {
+            const uint32_t lk = k - k_lo;
+            const float pk = ds_math::fast_exp(pk_row[lk] - lmax);
+            pk_row[lk] = pk;
+            lsum += pk;
+        }
+        for (uint32_t k = f_a; k < f_b; ++k) {
+            const uint32_t lk = k - k_lo;
+            const float pk = ds_math::fast_exp(pk_row[lk] - lmax);
+            pk_row[lk] = pk;
+            lsum += pk;
+        }
+
+        smeta->lmax[i] = lmax;
+        smeta->lsum[i] = lsum;
+        smeta->valid[i] = 1u;
+
+        const float inv = ds_math::fast_rcp(lsum);
+        for (uint32_t k = s_a; k < s_b; ++k) {
+            const uint32_t lk = k - k_lo;
+            p_tiled[((lk >> 4) * 8u + i) * 16u + (lk & 15u)] = ds_math::f32_to_bf16(pk_row[lk] * inv);
+        }
+        for (uint32_t k = f_a; k < f_b; ++k) {
+            const uint32_t lk = k - k_lo;
+            p_tiled[((lk >> 4) * 8u + i) * 16u + (lk & 15u)] = ds_math::f32_to_bf16(pk_row[lk] * inv);
+        }
+    }
+    FENCE();
+}
+
+// Pack one row `r` from FPU P@V output ([32_st][8_row][16] FP32) into contiguous VfyFpuSplitRow.
+[[gnu::noinline, gnu::optimize("O2")]] static void pf32_attn_pack_split_row_o2(const float *o_fpu, uint32_t r,
+                                                                               float lmax, float lsum, uint32_t valid,
+                                                                               VfyFpuSplitRow *dst) {
+    dst->lmax = lmax;
+    dst->lsum = lsum;
+    dst->valid = valid;
+    dst->_pad = 0u;
+    if (valid != 0u) {
+        for (uint32_t st = 0u; st < 32u; ++st) {
+            const float *src = o_fpu + (st * 8u + r) * 16u;
+            float *d = dst->o + (st << 4);
+            for (uint32_t j = 0u; j < 16u; ++j) {
+                d[j] = src[j];
+            }
+        }
+    }
+    FENCE();
+}
+
+// Exact FP32 online-softmax Flash-Decoding merge of k_splits VfyFpuSplitRow partials -> inv-RoPE -> BF16[512].
+[[gnu::noinline, gnu::optimize("O2")]] static void pf32_attn_merge_row_o2(const VfyFpuSplitRow *parts,
+                                                                          uint32_t k_splits, const float *cs64,
+                                                                          float *oh_tmp, uint16_t *o_stg) {
+    float gmax = -1.0e30f;
+    for (uint32_t s = 0u; s < k_splits; ++s) {
+        if (parts[s].valid != 0u && parts[s].lmax > gmax) {
+            gmax = parts[s].lmax;
+        }
+    }
+    float w[6];
+    float tot = 0.0f;
+    for (uint32_t s = 0u; s < k_splits; ++s) {
+        if (parts[s].valid != 0u) {
+            const float ws = ds_math::fast_exp(parts[s].lmax - gmax) * parts[s].lsum;
+            w[s] = ws;
+            tot += ws;
+        } else {
+            w[s] = 0.0f;
+        }
+    }
+    const float inv_tot = ds_math::fast_rcp(tot);
+    bool first = true;
+    for (uint32_t s = 0u; s < k_splits; ++s) {
+        if (parts[s].valid == 0u) {
+            continue;
+        }
+        const float sc = w[s] * inv_tot;
+        const float *po = parts[s].o;
+        if (first) {
+            for (uint32_t d = 0u; d < DS_HEAD_DIM; ++d) {
+                oh_tmp[d] = sc * po[d];
+            }
+            first = false;
+        } else {
+            for (uint32_t d = 0u; d < DS_HEAD_DIM; ++d) {
+                oh_tmp[d] += sc * po[d];
+            }
+        }
+    }
+    apply_rope_64(oh_tmp + 448u, cs64, cs64 + 32u, true);
+    auto *o32 = (uint32_t *)o_stg;
+    for (uint32_t d = 0u; d < DS_HEAD_DIM; d += 2u) {
+        const uint32_t b0 = ds_math::f32_to_bf16(oh_tmp[d + 0u]);
+        const uint32_t b1 = ds_math::f32_to_bf16(oh_tmp[d + 1u]);
+        o32[d >> 1] = b0 | (b1 << 16);
+    }
+    FENCE();
+}
+
+// ============================================================================
 // Multi-Row Causal MLA Attention + Far-KV Compressors (m_rows <= 6)
 //   Outputs [m_rows, 5120] FP32 (post-ERISC1 All-Reduce) at DS_L1_SCRATCH_ADDR.
 // ============================================================================
@@ -2200,20 +2427,47 @@ static inline uint32_t hc_kick_ncrisc_post_half(uint32_t s_base_addr, uint32_t s
     }
     const uint32_t n_kv_all = n_swa_all + n_far_all;
     const bool use_fpu_attn = (m_rows >= 2u && n_kv_all >= 16u && n_kv_all <= 192u);
+    const uint32_t n_kv_16 = (n_kv_all + 15u) >> 4; // 1..12 actual 16-key strips
 
-    // Stage-14A FPU Flash-MLA L1 layout inside DS_L1_X_ACT_ADDR (160 KiB, 100% dead during Step 6!):
-    //   +0x00000..+0x08000 (32 KiB): q_tiled[local_h][32][8][16] BF16 (8 KiB/head; 1 head on 120c, 2 on 8c ttsim)
-    //   +0x08000..+0x0E000 (24 KiB): p_tiled[local_h][12][8][16] BF16 (3 KiB/head)
+    // Stage-16B: Flash-Decoding KV-Split across 32..96 cores (k_splits in {2, 4, 6})!
+    uint32_t k_splits = 1u;
+    uint32_t my_strips = 4u;
+    if (use_fpu_attn && nc >= 8u) {
+        if (n_kv_16 >= 9u) {
+            k_splits = 6u;
+            my_strips = 2u; // 6 * 2 = 12 strips (192 keys), 96 cores on 120c!
+        } else if (n_kv_16 >= 5u) {
+            k_splits = 4u;
+            my_strips = 2u; // 4 * 2 = 8 strips (128 keys), 64 cores on 120c!
+        } else if (n_kv_16 >= 3u) {
+            k_splits = 4u;
+            my_strips = 1u; // 4 * 1 = 4 strips (64 keys), 64 cores on 120c!
+        } else {
+            k_splits = 2u;
+            my_strips = 1u; // 2 * 1 = 2 strips (32 keys), 32 cores on 120c!
+        }
+    }
+    const uint32_t heads_per_pass =
+        (k_splits > 1u) ? (((nc / k_splits) >= DS_ATTN_HEADS_CHIP) ? DS_ATTN_HEADS_CHIP : (nc / k_splits)) : nc;
+    const uint32_t num_passes = (k_splits > 1u) ? ((DS_ATTN_HEADS_CHIP + heads_per_pass - 1u) / heads_per_pass) : 1u;
+
+    // Stage-14A / 16B FPU Flash-MLA L1 layout inside DS_L1_X_ACT_ADDR (160 KiB, 100% dead during Step 6!):
+    //   +0x00000..+0x08000 (32 KiB): q_tiled[local_h][32][8][16] BF16 (8 KiB/head)
+    //   +0x08000..+0x0E000 (24 KiB): p_tiled[pass][4][8][16] BF16 (1 KiB/pass <= 16 KiB, or 3 KiB/head if unsplit)
+    //   +0x0E000..+0x10000 ( 8 KiB): VfyFpuSplitMeta[pass] (80 B/pass <= 1,280 B)
     //   +0x10000..+0x14000 (16 KiB): q_raw_tmp (<= 12 KiB single contiguous NOC0 read of head h's 32 strips)
     //   +0x14000..+0x14800 ( 2 KiB): qh_tmp / oh_tmp[512] FP32
-    //   +0x14800..+0x14C00 ( 1 KiB): o_stg[512] BF16
     //   +0x15000..+0x15400 ( 1 KiB): pk_row[192] FP32
+    //   +0x16000..+0x17800 ( 6 KiB): o_stg[r_slot][512] BF16 (up to 6 rows async writeback!)
     constexpr uint32_t kFpuQTiledAddr = DS_L1_X_ACT_ADDR + 0x00000u;
     constexpr uint32_t kFpuPSavedAddr = DS_L1_X_ACT_ADDR + 0x08000u;
+    constexpr uint32_t kFpuSplitMetaAddr = DS_L1_X_ACT_ADDR + 0x0E000u;
     constexpr uint32_t kFpuQRawTmpAddr = DS_L1_X_ACT_ADDR + 0x10000u;
     constexpr uint32_t kFpuQhTmpAddr = DS_L1_X_ACT_ADDR + 0x14000u;
-    constexpr uint32_t kFpuOStgAddr = DS_L1_X_ACT_ADDR + 0x14800u;
     constexpr uint32_t kFpuPkRowAddr = DS_L1_X_ACT_ADDR + 0x15000u;
+    constexpr uint32_t kFpuOStgAddr = DS_L1_X_ACT_ADDR + 0x16000u;
+    // Multi-pass Q_tiled staging on Lead Core 0 (ONLY when num_passes > 1, e.g. 8-core sim; 128 KiB disjoint!)
+    constexpr uint32_t kFpuQLeadStageAddr = DS_L1_Y_ADDR + 0x20000u;
 
     const uint32_t total_q_tasks = m_rows * DS_ATTN_HEADS_CHIP;
     const uint32_t cph = (nc >= 96u && m_rows >= 2u && m_rows <= 3u) ? ((m_rows == 2u) ? 3u : 2u) : 1u;
@@ -2221,22 +2475,65 @@ static inline uint32_t hc_kick_ncrisc_post_half(uint32_t s_base_addr, uint32_t s
     const bool direct_q_l1 = (nc >= total_attn_tasks);
 
     if (use_fpu_attn) {
-        // Stage-14A: Head cores read their 32 contiguous strips (<= 12 KiB in ONE NOC0 read!) and prep
-        // B8-tiled Q into DS_L1_X_ACT_ADDR BEFORE Lead Core 0 overwrites DS_L1_SCRATCH_ADDR with kv_local!
+        // Stage-14A/16B: Head-owner cores read their 32 contiguous strips (<= 12 KiB in ONE NOC0 read!),
+        // prep B8-tiled Q (8 KiB) into kFpuQTiledAddr, and distribute to k_splits-1 sibling cores in parallel!
         const uint32_t head_q_bytes = 32u * m_rows * 64u;
-        uint32_t local_h = 0u;
-        for (uint32_t h = rank; h < DS_ATTN_HEADS_CHIP; h += nc, ++local_h) {
-            const float *q_src = nullptr;
-            if (rank == 0u) {
-                q_src = (const float *)(DS_L1_SCRATCH_ADDR + h * head_q_bytes);
-            } else {
-                noc0_read_sync(c.lead_coord, DS_L1_SCRATCH_ADDR + h * head_q_bytes, kFpuQRawTmpAddr, head_q_bytes);
-                q_src = (const float *)kFpuQRawTmpAddr;
+        if (k_splits > 1u && num_passes == 1u) {
+            // Fast 1-pass 120-core silicon path: rank = h * k_splits (sp == 0) preps & sends Q_tiled to siblings!
+            if (rank < DS_ATTN_HEADS_CHIP * k_splits && (rank % k_splits) == 0u) {
+                const uint32_t h = rank / k_splits;
+                const float *q_src = nullptr;
+                if (rank == 0u) {
+                    q_src = (const float *)(DS_L1_SCRATCH_ADDR + h * head_q_bytes);
+                } else {
+                    noc0_read_sync(c.lead_coord, DS_L1_SCRATCH_ADDR + h * head_q_bytes, kFpuQRawTmpAddr, head_q_bytes);
+                    q_src = (const float *)kFpuQRawTmpAddr;
+                }
+                pf32_prep_q_b8_o2(q_src, m_rows, meta.cs32, 0u, (float *)kFpuQhTmpAddr, (uint16_t *)kFpuQTiledAddr);
+                const uint32_t wr_start = PHYS_RD32(kNoc0WrAck);
+                uint32_t wr_issued = wr_start;
+                for (uint32_t s = 1u; s < k_splits; ++s) {
+                    noc0_write_async(c.all_coords[rank + s], kFpuQTiledAddr, kFpuQTiledAddr, 8192u, 9u, s & 3u);
+                    ++wr_issued;
+                }
+                if (wr_issued != wr_start) {
+                    noc0_wait_wr_ack(wr_issued, 9u);
+                }
             }
-            pf32_prep_q_b8_o2(q_src, m_rows, meta.cs32, 0u, (float *)kFpuQhTmpAddr,
-                              (uint16_t *)(kFpuQTiledAddr + local_h * 8192u));
+            sync_chip();
+        } else if (k_splits > 1u) {
+            // Multi-pass path (8-core libttsim): prep all 16 heads' Q_tiled into Lead Core 0's kFpuQLeadStageAddr!
+            for (uint32_t h = rank; h < DS_ATTN_HEADS_CHIP; h += nc) {
+                const float *q_src = nullptr;
+                if (rank == 0u) {
+                    q_src = (const float *)(DS_L1_SCRATCH_ADDR + h * head_q_bytes);
+                } else {
+                    noc0_read_sync(c.lead_coord, DS_L1_SCRATCH_ADDR + h * head_q_bytes, kFpuQRawTmpAddr, head_q_bytes);
+                    q_src = (const float *)kFpuQRawTmpAddr;
+                }
+                pf32_prep_q_b8_o2(q_src, m_rows, meta.cs32, 0u, (float *)kFpuQhTmpAddr, (uint16_t *)kFpuQTiledAddr);
+                if (rank == 0u) {
+                    memcpy((void *)(kFpuQLeadStageAddr + h * 8192u), (const void *)kFpuQTiledAddr, 8192u);
+                } else {
+                    noc0_write_sync(c.lead_coord, kFpuQLeadStageAddr + h * 8192u, kFpuQTiledAddr, 8192u);
+                }
+            }
+            sync_chip();
+        } else {
+            uint32_t local_h = 0u;
+            for (uint32_t h = rank; h < DS_ATTN_HEADS_CHIP; h += nc, ++local_h) {
+                const float *q_src = nullptr;
+                if (rank == 0u) {
+                    q_src = (const float *)(DS_L1_SCRATCH_ADDR + h * head_q_bytes);
+                } else {
+                    noc0_read_sync(c.lead_coord, DS_L1_SCRATCH_ADDR + h * head_q_bytes, kFpuQRawTmpAddr, head_q_bytes);
+                    q_src = (const float *)kFpuQRawTmpAddr;
+                }
+                pf32_prep_q_b8_o2(q_src, m_rows, meta.cs32, 0u, (float *)kFpuQhTmpAddr,
+                                  (uint16_t *)(kFpuQTiledAddr + local_h * 8192u));
+            }
+            sync_chip();
         }
-        sync_chip();
     } else if (direct_q_l1) {
         if (rank < total_attn_tasks) {
             const uint32_t rh = (cph == 1u) ? rank : (rank / cph);
@@ -2296,11 +2593,11 @@ static inline uint32_t hc_kick_ncrisc_post_half(uint32_t s_base_addr, uint32_t s
             for (uint32_t j = 0u; j < n_swa_all; ++j) {
                 const uint32_t sl = (t_start_0 + j) % DS_SWA_RING;
                 noc0_read_chunked(c.dram_noc0[sl & 7u], meta.swa_ring_addr + (sl >> 3) * 1024u,
-                                  kv_local + j * 1024u, 1024u, 0u, 0u, kv_rd_issued);
+                                  kv_local + j * 1024u, 1024u, 0u, j & 3u, kv_rd_issued);
             }
             for (uint32_t fk = 0u; fk < n_far_all; ++fk) {
                 noc0_read_chunked(c.dram_noc0[fk & 7u], meta.far_addr + (fk >> 3) * 1024u,
-                                  kv_local + (n_swa_all + fk) * 1024u, 1024u, 0u, 0u, kv_rd_issued);
+                                  kv_local + (n_swa_all + fk) * 1024u, 1024u, 0u, fk & 3u, kv_rd_issued);
             }
             while ((int32_t)(PHYS_RD32(kNoc0RdResp) - kv_rd_issued) < 0 || !noc_id_idle(kNoc0, 0u)) {
             }
@@ -2309,7 +2606,195 @@ static inline uint32_t hc_kick_ncrisc_post_half(uint32_t s_base_addr, uint32_t s
         }
         sync_chip();
 
-        if (use_fpu_attn) {
+        if (use_fpu_attn && k_splits > 1u) {
+            // Stage-16B: Multi-Core Flash-Decoding KV-Split (32..96 active cores!) + 48-core K-tile + 64-core V-tile!
+            const uint32_t k_total_strips = k_splits * my_strips;                      // 2, 4, 8, or 12
+            const uint32_t my_strips_pad = (my_strips + 3u) & ~3u;                     // 4
+            const uint32_t v_k_tiles = k_total_strips + (my_strips_pad - my_strips);   // 5, 7, 10, or 14 (<= 14 -> 224 KiB!)
+            const uint32_t v_strip_b = v_k_tiles * 512u;
+
+            // 6a. Parallel 4x-split K_tiled (k_total_strips * 4 <= 48 cores x 4 KiB) -> DS_L1_MXFP4_EXP_ADDR & mcast!
+            const uint32_t k_tasks = k_total_strips << 2;
+            {
+                const uint32_t wr_start = PHYS_RD32(kNoc0WrAck);
+                uint32_t wr_issued = wr_start;
+                for (uint32_t task = rank; task < k_tasks; task += nc) {
+                    const uint32_t st = task >> 2;
+                    const uint32_t kt0 = (task & 3u) << 3;
+                    const uint32_t dst_ch = DS_L1_MXFP4_EXP_ADDR + st * 16384u + kt0 * 512u;
+                    pf32_tile_k_chunk_o2((const uint16_t *)kv_local, st, kt0, 8u, n_kv_all, (uint16_t *)dst_ch);
+                    if (rank > 0u) {
+                        noc0_write_async(c.lead_coord, dst_ch, dst_ch, 4096u, 9u, task & 3u);
+                        ++wr_issued;
+                    }
+                }
+                if (wr_issued != wr_start) {
+                    noc0_wait_wr_ack(wr_issued, 9u);
+                }
+            }
+            sync_chip();
+            if (rank == 0u) {
+                noc0_mcast_all(DS_L1_MXFP4_EXP_ADDR, DS_L1_MXFP4_EXP_ADDR, k_total_strips * 16384u, false);
+            }
+            sync_chip();
+
+            // 6b. Pass 1: Split-KV Q @ K^T (Tensix FPU wfmt=2, my_strips <= 2!) + Split Softmax -> P_tiled + SplitMeta!
+            for (uint32_t pass = 0u; pass < num_passes; ++pass) {
+                const uint32_t h_base = pass * heads_per_pass;
+                const uint32_t rem_h = DS_ATTN_HEADS_CHIP - h_base;
+                const uint32_t cur_heads = (rem_h < heads_per_pass) ? rem_h : heads_per_pass;
+                if (rank < cur_heads * k_splits) {
+                    const uint32_t h_loc = rank / k_splits;
+                    const uint32_t sp = rank - h_loc * k_splits;
+                    const uint32_t h = h_base + h_loc;
+                    const uint32_t strip0 = sp * my_strips;
+                    if (num_passes > 1u) {
+                        if (rank == 0u) {
+                            memcpy((void *)kFpuQTiledAddr, (const void *)(kFpuQLeadStageAddr + h * 8192u), 8192u);
+                        } else {
+                            noc0_read_sync(c.lead_coord, kFpuQLeadStageAddr + h * 8192u, kFpuQTiledAddr, 8192u);
+                        }
+                    }
+                    setup_mvmul_cfg(2u, 8u);
+                    volatile DsBfp8MvmulDesc &md = mm_desc();
+                    md.num_strips = my_strips;
+                    md.k_tiles = 32u;
+                    md.chunk_tiles = 16u;
+                    md.x_l1_addr = kFpuQTiledAddr;
+                    md.w_ring_base = DS_L1_MXFP4_EXP_ADDR + strip0 * 16384u;
+                    md.w_ring_stride = 16384u;
+                    md.w_ring_mask = 0xFFFFFFFFu;
+                    md.out_ring_base = DS_L1_OUT_RING_ADDR;
+                    md.out_ring_stride = 512u;
+                    md.preloaded_w = 1u;
+                    md.m_rows = 8u;
+                    md.wfmt = 2u;
+                    md.row_groups = 1u;
+                    md.x_grp_bytes = 0u;
+                    FENCE();
+                    run_workers(DS_WCMD_BFP8_MVMUL);
+
+                    pf32_attn_softmax_split_o2(
+                        (const float *)DS_L1_OUT_RING_ADDR, m_rows, meta.pos_base, meta.layer_idx, t_start_0, n_swa_all,
+                        strip0, my_strips, my_strips_pad, (sp == 0u), meta.sinks[h], (float *)kFpuPkRowAddr,
+                        (uint16_t *)(kFpuPSavedAddr + pass * 1024u),
+                        (VfyFpuSplitMeta *)(kFpuSplitMetaAddr + pass * sizeof(VfyFpuSplitMeta)));
+                }
+            }
+            sync_chip();
+
+            // 6c. Parallel 64-core V_tiled (32 D-strips x 2 halves <= 3.5 KiB/core) -> DS_L1_MXFP4_EXP_ADDR & mcast!
+            {
+                const uint32_t mid_kt = v_k_tiles >> 1;
+                const uint32_t wr_start = PHYS_RD32(kNoc0WrAck);
+                uint32_t wr_issued = wr_start;
+                for (uint32_t task = rank; task < 64u; task += nc) {
+                    const uint32_t st = task >> 1;
+                    const uint32_t kt0 = ((task & 1u) == 0u) ? 0u : mid_kt;
+                    const uint32_t kt1 = ((task & 1u) == 0u) ? mid_kt : v_k_tiles;
+                    const uint32_t dst_ch = DS_L1_MXFP4_EXP_ADDR + st * v_strip_b + kt0 * 512u;
+                    pf32_tile_v_chunk_o2((const uint16_t *)kv_local, st, kt0, kt1, n_kv_all, (uint16_t *)dst_ch);
+                    if (rank > 0u) {
+                        noc0_write_async(c.lead_coord, dst_ch, dst_ch, (kt1 - kt0) * 512u, 9u, task & 3u);
+                        ++wr_issued;
+                    }
+                }
+                if (wr_issued != wr_start) {
+                    noc0_wait_wr_ack(wr_issued, 9u);
+                }
+            }
+            sync_chip();
+            if (rank == 0u) {
+                noc0_mcast_all(DS_L1_MXFP4_EXP_ADDR, DS_L1_MXFP4_EXP_ADDR, 32u * v_strip_b, false);
+            }
+            sync_chip();
+
+            // 6d. Pass 2: Split-KV P @ V (Tensix FPU wfmt=3, k_tiles=4!) + Row-Parallel Distributed Merge -> Lead L1!
+            //     Uses DS_L1_MXFP4_RING_ADDR (80 KiB, 100% idle during attn!) for incoming partials (+0x0000)
+            //     and outgoing staging (+0xC000), disjoint from V_tiled so zero extra barrier before send!
+            constexpr uint32_t kSplitInBase = DS_L1_MXFP4_RING_ADDR + 0x0000u;
+            constexpr uint32_t kSplitOutBase = DS_L1_MXFP4_RING_ADDR + 0xC000u;
+            for (uint32_t pass = 0u; pass < num_passes; ++pass) {
+                const uint32_t h_base = pass * heads_per_pass;
+                const uint32_t rem_h = DS_ATTN_HEADS_CHIP - h_base;
+                const uint32_t cur_heads = (rem_h < heads_per_pass) ? rem_h : heads_per_pass;
+                const bool active = (rank < cur_heads * k_splits);
+                const uint32_t h_loc = active ? (rank / k_splits) : 0u;
+                const uint32_t sp = active ? (rank - h_loc * k_splits) : 0u;
+                const uint32_t h = h_base + h_loc;
+
+                if (active) {
+                    const uint32_t strip0 = sp * my_strips;
+                    setup_mvmul_cfg(3u, 8u);
+                    volatile DsBfp8MvmulDesc &md = mm_desc();
+                    md.num_strips = 32u;
+                    md.k_tiles = my_strips_pad;
+                    md.chunk_tiles = my_strips_pad;
+                    md.x_l1_addr = kFpuPSavedAddr + pass * 1024u;
+                    md.w_ring_base = DS_L1_MXFP4_EXP_ADDR + strip0 * 512u;
+                    md.w_ring_stride = v_strip_b;
+                    md.w_ring_mask = 0xFFFFFFFFu;
+                    md.out_ring_base = DS_L1_OUT_RING_ADDR;
+                    md.out_ring_stride = 512u;
+                    md.preloaded_w = 1u;
+                    md.m_rows = 8u;
+                    md.wfmt = 3u;
+                    md.row_groups = 1u;
+                    md.x_grp_bytes = 0u;
+                    FENCE();
+                    run_workers(DS_WCMD_BFP8_MVMUL);
+
+                    const auto &smeta = *(const VfyFpuSplitMeta *)(kFpuSplitMetaAddr + pass * sizeof(VfyFpuSplitMeta));
+                    const uint32_t wr_start = PHYS_RD32(kNoc0WrAck);
+                    uint32_t wr_issued = wr_start;
+                    for (uint32_t r = 0u; r < m_rows; ++r) {
+                        const uint32_t owner_sp = r % k_splits;
+                        const uint32_t r_slot = r / k_splits;
+                        const uint32_t dst_addr = kSplitInBase + (r_slot * k_splits + sp) * sizeof(VfyFpuSplitRow);
+                        if (sp == owner_sp) {
+                            pf32_attn_pack_split_row_o2((const float *)DS_L1_OUT_RING_ADDR, r, smeta.lmax[r],
+                                                        smeta.lsum[r], smeta.valid[r], (VfyFpuSplitRow *)dst_addr);
+                        } else {
+                            const uint32_t src_addr = kSplitOutBase + r * sizeof(VfyFpuSplitRow);
+                            pf32_attn_pack_split_row_o2((const float *)DS_L1_OUT_RING_ADDR, r, smeta.lmax[r],
+                                                        smeta.lsum[r], smeta.valid[r], (VfyFpuSplitRow *)src_addr);
+                            noc0_write_async(c.all_coords[h_loc * k_splits + owner_sp], dst_addr, src_addr,
+                                             sizeof(VfyFpuSplitRow), 9u, r & 3u);
+                            ++wr_issued;
+                        }
+                    }
+                    if (wr_issued != wr_start) {
+                        noc0_wait_wr_ack(wr_issued, 9u);
+                    }
+                }
+                sync_chip();
+
+                // Row-parallel merge: each core (h_loc, sp) merges its owned rows r = sp, sp + k_splits, ...
+                if (active) {
+                    const uint32_t wr_start = PHYS_RD32(kNoc0WrAck);
+                    uint32_t wr_issued = wr_start;
+                    uint32_t r_slot = 0u;
+                    for (uint32_t r = sp; r < m_rows; r += k_splits, ++r_slot) {
+                        const auto *parts =
+                            (const VfyFpuSplitRow *)(kSplitInBase + (r_slot * k_splits) * sizeof(VfyFpuSplitRow));
+                        const uint32_t stg_addr = kFpuOStgAddr + r_slot * 1024u;
+                        pf32_attn_merge_row_o2(parts, k_splits, meta.cs32[r], (float *)kFpuQhTmpAddr,
+                                               (uint16_t *)stg_addr);
+                        const uint32_t dst_lead = DS_L1_Y_ADDR + r * 16384u + h * 1024u;
+                        if (rank == 0u) {
+                            memcpy((void *)dst_lead, (const void *)stg_addr, 1024u);
+                        } else {
+                            noc0_write_async(c.lead_coord, dst_lead, stg_addr, 1024u, 9u, r & 3u);
+                            ++wr_issued;
+                        }
+                    }
+                    if (wr_issued != wr_start) {
+                        noc0_wait_wr_ack(wr_issued, 9u);
+                    }
+                }
+                sync_chip();
+            }
+        } else if (use_fpu_attn) {
             const uint32_t n_kv_pad = (n_kv_all + 63u) & ~63u; // 64, 128, or 192
             const uint32_t n_kv_strips = n_kv_pad >> 4;        // 4, 8, or 12 (multiple of 4)
 
