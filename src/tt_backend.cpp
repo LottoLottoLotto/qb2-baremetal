@@ -2814,6 +2814,7 @@ struct TtQb2Session::Impl {
     };
     std::vector<TrackedHostDma> host_dma_bufs;
     std::array<uint8_t, 4> next_dma_buf_idx{0u, 0u, 0u, 0u};
+    TtQb2Session::WriteDramTapFn write_dram_tap;
 };
 
 TtQb2Session::TtQb2Session() : impl_(std::make_unique<Impl>()) {}
@@ -3492,6 +3493,13 @@ void TtQb2Session::write_dram(size_t r, uint32_t ch, uint64_t offset, const void
     const uint32_t chip = impl_->grids.at(r).chip_id;
     write_dram_bytes(impl_->runtime.api, uint32_t(chip * bh_dram_channels + ch), offset, (const std::byte *)data,
                      bytes);
+    if (impl_->write_dram_tap) {
+        impl_->write_dram_tap(r, ch, offset, data, bytes);
+    }
+}
+
+void TtQb2Session::set_write_dram_tap(WriteDramTapFn fn) {
+    impl_->write_dram_tap = std::move(fn);
 }
 
 void TtQb2Session::read_dram(size_t r, uint32_t ch, uint64_t offset, void *data, size_t bytes) {

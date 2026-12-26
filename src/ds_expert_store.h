@@ -257,6 +257,14 @@ struct DsExpertStoreStats {
     uint64_t dma_ns = 0u;
 };
 
+// Serialized resident slot mapping for Stage-14B persistent NVMe weight cache.
+struct DsCachedExpertSlot {
+    uint16_t layer = 0u;
+    uint16_t expert = 0u;
+    uint32_t slot_idx = 0u;
+    uint32_t is_fixed = 0u; // 1 = fixed/pinned slot, 0 = dynamic LRU slot (ordered LRU -> MRU)
+};
+
 // Host hugepage expert cache + on-card LRU slot manager with ds_slot_table[40][384].
 class DsExpertStore {
   public:
@@ -338,6 +346,11 @@ class DsExpertStore {
 
     // Returns true if (layer, expert) is currently pinned in a fixed (non-evictable) on-card slot.
     bool is_fixed(uint16_t layer, uint16_t expert) const noexcept;
+
+    // Stage-14B: Export all resident on-card expert slots (fixed slots first, then dynamic slots in LRU->MRU order)
+    // and restore them on warm boot without re-reading experts.bin or re-packing.
+    std::vector<DsCachedExpertSlot> export_resident_slots() const;
+    bool restore_cached_slots(const std::vector<DsCachedExpertSlot> &slots, std::string *err = nullptr);
 
     // Direct access to the [40][384] DRAM address table (0 = not on cards; non-zero = slot DRAM address).
     const uint32_t (&slot_table() const noexcept)[DS_NUM_LAYERS][DS_NUM_ROUTED_EXPERTS] {

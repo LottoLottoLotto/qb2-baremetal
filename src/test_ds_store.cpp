@@ -8,14 +8,18 @@
 #include "ds_config.h"
 #include "ds_cpu_experts.h"
 #include "ds_expert_store.h"
+#include "ds_model_loader.h"
 #include "ds_safetensors.h"
+#include "ds_weight_cache.h"
 
 #include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -48,12 +52,12 @@ void test_safetensors_schema(const ds::DsSafetensors &st) {
     using DT = ds::DsDtype;
 
     // Top-level tensors.
-    require_tensor(st, "embed.weight", DT::BF16, {ds::DS_VOCAB, ds::DS_WIDTH}, checked);
+    require_tensor(st, "embed.weight", DT::BF16, {DS_VOCAB, ds::DS_WIDTH}, checked);
     require_tensor(st, "norm.weight", DT::BF16, {ds::DS_WIDTH}, checked);
-    require_tensor(st, "head.weight", DT::BF16, {ds::DS_VOCAB, ds::DS_WIDTH}, checked);
+    require_tensor(st, "head.weight", DT::BF16, {DS_VOCAB, ds::DS_WIDTH}, checked);
 
     // All 40 transformer layers (non-expert weights + KV/Index sources + Engram).
-    for (uint32_t l = 0u; l < ds::DS_NUM_LAYERS; ++l) {
+    for (uint32_t l = 0u; l < DS_NUM_LAYERS; ++l) {
         const std::string p = "layers." + std::to_string(l) + ".";
 
         // Hyper-connections.
@@ -71,13 +75,13 @@ void test_safetensors_schema(const ds::DsSafetensors &st) {
         // Attention.
         require_tensor(st, p + "attn.attn_sink", DT::F32, {ds::DS_NUM_ATTN_HEADS}, checked);
         require_tensor(st, p + "attn.q_norm.weight", DT::BF16, {ds::DS_Q_LORA_RANK}, checked);
-        require_tensor(st, p + "attn.kv_norm.weight", DT::BF16, {ds::DS_HEAD_DIM}, checked);
+        require_tensor(st, p + "attn.kv_norm.weight", DT::BF16, {DS_HEAD_DIM}, checked);
         require_tensor(st, p + "attn.wq_a.weight", DT::F8_E4M3, {ds::DS_Q_LORA_RANK, ds::DS_WIDTH}, checked);
         require_tensor(st, p + "attn.wq_a.scale", DT::F8_E8M0, {ds::DS_Q_LORA_RANK / 32u, ds::DS_WIDTH / 32u}, checked);
         require_tensor(st, p + "attn.wq_b.weight", DT::F8_E4M3, {ds::DS_WQ_B_OUT, ds::DS_Q_LORA_RANK}, checked);
         require_tensor(st, p + "attn.wq_b.scale", DT::F8_E8M0, {ds::DS_WQ_B_OUT / 32u, ds::DS_Q_LORA_RANK / 32u}, checked);
-        require_tensor(st, p + "attn.wkv.weight", DT::F8_E4M3, {ds::DS_HEAD_DIM, ds::DS_WIDTH}, checked);
-        require_tensor(st, p + "attn.wkv.scale", DT::F8_E8M0, {ds::DS_HEAD_DIM / 32u, ds::DS_WIDTH / 32u}, checked);
+        require_tensor(st, p + "attn.wkv.weight", DT::F8_E4M3, {DS_HEAD_DIM, ds::DS_WIDTH}, checked);
+        require_tensor(st, p + "attn.wkv.scale", DT::F8_E8M0, {DS_HEAD_DIM / 32u, ds::DS_WIDTH / 32u}, checked);
         require_tensor(st, p + "attn.wo_a.weight", DT::F8_E4M3, {ds::DS_WO_A_OUT, ds::DS_WO_A_IN}, checked);
         require_tensor(st, p + "attn.wo_a.scale", DT::F8_E8M0, {ds::DS_WO_A_OUT / 32u, ds::DS_WO_A_IN / 32u}, checked);
         require_tensor(st, p + "attn.wo_b.weight", DT::F8_E4M3, {ds::DS_WIDTH, ds::DS_WO_A_OUT}, checked);
@@ -85,13 +89,13 @@ void test_safetensors_schema(const ds::DsSafetensors &st) {
 
         // KV source layers (2, 8, 14, 20).
         if (ds::ds_is_kv_source(l)) {
-            require_tensor(st, p + "attn.compressor.norm.weight", DT::BF16, {ds::DS_HEAD_DIM}, checked);
-            require_tensor(st, p + "attn.compressor.wkv.weight", DT::BF16, {ds::DS_HEAD_DIM, ds::DS_WIDTH}, checked);
+            require_tensor(st, p + "attn.compressor.norm.weight", DT::BF16, {DS_HEAD_DIM}, checked);
+            require_tensor(st, p + "attn.compressor.wkv.weight", DT::BF16, {DS_HEAD_DIM, ds::DS_WIDTH}, checked);
             if (ds::ds_compress_ratio(l) == 2u) {
-                require_tensor(st, p + "attn.compressor.wgate.weight", DT::BF16, {ds::DS_HEAD_DIM, ds::DS_WIDTH}, checked);
+                require_tensor(st, p + "attn.compressor.wgate.weight", DT::BF16, {DS_HEAD_DIM, ds::DS_WIDTH}, checked);
             }
             require_tensor(st, p + "attn.indexer.k_norm.weight", DT::BF16, {ds::DS_INDEX_HEAD_DIM}, checked);
-            require_tensor(st, p + "attn.indexer.wk.weight", DT::BF16, {ds::DS_INDEX_HEAD_DIM, ds::DS_HEAD_DIM}, checked);
+            require_tensor(st, p + "attn.indexer.wk.weight", DT::BF16, {ds::DS_INDEX_HEAD_DIM, DS_HEAD_DIM}, checked);
         }
 
         // Index chooser layers (2, 8, 14, 20, 24, 28, 32, 36).
@@ -146,10 +150,10 @@ void test_safetensors_schema(const ds::DsSafetensors &st) {
         require_tensor(st, p + "ffn_norm.weight", DT::BF16, {ds::DS_WIDTH}, checked);
         require_tensor(st, p + "attn.attn_sink", DT::F32, {ds::DS_NUM_ATTN_HEADS}, checked);
         require_tensor(st, p + "attn.q_norm.weight", DT::BF16, {ds::DS_Q_LORA_RANK}, checked);
-        require_tensor(st, p + "attn.kv_norm.weight", DT::BF16, {ds::DS_HEAD_DIM}, checked);
+        require_tensor(st, p + "attn.kv_norm.weight", DT::BF16, {DS_HEAD_DIM}, checked);
         require_tensor(st, p + "attn.wq_a.weight", DT::F8_E4M3, {ds::DS_Q_LORA_RANK, ds::DS_WIDTH}, checked);
         require_tensor(st, p + "attn.wq_b.weight", DT::F8_E4M3, {ds::DS_WQ_B_OUT, ds::DS_Q_LORA_RANK}, checked);
-        require_tensor(st, p + "attn.wkv.weight", DT::F8_E4M3, {ds::DS_HEAD_DIM, ds::DS_WIDTH}, checked);
+        require_tensor(st, p + "attn.wkv.weight", DT::F8_E4M3, {DS_HEAD_DIM, ds::DS_WIDTH}, checked);
         require_tensor(st, p + "attn.wo_a.weight", DT::F8_E4M3, {ds::DS_WO_A_OUT, ds::DS_WO_A_IN}, checked);
         require_tensor(st, p + "attn.wo_b.weight", DT::F8_E4M3, {ds::DS_WIDTH, ds::DS_WO_A_OUT}, checked);
         require_tensor(st, p + "ffn.gate.weight", DT::BF16, {ds::DS_DSPARK_ROUTED_EXPERTS, ds::DS_WIDTH}, checked);
@@ -160,9 +164,9 @@ void test_safetensors_schema(const ds::DsSafetensors &st) {
     }
 
     require_tensor(st, "mtp.2.norm.weight", DT::BF16, {ds::DS_WIDTH}, checked);
-    require_tensor(st, "mtp.2.markov_head.embed.weight", DT::BF16, {ds::DS_VOCAB, ds::DS_DSPARK_MARKOV_RANK}, checked);
-    require_tensor(st, "mtp.2.markov_head.head.weight", DT::BF16, {ds::DS_VOCAB, ds::DS_DSPARK_MARKOV_RANK}, checked);
-    require_tensor(st, "mtp.2.confidence_head.proj.weight", DT::BF16, {1u, ds::DS_WIDTH + ds::DS_DSPARK_MARKOV_RANK}, checked);
+    require_tensor(st, "mtp.2.markov_head.embed.weight", DT::BF16, {DS_VOCAB, DS_DSPARK_MARKOV_RANK}, checked);
+    require_tensor(st, "mtp.2.markov_head.head.weight", DT::BF16, {DS_VOCAB, DS_DSPARK_MARKOV_RANK}, checked);
+    require_tensor(st, "mtp.2.confidence_head.proj.weight", DT::BF16, {1u, ds::DS_WIDTH + DS_DSPARK_MARKOV_RANK}, checked);
 
     std::printf("[PASS] safetensors: %zu shards, %zu total tensors, %zu non-expert/Engram/DSpark tensors verified, id=%s\n",
                 st.shard_count(), st.tensor_count(), checked, st.checkpoint_identity().c_str());
@@ -239,8 +243,8 @@ void test_packed_experts_and_store(const ds::DsSafetensors &st) {
     }
 
     // Load expert_use.npy and test DsExpertStore LRU + hot preload + upload hook (CPU-only, no cards touched).
-    uint32_t counts[ds::DS_NUM_LAYERS][ds::DS_NUM_ROUTED_EXPERTS];
-    float share[ds::DS_NUM_LAYERS][ds::DS_NUM_ROUTED_EXPERTS];
+    uint32_t counts[DS_NUM_LAYERS][ds::DS_NUM_ROUTED_EXPERTS];
+    float share[DS_NUM_LAYERS][ds::DS_NUM_ROUTED_EXPERTS];
     if (!ds::ds_load_expert_use_npy(kExpertUsePath, counts, share, &err)) {
         fail("ds_load_expert_use_npy failed: " + err);
     }
@@ -523,7 +527,7 @@ void test_cpu_experts_avx512(const ds::DsSafetensors &st) {
         }
 
         // Test promote_from_raw_ptrs with 2 fixed + 2 dynamic LRU slots
-        uint32_t counts[ds::DS_NUM_LAYERS][ds::DS_NUM_ROUTED_EXPERTS]{};
+        uint32_t counts[DS_NUM_LAYERS][ds::DS_NUM_ROUTED_EXPERTS]{};
         counts[1][10] = 1000u; // fixed #1
         counts[1][11] = 900u;  // fixed #2
         counts[1][12] = 800u;  // dynamic LRU (MRU)
@@ -623,6 +627,188 @@ void test_cpu_experts_avx512(const ds::DsSafetensors &st) {
     }
 }
 
+void test_weight_cache_roundtrip() {
+    const std::string cache_root = "/tmp/ds_wcache_test";
+    std::error_code ec;
+    std::filesystem::remove_all(cache_root, ec);
+
+    std::string err;
+    ds::DsDramPlanConfig pcfg{};
+    pcfg.include_dspark = true;
+    const ds::DsDramPlan plan = ds::compute_dram_plan(pcfg);
+    if (!plan.verify(&err)) {
+        fail("weight_cache: plan.verify failed: " + err);
+    }
+
+    // Build a synthetic DsExpertStore (4 fixed + 4 dynamic LRU slots), touch one dynamic slot.
+    uint32_t counts[DS_NUM_LAYERS][ds::DS_NUM_ROUTED_EXPERTS]{};
+    for (uint16_t e = 0u; e < 8u; ++e) {
+        counts[2][e] = 1000u - uint32_t(e) * 50u;
+    }
+    ds::DsExpertStore orig_store;
+    if (!orig_store.init(0u, 8u, plan.expert_pool_dram_addr, plan.expert_slot_stride, false, &err)) {
+        fail("weight_cache: orig_store.init failed: " + err);
+    }
+    if (orig_store.preload_hot_experts(counts, 4u, false, &err, 8u) != 8u) {
+        fail("weight_cache: orig_store.preload_hot_experts failed");
+    }
+    // Touch (2, 7) (the least-hot dynamic slot) so (2, 6) becomes the LRU victim.
+    orig_store.touch_lru(2u, 7u);
+    const auto exported_slots = orig_store.export_resident_slots();
+    if (exported_slots.size() != 8u) {
+        fail("weight_cache: expected 8 exported slots");
+    }
+
+    ds::DsWeightCacheKey key{};
+    key.checkpoint_dir = "/synthetic/checkpoint";
+    key.experts_bin_path = "/synthetic/experts.bin";
+    key.expert_use_path = "/synthetic/expert_use.npy";
+    key.num_chips = ds::DS_NUM_CHIPS;
+    key.expert_pool_num_slots = plan.expert_pool_num_slots;
+    key.fixed_count = 4u;
+    key.dynamic_slots = 4u;
+
+    // Generate deterministic synthetic records across 4 chips x 8 channels, including a >4 MiB blob
+    // to exercise both buffered and direct-flush writer paths.
+    struct SyntheticWrite {
+        uint32_t ch = 0u;
+        uint64_t dram_offset = 0u;
+        std::vector<uint8_t> data;
+    };
+    std::array<std::vector<SyntheticWrite>, ds::DS_NUM_CHIPS> expected{};
+    const std::array<size_t, 4> sizes = {64u, 4096u, 65536u, (5u << 20) + 123u};
+    for (uint32_t c = 0u; c < ds::DS_NUM_CHIPS; ++c) {
+        uint64_t base_off = 0x00100000ull + uint64_t(c) * 0x10000ull;
+        for (uint32_t ch = 0u; ch < ds::DS_DRAM_CHANNELS; ++ch) {
+            const size_t nbytes = (ch == 3u) ? sizes[3] : sizes[ch % 3u];
+            SyntheticWrite sw{};
+            sw.ch = ch;
+            sw.dram_offset = base_off + uint64_t(ch) * 0x01000000ull;
+            sw.data.resize(nbytes);
+            uint32_t seed = 0x9E3779B9u ^ (c * 131u + ch * 17u);
+            for (size_t i = 0u; i < nbytes; ++i) {
+                seed = seed * 1664525u + 1013904223u;
+                sw.data[i] = static_cast<uint8_t>(seed >> 24u);
+            }
+            expected[c].push_back(std::move(sw));
+        }
+    }
+
+    ds::DsWeightCacheWriter writer;
+    if (!writer.open(cache_root, key, &err)) {
+        fail("weight_cache: writer.open failed: " + err);
+    }
+
+    // Record concurrently from 4 chip threads (verifies lock-free per-chip thread safety).
+    std::vector<std::thread> rec_threads;
+    for (uint32_t c = 0u; c < ds::DS_NUM_CHIPS; ++c) {
+        rec_threads.emplace_back([&, c]() {
+            for (const auto &sw : expected[c]) {
+                writer.record(c, sw.ch, sw.dram_offset, sw.data.data(), sw.data.size());
+            }
+        });
+    }
+    for (auto &t : rec_threads) t.join();
+
+    if (!writer.finalize(plan.layers, plan, exported_slots, &err)) {
+        fail("weight_cache: writer.finalize failed: " + err);
+    }
+
+    // Validate negative key mismatch check.
+    {
+        ds::DsWeightCacheKey bad_key = key;
+        bad_key.fixed_count = 5u;
+        ds::DsWeightCacheReader bad_reader;
+        if (bad_reader.open_and_validate(cache_root, bad_key, &plan, &err)) {
+            fail("weight_cache: mismatched key unexpectedly succeeded");
+        }
+    }
+
+    // Open & validate with matching key + plan.
+    ds::DsWeightCacheReader reader;
+    if (!reader.open_and_validate(cache_root, key, &plan, &err)) {
+        fail("weight_cache: reader.open_and_validate failed: " + err);
+    }
+    if (!reader.plan_fields().matches_plan(plan) ||
+        std::memcmp(reader.layer_descs().data(), plan.layers.data(),
+                    plan.layers.size() * sizeof(DsLayerDesc)) != 0) {
+        fail("weight_cache: manifest plan/descs mismatch");
+    }
+
+    // Replay in parallel across 4 chip threads into a thread-safe mock session.
+    struct MockReplaySession {
+        std::array<std::vector<SyntheticWrite>, ds::DS_NUM_CHIPS> got{};
+        std::array<uint32_t, ds::DS_NUM_CHIPS> fences{};
+        void write_dram(size_t r, uint32_t ch, uint64_t offset, const void *data, size_t bytes) {
+            SyntheticWrite sw{};
+            sw.ch = ch;
+            sw.dram_offset = offset;
+            const auto *p = static_cast<const uint8_t *>(data);
+            sw.data.assign(p, p + bytes);
+            got[r].push_back(std::move(sw));
+        }
+        void read_dram(size_t r, uint32_t /*ch*/, uint64_t /*offset*/, void *data, size_t bytes) {
+            std::memset(data, 0, bytes);
+            fences[r]++;
+        }
+    } mock_sess;
+
+    if (!reader.replay_to_session(mock_sess, true, &err)) {
+        fail("weight_cache: replay_to_session failed: " + err);
+    }
+
+    size_t total_records = 0u;
+    for (uint32_t c = 0u; c < ds::DS_NUM_CHIPS; ++c) {
+        if (mock_sess.fences[c] != 1u) {
+            fail("weight_cache: missing read_dram fence on chip " + std::to_string(c));
+        }
+        if (mock_sess.got[c].size() != expected[c].size()) {
+            fail("weight_cache: record count mismatch on chip " + std::to_string(c));
+        }
+        for (size_t i = 0u; i < expected[c].size(); ++i) {
+            const auto &e = expected[c][i];
+            const auto &g = mock_sess.got[c][i];
+            if (g.ch != e.ch || g.dram_offset != e.dram_offset || g.data != e.data) {
+                fail("weight_cache: byte mismatch on chip " + std::to_string(c) + " rec " + std::to_string(i));
+            }
+            ++total_records;
+        }
+    }
+
+    // Verify DsExpertStore::restore_cached_slots restores fixed flags, slot_table, and exact LRU order.
+    ds::DsExpertStore restored_store;
+    if (!restored_store.init(0u, 8u, plan.expert_pool_dram_addr, plan.expert_slot_stride, false, &err)) {
+        fail("weight_cache: restored_store.init failed: " + err);
+    }
+    if (!restored_store.restore_cached_slots(reader.hot_experts(), &err)) {
+        fail("weight_cache: restore_cached_slots failed: " + err);
+    }
+    if (restored_store.fixed_count() != orig_store.fixed_count()) {
+        fail("weight_cache: restored fixed_count mismatch");
+    }
+    for (uint16_t e = 0u; e < 8u; ++e) {
+        if (restored_store.slot_of(2u, e) != orig_store.slot_of(2u, e) ||
+            restored_store.slot_table()[2][e] != orig_store.slot_table()[2][e] ||
+            restored_store.is_fixed(2u, e) != orig_store.is_fixed(2u, e)) {
+            fail("weight_cache: restored slot mapping mismatch for expert " + std::to_string(e));
+        }
+    }
+    // Allocating one new dynamic slot must evict (2, 6), NOT (2, 7) (which was touched) and NOT fixed 0..3.
+    uint32_t new_addr = 0u;
+    bool already_res = false;
+    if (!restored_store.allocate_slot_for_device_pull(2u, 99u, new_addr, &already_res, &err) || already_res) {
+        fail("weight_cache: allocate_slot_for_device_pull after restore failed");
+    }
+    if (restored_store.slot_of(2u, 6u) >= 0 || restored_store.slot_of(2u, 7u) < 0) {
+        fail("weight_cache: restored LRU eviction order mismatch (expected (2,6) evicted and (2,7) kept)");
+    }
+
+    std::filesystem::remove_all(cache_root, ec);
+    std::printf("[PASS] Stage-14B DsWeightCache round-trip: %zu records (%.2f MiB across 4 chips x 8 ch) "
+                "byte-exact + DsExpertStore LRU restore verified\n",
+                total_records, double(reader.total_bytes()) / double(1ull << 20));
+}
+
 } // namespace
 
 int main() {
@@ -634,6 +820,7 @@ int main() {
     test_safetensors_schema(st);
     test_packed_experts_and_store(st);
     test_cpu_experts_avx512(st);
+    test_weight_cache_roundtrip();
     std::printf("ALL DS-STORE TESTS PASSED\n");
     return 0;
 }

@@ -362,7 +362,7 @@ def rules(ctx):
              'src/worker_5r_entry.S', 'src/worker_ds_dec.cpp'],
         )
     for ds_file in ('ds_safetensors.cpp', 'ds_expert_store.cpp', 'ds_model_loader.cpp', 'ds_dspark.cpp',
-                    'test_ds_store.cpp'):
+                    'ds_weight_cache.cpp', 'test_ds_store.cpp'):
         ds_obj = f'_out/{ds_file.replace(".cpp", ".o")}'
         ctx.rule(ds_obj, f'src/{ds_file}',
                  cmd=['g++', *compile_opts, '-MMD', '-c', f'src/{ds_file}', '-o', ds_obj],
@@ -390,7 +390,8 @@ def rules(ctx):
              cmd=['g++', *compile_opts, '-MMD', '-c', 'src/test_ds_stage5_spec.cpp', '-o', '_out/test_ds_stage5_spec.o'],
              depfile='_out/test_ds_stage5_spec.d')
     ds_store_test_objs = ['_out/test_ds_store.o', '_out/ds_safetensors.o', '_out/ds_expert_store.o',
-                          '_out/ds_cpu_experts.o', '_out/yyjson.o']
+                          '_out/ds_model_loader.o', '_out/ds_weight_cache.o', '_out/ds_cpu_experts.o',
+                          '_out/requant.o', '_out/yyjson.o']
     ctx.rule('_out/test-ds-store', ds_store_test_objs,
              cmd=['g++', *compile_opts, *ds_store_test_objs, '-o', '_out/test-ds-store', '-lpthread'])
     ds_stage1_objs = ['_out/test_ds_dec_stage1.o', '_out/tt_backend.o', '_out/tensor.o', '_out/requant.o',
@@ -424,7 +425,8 @@ def rules(ctx):
     ds_stage5_spec_objs = ['_out/test_ds_stage5_spec.o', '_out/tt_backend.o', '_out/tensor.o', '_out/requant.o',
                            '_out/unicode.o', '_out/tt_matvec_v3.o', '_out/tt_matvec_v4.o',
                            '_out/ds_safetensors.o', '_out/ds_expert_store.o', '_out/ds_model_loader.o',
-                           '_out/ds_dspark.o', '_out/ds_cpu_experts.o', '_out/yyjson.o', '_out/json.o']
+                           '_out/ds_dspark.o', '_out/ds_weight_cache.o', '_out/ds_cpu_experts.o',
+                           '_out/yyjson.o', '_out/json.o']
     ctx.rule('_out/test-ds-stage5-spec', ds_stage5_spec_objs,
              cmd=['g++', *compile_opts, *ds_stage5_spec_objs, '-o', '_out/test-ds-stage5-spec', '-ldl', '-lpthread'])
 
@@ -440,7 +442,8 @@ def rules(ctx):
              depfile='_out/tt_backend.pic.d')
     ds_pic_objs.append('_out/tt_backend.pic.o')
     for pic_cpp in ('tensor.cpp', 'requant.cpp', 'unicode.cpp', 'json.cpp',
-                    'ds_safetensors.cpp', 'ds_expert_store.cpp', 'ds_model_loader.cpp', 'ds_dspark.cpp'):
+                    'ds_safetensors.cpp', 'ds_expert_store.cpp', 'ds_model_loader.cpp', 'ds_dspark.cpp',
+                    'ds_weight_cache.cpp'):
         pic_obj = f'_out/{pic_cpp.replace(".cpp", ".pic.o")}'
         ctx.rule(pic_obj, f'src/{pic_cpp}',
                  cmd=['g++', *pic_opts, '-MMD', '-c', f'src/{pic_cpp}', '-o', pic_obj],

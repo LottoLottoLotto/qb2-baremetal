@@ -6,6 +6,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 #include <utility>
@@ -88,6 +89,12 @@ class TtQb2Session {
 
     void write_dram(size_t r, uint32_t ch, uint64_t offset, const void *data, size_t bytes);
     void read_dram(size_t r, uint32_t ch, uint64_t offset, void *data, size_t bytes);
+
+    // Optional tap invoked after each write_dram() (e.g. Stage-14B persistent NVMe weight cache).
+    // Default is empty (zero overhead). Must be thread-safe across distinct chips r=0..num_chips-1.
+    using WriteDramTapFn =
+        std::function<void(size_t r, uint32_t ch, uint64_t offset, const void *data, size_t bytes)>;
+    void set_write_dram_tap(WriteDramTapFn fn);
 
     // Host-side NOC-DMA buffer (Device-to-Host PCIe NOC0 writes directly into Host RAM).
     // On libttsim.so returns empty HostDmaBuf{} (ptr == nullptr, noc_addr == 0).

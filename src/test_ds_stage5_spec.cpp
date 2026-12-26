@@ -22,6 +22,7 @@
 #include "ds_fw_common.h"
 #include "ds_model_loader.h"
 #include "ds_safetensors.h"
+#include "ds_weight_cache.h"
 #include "nc_ttq.h"
 #include "tt_qb2_session.h"
 
@@ -492,6 +493,7 @@ int main(int argc, char **argv) {
     bool fixed_depth = false;
     bool use_ngram = true;
     uint32_t default_pf_flags = 0u;
+    std::string weight_cache_dir = ds::ds_default_weight_cache_dir();
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--sim") == 0 && i + 1 < argc) sim_path = argv[++i];
         else if (std::strcmp(argv[i], "--max-gen") == 0 && i + 1 < argc) max_gen = uint32_t(std::strtoul(argv[++i], nullptr, 10));
@@ -499,6 +501,8 @@ int main(int argc, char **argv) {
         else if (std::strcmp(argv[i], "--conf-thresh") == 0 && i + 1 < argc) conf_thresh = std::strtof(argv[++i], nullptr);
         else if (std::strcmp(argv[i], "--fixed-depth") == 0) fixed_depth = true;
         else if (std::strcmp(argv[i], "--no-ngram") == 0) use_ngram = false;
+        else if (std::strcmp(argv[i], "--weight-cache") == 0 && i + 1 < argc) weight_cache_dir = argv[++i];
+        else if (std::strcmp(argv[i], "--no-weight-cache") == 0) weight_cache_dir.clear();
         else if (std::strcmp(argv[i], "--prefill-mode") == 0 && i + 1 < argc) {
             const char *pm = argv[++i];
             if (std::strcmp(pm, "fast") == 0) default_pf_flags |= DS_PF_FLAG_FAST_TOPK4;
@@ -1329,32 +1333,7 @@ int main(int argc, char **argv) {
         }
         const auto *embed_bf16 = reinterpret_cast<const uint16_t *>(emb->data);
 
-        // 1. Load all 40 main layers + Target LM Head
-        const auto t_load0 = std::chrono::steady_clock::now();
-        for (uint32_t l = 0u; l < DS_NUM_LAYERS; ++l) {
-            if (!ds::ds_load_layer_weights_decode(sess, st, plan, l, &err)) {
-                throw std::runtime_error("ds_load_layer_weights_decode(" + std::to_string(l) + ") failed: " + err);
-            }
-            if ((l + 1u) % 10u == 0u) {
-                const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_load0).count();
-                std::printf("  loaded %u/40 main layers (%.1f s)\n", l + 1u, sec);
-            }
-        }
-        if (!ds::ds_load_lm_head_weights_decode(sess, st, plan, &err)) {
-            throw std::runtime_error("ds_load_lm_head_weights_decode failed: " + err);
-        }
-        const double main_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_load0).count();
-        std::printf("[PASS] All 40 main layers + Engram + Far-KV + Target LM Head loaded in %.1f s\n", main_sec);
-
-        // 2. Load ALL DSpark weights (3 MTP layers + 384 MXFP4 experts + Markov head + BFP4_b Draft LM Head)
-        const auto t_dsp0 = std::chrono::steady_clock::now();
-        if (!ds::ds_load_dspark_weights_4chip(sess, st, plan, true, 8u, &err)) {
-            throw std::runtime_error("ds_load_dspark_weights_4chip failed: " + err);
-        }
-        const double dsp_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_dsp0).count();
-        std::printf("[PASS] All 3 DSpark layers + 384 MXFP4 experts + BFP4_b Draft LM Head loaded in %.1f s\n", dsp_sec);
-
-        // 3. Initialize Zen-5 AVX-512 Direct-Safetensors CPU Expert Engine (cold-miss offload, 0 eviction!)
+        // 1. Initialize Zen-5 AVX-512 Direct-Safetensors CPU Expert Engine & DsExpertStore metadata
         ds::DsCpuExperts cpu_experts;
         const auto t_cpu0 = std::chrono::steady_clock::now();
         if (!cpu_experts.init(st, 0u, &err)) {
@@ -1365,7 +1344,6 @@ int main(int argc, char **argv) {
         std::printf("[PASS] Zen-5 AVX-512 DsCpuExperts initialized (%u threads, 15,360 experts indexed in %.1f ms)\n",
                     cpu_experts.num_threads(), cpu_init_ms);
 
-        // 4. Stage-9B: Preload 4,394 hottest experts as permanently pinned + 1,024 dynamic LRU slots in GDDR6!
         ds::DsExpertStore store;
         if (!store.init(4u, plan.expert_pool_num_slots, plan.expert_pool_dram_addr, plan.expert_slot_stride, false,
                         &err)) {
@@ -1381,13 +1359,114 @@ int main(int argc, char **argv) {
         }
         const size_t hot_pinned =
             (plan.expert_pool_num_slots > 1024u) ? (plan.expert_pool_num_slots - 1024u) : plan.expert_pool_num_slots;
-        const auto t_pre0 = std::chrono::steady_clock::now();
-        const size_t n_preloaded = store.preload_hot_experts(
-            expert_counts, hot_pinned, true, &err, plan.expert_pool_num_slots);
-        const double pre_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_pre0).count();
-        std::printf("[PASS] Preloaded %zu/%u hottest experts in GDDR6 (%u fixed + %zu dynamic LRU) in %.1f s (Stage-9B)\n",
-                    n_preloaded, plan.expert_pool_num_slots, store.fixed_count(),
-                    n_preloaded - size_t(store.fixed_count()), pre_sec);
+        const size_t dynamic_slots = size_t(plan.expert_pool_num_slots) - hot_pinned;
+
+        // 2. Stage-14B: Try persistent NVMe pre-packed weight cache warm boot (~15-22 s vs ~134 s cold)!
+        ds::DsWeightCacheKey wckey{};
+        wckey.checkpoint_dir = kCheckpointDir;
+        wckey.experts_bin_path = kExpertsBinPath;
+        wckey.expert_use_path = kExpertUsePath;
+        wckey.num_chips = uint32_t(nchips);
+        wckey.expert_pool_num_slots = plan.expert_pool_num_slots;
+        wckey.fixed_count = uint32_t(hot_pinned);
+        wckey.dynamic_slots = uint32_t(dynamic_slots);
+
+        bool warm_loaded = false;
+        if (!weight_cache_dir.empty()) {
+            ds::DsWeightCacheReader reader;
+            std::string cache_err;
+            if (reader.open_and_validate(weight_cache_dir, wckey, &plan, &cache_err)) {
+                const auto t_warm0 = std::chrono::steady_clock::now();
+                if (!reader.replay_to_session(sess, ds::ds_session_parallel_dram_safe(sess), &err)) {
+                    throw std::runtime_error("DsWeightCacheReader::replay_to_session failed: " + err);
+                }
+                if (!store.restore_cached_slots(reader.hot_experts(), &err)) {
+                    throw std::runtime_error("DsExpertStore::restore_cached_slots failed: " + err);
+                }
+                const double warm_sec =
+                    std::chrono::duration<double>(std::chrono::steady_clock::now() - t_warm0).count();
+                const double gib = double(reader.total_bytes()) / double(1ull << 30);
+                const double gbps = (warm_sec > 0.0) ? (double(reader.total_bytes()) / 1.0e9 / warm_sec) : 0.0;
+                std::printf("[PASS] Warm-loaded 40L + DSpark + %zu GDDR6 experts from NVMe cache (%.2f GiB) in %.1f s (%.2f GB/s)\n",
+                            reader.hot_experts().size(), gib, warm_sec, gbps);
+                warm_loaded = true;
+            } else {
+                std::printf("[ds-stage5-spec] Weight cache miss (%s); will record NVMe cache at %s/%s\n",
+                            cache_err.c_str(), weight_cache_dir.c_str(), wckey.hex_key().c_str());
+            }
+        }
+
+        if (!warm_loaded) {
+            ds::DsWeightCacheWriter writer;
+            bool recording_cache = false;
+            if (!weight_cache_dir.empty()) {
+                std::string cache_err;
+                if (writer.open(weight_cache_dir, wckey, &cache_err)) {
+                    recording_cache = true;
+                    sess.set_write_dram_tap([&writer](size_t r, uint32_t ch, uint64_t offset, const void *data,
+                                                      size_t bytes) {
+                        writer.record(r, ch, offset, data, bytes);
+                    });
+                } else {
+                    std::printf("[ds-stage5-spec] WARNING: could not open weight cache for writing (%s); continuing uncached\n",
+                                cache_err.c_str());
+                }
+            }
+            struct TapResetGuard {
+                TtQb2Session &s;
+                ~TapResetGuard() { s.set_write_dram_tap(nullptr); }
+            } tap_guard{sess};
+
+            // 2a. Load all 40 main layers + Target LM Head
+            const auto t_load0 = std::chrono::steady_clock::now();
+            for (uint32_t l = 0u; l < DS_NUM_LAYERS; ++l) {
+                if (!ds::ds_load_layer_weights_decode(sess, st, plan, l, &err)) {
+                    throw std::runtime_error("ds_load_layer_weights_decode(" + std::to_string(l) + ") failed: " + err);
+                }
+                if ((l + 1u) % 10u == 0u) {
+                    const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_load0).count();
+                    std::printf("  loaded %u/40 main layers (%.1f s)\n", l + 1u, sec);
+                }
+            }
+            if (!ds::ds_load_lm_head_weights_decode(sess, st, plan, &err)) {
+                throw std::runtime_error("ds_load_lm_head_weights_decode failed: " + err);
+            }
+            const double main_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_load0).count();
+            std::printf("[PASS] All 40 main layers + Engram + Far-KV + Target LM Head loaded in %.1f s\n", main_sec);
+
+            // 2b. Load ALL DSpark weights (3 MTP layers + 384 MXFP4 experts + Markov head + BFP4_b Draft LM Head)
+            const auto t_dsp0 = std::chrono::steady_clock::now();
+            if (!ds::ds_load_dspark_weights_4chip(sess, st, plan, true, 8u, &err)) {
+                throw std::runtime_error("ds_load_dspark_weights_4chip failed: " + err);
+            }
+            const double dsp_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_dsp0).count();
+            std::printf("[PASS] All 3 DSpark layers + 384 MXFP4 experts + BFP4_b Draft LM Head loaded in %.1f s\n",
+                        dsp_sec);
+
+            // 2c. Stage-9B: Preload 4,394 hottest experts as permanently pinned + 1,024 dynamic LRU slots in GDDR6!
+            const auto t_pre0 = std::chrono::steady_clock::now();
+            const size_t n_preloaded = store.preload_hot_experts(
+                expert_counts, hot_pinned, true, &err, plan.expert_pool_num_slots);
+            const double pre_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_pre0).count();
+            std::printf("[PASS] Preloaded %zu/%u hottest experts in GDDR6 (%u fixed + %zu dynamic LRU) in %.1f s (Stage-9B)\n",
+                        n_preloaded, plan.expert_pool_num_slots, store.fixed_count(),
+                        n_preloaded - size_t(store.fixed_count()), pre_sec);
+
+            sess.set_write_dram_tap(nullptr);
+            if (recording_cache) {
+                const auto t_fin0 = std::chrono::steady_clock::now();
+                std::string cache_err;
+                if (writer.finalize(plan.layers, plan, store.export_resident_slots(), &cache_err)) {
+                    const double fin_sec =
+                        std::chrono::duration<double>(std::chrono::steady_clock::now() - t_fin0).count();
+                    std::printf("[PASS] Committed NVMe weight cache (%s, %.2f GiB, fsync %.1f s)\n",
+                                writer.entry_dir().c_str(),
+                                double(writer.total_bytes_written()) / double(1ull << 30), fin_sec);
+                } else {
+                    std::printf("[ds-stage5-spec] WARNING: weight cache finalize failed (%s)\n", cache_err.c_str());
+                }
+            }
+        }
 
         // 5. Stage-5G/7C: Release 476 GB safetensors page cache & pin ALL non-fixed experts (cold + 512 LRU) in DDR5!
         st.release_page_cache();

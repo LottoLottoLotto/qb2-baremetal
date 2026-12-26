@@ -1838,4 +1838,74 @@ bool DsExpertStore::allocate_slot_for_device_pull(uint16_t layer, uint16_t exper
     return true;
 }
 
+std::vector<DsCachedExpertSlot> DsExpertStore::export_resident_slots() const {
+    std::vector<DsCachedExpertSlot> out;
+    out.reserve(card_slots_);
+    // 1. Export all fixed slots in ascending slot index order.
+    for (uint32_t s = 0u; s < card_slots_; ++s) {
+        const auto &m = card_meta_[s];
+        if (m.occupied && m.fixed) {
+            out.push_back(DsCachedExpertSlot{m.key.layer, m.key.expert, s, 1u});
+        }
+    }
+    // 2. Export all dynamic slots in exact LRU -> MRU order so restore_cached_slots reproduces the LRU list.
+    int32_t cur = card_lru_head_;
+    while (cur >= 0) {
+        const auto s = static_cast<uint32_t>(cur);
+        const auto &m = card_meta_[s];
+        if (m.occupied && !m.fixed) {
+            out.push_back(DsCachedExpertSlot{m.key.layer, m.key.expert, s, 0u});
+        }
+        cur = m.lru_next;
+    }
+    return out;
+}
+
+bool DsExpertStore::restore_cached_slots(const std::vector<DsCachedExpertSlot> &slots, std::string *err) {
+    if (card_slots_ == 0u) {
+        if (err) *err = "restore_cached_slots: store not initialized";
+        return false;
+    }
+    std::memset(ds_slot_table_, 0, sizeof(ds_slot_table_));
+    std::memset(slot_of_, -1, sizeof(slot_of_));
+    fixed_count_ = 0u;
+    card_meta_.assign(card_slots_, CardSlotMeta{});
+    card_lru_head_ = -1;
+    card_lru_tail_ = -1;
+
+    for (const auto &entry : slots) {
+        if (entry.layer >= DS_NUM_LAYERS || entry.expert >= DS_NUM_ROUTED_EXPERTS ||
+            entry.slot_idx >= card_slots_) {
+            if (err) *err = "restore_cached_slots: entry out of range";
+            return false;
+        }
+        auto &m = card_meta_[entry.slot_idx];
+        if (m.occupied || slot_of_[entry.layer][entry.expert] >= 0) {
+            if (err) *err = "restore_cached_slots: duplicate slot or expert";
+            return false;
+        }
+        m.key = DsExpertKey{entry.layer, entry.expert};
+        m.occupied = true;
+        m.fixed = (entry.is_fixed != 0u);
+        m.lease_count = 0u;
+        slot_of_[entry.layer][entry.expert] = static_cast<int32_t>(entry.slot_idx);
+        ds_slot_table_[entry.layer][entry.expert] = static_cast<uint32_t>(slot_dram_address(entry.slot_idx));
+        if (m.fixed) {
+            ++fixed_count_;
+        } else {
+            card_lru_push_mru(entry.slot_idx);
+        }
+    }
+
+    card_free_.clear();
+    card_free_.reserve(card_slots_);
+    for (uint32_t i = card_slots_; i > 0u; --i) {
+        const uint32_t s = i - 1u;
+        if (!card_meta_[s].occupied) {
+            card_free_.push_back(s);
+        }
+    }
+    return true;
+}
+
 } // namespace ds
