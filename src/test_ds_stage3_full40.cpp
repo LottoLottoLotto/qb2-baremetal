@@ -103,19 +103,32 @@ struct EngramTables {
         size_t pos = 0u;
         while (pos + 30u <= fsz && rd32(raw.data() + pos) == 0x04034B50u) {
             const uint16_t method = rd16(raw.data() + pos + 8u);
-            const uint32_t csize = rd32(raw.data() + pos + 18u);
+            uint64_t csize = rd32(raw.data() + pos + 18u);
             const uint16_t nlen = rd16(raw.data() + pos + 26u);
             const uint16_t elen = rd16(raw.data() + pos + 28u);
             if (method != 0u) {
                 throw std::runtime_error("Compressed entry in tables.npz not supported");
             }
             const std::string name(reinterpret_cast<const char *>(raw.data() + pos + 30u), nlen);
+            if (csize == 0xFFFFFFFFull && elen >= 12u) {
+                const uint8_t *ex = raw.data() + pos + 30u + nlen;
+                size_t eo = 0u;
+                while (eo + 4u <= elen) {
+                    const uint16_t eid = rd16(ex + eo);
+                    const uint16_t esz = rd16(ex + eo + 2u);
+                    if (eid == 0x0001u && esz >= 8u && eo + 4u + 8u <= elen) {
+                        std::memcpy(&csize, ex + eo + 4u, 8u);
+                        break;
+                    }
+                    eo += 4u + esz;
+                }
+            }
             const size_t data_off = pos + 30u + nlen + elen;
             if (data_off + csize > fsz) {
                 throw std::runtime_error("Truncated zip entry in tables.npz");
             }
-            entries[name] = {raw.data() + data_off, csize};
-            pos = data_off + csize;
+            entries[name] = {raw.data() + data_off, size_t(csize)};
+            pos = data_off + size_t(csize);
         }
 
         auto copy_arr = [&](const std::string &name, void *dst, size_t expected_bytes) {
