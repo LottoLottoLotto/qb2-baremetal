@@ -12,6 +12,7 @@
 #pragma GCC diagnostic pop
 
 #include <algorithm>
+#include <atomic>
 #include <cerrno>
 #include <condition_variable>
 #include <cstring>
@@ -808,6 +809,112 @@ DsChipUploadPool &ds_chip_upload_pool() {
     return pool;
 }
 
+namespace {
+
+// Persistent parallel CPU worker pool for MXFP4 safetensors packing & O_DIRECT pread.
+class DsPackThreadPool {
+  public:
+    static constexpr size_t kMaxThreads = 16u;
+
+    DsPackThreadPool() {
+        const unsigned hw = std::thread::hardware_concurrency();
+        n_threads_ = std::max<size_t>(2u, std::min<size_t>(kMaxThreads, hw ? size_t(hw) : 8u));
+        workers_.reserve(n_threads_);
+        for (size_t i = 0u; i < n_threads_; ++i) {
+            workers_.emplace_back([this]() { worker_loop(); });
+        }
+    }
+
+    ~DsPackThreadPool() {
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            stop_ = true;
+            ++epoch_;
+        }
+        cv_work_.notify_all();
+        for (auto &t : workers_) {
+            if (t.joinable()) t.join();
+        }
+    }
+
+    void parallel_for(size_t count, size_t max_workers, const std::function<void(size_t)> &fn) {
+        if (count == 0u) return;
+        if (count == 1u || max_workers <= 1u) {
+            for (size_t i = 0u; i < count; ++i) fn(i);
+            return;
+        }
+        std::lock_guard<std::mutex> call_lk(call_mu_);
+        const size_t active = std::min<size_t>({count, max_workers, n_threads_});
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            fn_ = &fn;
+            total_ = count;
+            next_idx_.store(0u, std::memory_order_relaxed);
+            active_limit_ = active;
+            joined_ = 0u;
+            pending_ = active;
+            ++epoch_;
+        }
+        cv_work_.notify_all();
+        {
+            std::unique_lock<std::mutex> lk(mu_);
+            cv_done_.wait(lk, [&]() { return pending_ == 0u; });
+            fn_ = nullptr;
+        }
+    }
+
+  private:
+    void worker_loop() {
+        uint64_t seen_epoch = 0u;
+        for (;;) {
+            const std::function<void(size_t)> *fn = nullptr;
+            size_t total = 0u;
+            {
+                std::unique_lock<std::mutex> lk(mu_);
+                cv_work_.wait(lk, [&]() { return stop_ || (epoch_ != seen_epoch && joined_ < active_limit_); });
+                if (stop_) return;
+                seen_epoch = epoch_;
+                ++joined_;
+                fn = fn_;
+                total = total_;
+            }
+            for (;;) {
+                const size_t idx = next_idx_.fetch_add(1u, std::memory_order_relaxed);
+                if (idx >= total) break;
+                (*fn)(idx);
+            }
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                if (--pending_ == 0u) {
+                    cv_done_.notify_one();
+                }
+            }
+        }
+    }
+
+    size_t n_threads_ = 0u;
+    std::mutex call_mu_;
+    std::mutex mu_;
+    std::condition_variable cv_work_;
+    std::condition_variable cv_done_;
+    const std::function<void(size_t)> *fn_ = nullptr;
+    size_t total_ = 0u;
+    std::atomic<size_t> next_idx_{0u};
+    size_t active_limit_ = 0u;
+    size_t joined_ = 0u;
+    size_t pending_ = 0u;
+    uint64_t epoch_ = 0u;
+    bool stop_ = false;
+    std::vector<std::thread> workers_;
+};
+
+DsPackThreadPool &ds_pack_thread_pool() {
+    static DsPackThreadPool pool;
+    return pool;
+}
+
+} // namespace
+
 // --- DsExpertStore ---
 
 DsExpertStore::DsExpertStore() {
@@ -994,44 +1101,117 @@ int32_t DsExpertStore::ensure_in_host(uint16_t layer, uint16_t expert, std::stri
 }
 
 size_t DsExpertStore::preload_hot_experts(const uint32_t counts[DS_NUM_LAYERS][DS_NUM_ROUTED_EXPERTS],
-                                          size_t hot_slots, bool load_bytes, std::string *err) {
+                                          size_t hot_slots, bool load_bytes, std::string *err,
+                                          size_t fill_total_slots) {
     if (hot_slots >= card_slots_) {
         hot_slots = card_slots_ > 0u ? (card_slots_ - 1u) : 0u;
     }
+    const size_t target_total =
+        std::min<size_t>(size_t(card_slots_), std::max<size_t>(hot_slots, fill_total_slots));
     const auto ranked = ds_rank_experts_by_use(counts);
-    size_t placed = 0u;
 
+    struct PreloadItem {
+        DsExpertKey key{};
+        uint32_t slot = 0u;
+        bool fixed = true;
+    };
+    std::vector<PreloadItem> items;
+    items.reserve(target_total);
     for (const DsExpertKey &k : ranked) {
-        if (placed >= hot_slots || card_free_.empty()) break;
+        if (items.size() >= target_total || card_free_.empty()) break;
         if (slot_of_[k.layer][k.expert] >= 0) continue;
-
         const uint32_t slot = card_free_.back();
         card_free_.pop_back();
+        const bool is_fixed = (items.size() < hot_slots);
+        items.push_back(PreloadItem{k, slot, is_fixed});
+    }
 
-        const bool have_source = (packed_ != nullptr && packed_->contains(k.layer, k.expert)) || (sf_ != nullptr);
-        if (load_bytes && have_source) {
-            const int32_t hslot = ensure_in_host(k.layer, k.expert, err);
-            if (hslot < 0) {
-                card_free_.push_back(slot);
-                return placed;
-            }
-            if (upload_fn_) {
+    if (items.empty()) return 0u;
+
+    const bool can_load = load_bytes && (packed_ != nullptr || sf_ != nullptr);
+    constexpr size_t kBatch = 16u;
+    DsHugeBuffer scratch;
+    const size_t batch_n = std::min<size_t>(kBatch, items.size());
+    if (can_load) {
+        if (!scratch.allocate(batch_n * size_t(DS_NUM_CHIPS) * DS_EXPERT_STEP, false, err)) {
+            for (const auto &it : items) card_free_.push_back(it.slot);
+            return 0u;
+        }
+    }
+
+    size_t placed = 0u;
+    std::vector<uint32_t> dynamic_slots;
+    dynamic_slots.reserve(target_total > hot_slots ? (target_total - hot_slots) : 0u);
+
+    for (size_t base = 0u; base < items.size(); base += kBatch) {
+        const size_t cur_n = std::min<size_t>(kBatch, items.size() - base);
+        std::vector<bool> ok(cur_n, true);
+        std::vector<bool> loaded(cur_n, false);
+        std::vector<std::string> errs(cur_n);
+
+        if (can_load) {
+            ds_pack_thread_pool().parallel_for(cur_n, 16u, [&](size_t j) {
+                const DsExpertKey k = items[base + j].key;
                 uint8_t *ptrs[DS_NUM_CHIPS];
-                host_slot_ptrs(static_cast<uint32_t>(hslot), ptrs);
-                const uint8_t *cptrs[DS_NUM_CHIPS] = {ptrs[0], ptrs[1], ptrs[2], ptrs[3]};
-                upload_fn_(slot, slot_dram_address(slot), cptrs);
-                stats_.uploads++;
-            }
+                uint8_t *ebase = scratch.data() + j * size_t(DS_NUM_CHIPS) * DS_EXPERT_STEP;
+                for (uint32_t c = 0u; c < DS_NUM_CHIPS; ++c) {
+                    ptrs[c] = ebase + size_t(c) * DS_EXPERT_STEP;
+                }
+                if (packed_ != nullptr && packed_->contains(k.layer, k.expert)) {
+                    ok[j] = packed_->read_expert(k.layer, k.expert, ptrs, true, &errs[j]);
+                    loaded[j] = ok[j];
+                } else if (sf_ != nullptr) {
+                    ok[j] = ds_pack_expert_from_safetensors(*sf_, k.layer, k.expert, ptrs, &errs[j]);
+                    loaded[j] = ok[j];
+                }
+            });
         }
 
-        card_meta_[slot].key = k;
-        card_meta_[slot].occupied = true;
-        card_meta_[slot].fixed = true;
-        card_meta_[slot].lease_count = 0u;
-        slot_of_[k.layer][k.expert] = static_cast<int32_t>(slot);
-        ds_slot_table_[k.layer][k.expert] = static_cast<uint32_t>(slot_dram_address(slot));
-        fixed_count_++;
-        placed++;
+        for (size_t j = 0u; j < cur_n; ++j) {
+            const auto &it = items[base + j];
+            if (!ok[j]) {
+                if (err && err->empty()) *err = errs[j];
+                for (size_t r = base + j; r < items.size(); ++r) {
+                    card_free_.push_back(items[r].slot);
+                }
+                // Push already-placed dynamic slots onto LRU (least hot first -> evicted first)
+                for (auto rit = dynamic_slots.rbegin(); rit != dynamic_slots.rend(); ++rit) {
+                    card_lru_push_mru(*rit);
+                }
+                return placed;
+            }
+            if (loaded[j]) {
+                stats_.disk_reads++;
+                if (upload_fn_) {
+                    uint8_t *ebase = scratch.data() + j * size_t(DS_NUM_CHIPS) * DS_EXPERT_STEP;
+                    const uint8_t *cptrs[DS_NUM_CHIPS] = {
+                        ebase + 0u * DS_EXPERT_STEP,
+                        ebase + 1u * DS_EXPERT_STEP,
+                        ebase + 2u * DS_EXPERT_STEP,
+                        ebase + 3u * DS_EXPERT_STEP,
+                    };
+                    upload_fn_(it.slot, slot_dram_address(it.slot), cptrs);
+                    stats_.uploads++;
+                }
+            }
+            card_meta_[it.slot].key = it.key;
+            card_meta_[it.slot].occupied = true;
+            card_meta_[it.slot].fixed = it.fixed;
+            card_meta_[it.slot].lease_count = 0u;
+            slot_of_[it.key.layer][it.key.expert] = static_cast<int32_t>(it.slot);
+            ds_slot_table_[it.key.layer][it.key.expert] = static_cast<uint32_t>(slot_dram_address(it.slot));
+            if (it.fixed) {
+                fixed_count_++;
+            } else {
+                dynamic_slots.push_back(it.slot);
+            }
+            placed++;
+        }
+    }
+
+    // Push dynamic preloaded slots onto card LRU in reverse hotness order so the least-hot is evicted first.
+    for (auto rit = dynamic_slots.rbegin(); rit != dynamic_slots.rend(); ++rit) {
+        card_lru_push_mru(*rit);
     }
     return placed;
 }
@@ -1043,7 +1223,7 @@ bool DsExpertStore::require(uint16_t layer, const uint16_t *experts, size_t coun
         return false;
     }
 
-    // First pin leases for any already-resident experts so they cannot be evicted during this call.
+    // 1. Pin leases for all already-resident experts so they cannot be evicted during this call.
     for (size_t i = 0u; i < count; ++i) {
         const uint16_t e = experts[i];
         if (e >= DS_NUM_ROUTED_EXPERTS) {
@@ -1056,9 +1236,20 @@ bool DsExpertStore::require(uint16_t layer, const uint16_t *experts, size_t coun
         }
     }
 
+    struct MissWork {
+        uint16_t expert = 0u;
+        uint32_t card_slot = 0u;
+        int32_t host_slot = -1;
+        uint32_t lease_count = 1u;
+        bool need_load = false;
+    };
+    std::vector<MissWork> misses;
+    std::vector<int32_t> miss_idx_for_req(count, -1);
+
+    // 2. Handle hits immediately and collect unique misses + allocate their card slots.
     for (size_t i = 0u; i < count; ++i) {
         const uint16_t e = experts[i];
-        int32_t s = slot_of_[layer][e];
+        const int32_t s = slot_of_[layer][e];
         if (s >= 0) {
             stats_.hits++;
             if (!card_meta_[static_cast<size_t>(s)].fixed) {
@@ -1066,6 +1257,21 @@ bool DsExpertStore::require(uint16_t layer, const uint16_t *experts, size_t coun
                 card_lru_push_mru(static_cast<uint32_t>(s));
             }
             out_slots[i] = static_cast<uint32_t>(s);
+            continue;
+        }
+
+        // Check if this expert is already in `misses` (duplicate within `experts[]`).
+        int32_t existing_m = -1;
+        for (size_t m = 0u; m < misses.size(); ++m) {
+            if (misses[m].expert == e) {
+                existing_m = static_cast<int32_t>(m);
+                break;
+            }
+        }
+        if (existing_m >= 0) {
+            stats_.hits++;
+            misses[static_cast<size_t>(existing_m)].lease_count++;
+            miss_idx_for_req[i] = existing_m;
             continue;
         }
 
@@ -1077,36 +1283,128 @@ bool DsExpertStore::require(uint16_t layer, const uint16_t *experts, size_t coun
         } else {
             const int32_t victim = card_evict_lru();
             if (victim < 0) {
+                for (const auto &mw : misses) card_free_.push_back(mw.card_slot);
                 if (err) *err = "require: no evictable card slots (all fixed or leased)";
                 return false;
             }
             slot = static_cast<uint32_t>(victim);
         }
 
+        MissWork mw{};
+        mw.expert = e;
+        mw.card_slot = slot;
+        mw.lease_count = 1u;
         const bool have_source = (packed_ != nullptr && packed_->contains(layer, e)) || (sf_ != nullptr);
         if (host_slots_ > 0u && have_source) {
-            const int32_t hslot = ensure_in_host(layer, e, err);
-            if (hslot < 0) {
-                card_free_.push_back(slot);
-                return false;
-            }
-            if (upload_fn_) {
-                uint8_t *ptrs[DS_NUM_CHIPS];
-                host_slot_ptrs(static_cast<uint32_t>(hslot), ptrs);
-                const uint8_t *cptrs[DS_NUM_CHIPS] = {ptrs[0], ptrs[1], ptrs[2], ptrs[3]};
-                upload_fn_(slot, slot_dram_address(slot), cptrs);
-                stats_.uploads++;
+            const int32_t hs = host_of_[layer][e];
+            if (hs >= 0) {
+                host_lru_remove(static_cast<uint32_t>(hs));
+                host_lru_push_mru(static_cast<uint32_t>(hs));
+                mw.host_slot = hs;
+                mw.need_load = false;
+            } else {
+                mw.need_load = true;
             }
         }
+        miss_idx_for_req[i] = static_cast<int32_t>(misses.size());
+        misses.push_back(mw);
+    }
 
-        card_meta_[slot].key = DsExpertKey{layer, e};
-        card_meta_[slot].occupied = true;
-        card_meta_[slot].fixed = false;
-        card_meta_[slot].lease_count = 1u;
-        slot_of_[layer][e] = static_cast<int32_t>(slot);
-        ds_slot_table_[layer][e] = static_cast<uint32_t>(slot_dram_address(slot));
-        card_lru_push_mru(slot);
-        out_slots[i] = slot;
+    if (misses.empty()) {
+        return true;
+    }
+
+    // 3. Upload misses already cached in host RAM immediately (zero packing!).
+    std::vector<size_t> to_load;
+    to_load.reserve(misses.size());
+    for (size_t m = 0u; m < misses.size(); ++m) {
+        if (misses[m].need_load) {
+            to_load.push_back(m);
+        } else if (misses[m].host_slot >= 0 && upload_fn_) {
+            uint8_t *ptrs[DS_NUM_CHIPS];
+            host_slot_ptrs(static_cast<uint32_t>(misses[m].host_slot), ptrs);
+            const uint8_t *cptrs[DS_NUM_CHIPS] = {ptrs[0], ptrs[1], ptrs[2], ptrs[3]};
+            upload_fn_(misses[m].card_slot, slot_dram_address(misses[m].card_slot), cptrs);
+            stats_.uploads++;
+        }
+    }
+
+    // 4. Parallel-pack all host-missing experts in chunks of at most `host_slots_` (normally 1 chunk!).
+    if (!to_load.empty()) {
+        const size_t max_chunk = std::max<size_t>(1u, size_t(host_slots_));
+        for (size_t c0 = 0u; c0 < to_load.size(); c0 += max_chunk) {
+            const size_t cn = std::min<size_t>(max_chunk, to_load.size() - c0);
+            std::vector<uint32_t> hslots(cn, 0u);
+            for (size_t j = 0u; j < cn; ++j) {
+                uint32_t hslot = 0u;
+                if (!host_free_.empty()) {
+                    hslot = host_free_.back();
+                    host_free_.pop_back();
+                } else {
+                    hslot = static_cast<uint32_t>(host_lru_head_);
+                    host_lru_remove(hslot);
+                    const DsExpertKey old_key = host_meta_[hslot].key;
+                    host_of_[old_key.layer][old_key.expert] = -1;
+                    host_meta_[hslot].occupied = false;
+                }
+                hslots[j] = hslot;
+            }
+
+            std::vector<bool> ok(cn, true);
+            std::vector<std::string> errs(cn);
+            ds_pack_thread_pool().parallel_for(cn, 8u, [&](size_t j) {
+                const uint16_t e = misses[to_load[c0 + j]].expert;
+                uint8_t *ptrs[DS_NUM_CHIPS];
+                host_slot_ptrs(hslots[j], ptrs);
+                if (packed_ != nullptr && packed_->contains(layer, e)) {
+                    ok[j] = packed_->read_expert(layer, e, ptrs, true, &errs[j]);
+                } else if (sf_ != nullptr) {
+                    ok[j] = ds_pack_expert_from_safetensors(*sf_, layer, e, ptrs, &errs[j]);
+                }
+            });
+
+            for (size_t j = 0u; j < cn; ++j) {
+                if (!ok[j]) {
+                    if (err && err->empty()) *err = errs[j];
+                    for (size_t k = j; k < cn; ++k) host_free_.push_back(hslots[k]);
+                    for (const auto &mw : misses) card_free_.push_back(mw.card_slot);
+                    return false;
+                }
+                const size_t mi = to_load[c0 + j];
+                const uint16_t e = misses[mi].expert;
+                const uint32_t hs = hslots[j];
+                stats_.disk_reads++;
+                host_meta_[hs].key = DsExpertKey{layer, e};
+                host_meta_[hs].occupied = true;
+                host_of_[layer][e] = static_cast<int32_t>(hs);
+                host_lru_push_mru(hs);
+                misses[mi].host_slot = static_cast<int32_t>(hs);
+
+                if (upload_fn_) {
+                    uint8_t *ptrs[DS_NUM_CHIPS];
+                    host_slot_ptrs(hs, ptrs);
+                    const uint8_t *cptrs[DS_NUM_CHIPS] = {ptrs[0], ptrs[1], ptrs[2], ptrs[3]};
+                    upload_fn_(misses[mi].card_slot, slot_dram_address(misses[mi].card_slot), cptrs);
+                    stats_.uploads++;
+                }
+            }
+        }
+    }
+
+    // 5. Commit card slot metadata and fill out_slots[].
+    for (const auto &mw : misses) {
+        card_meta_[mw.card_slot].key = DsExpertKey{layer, mw.expert};
+        card_meta_[mw.card_slot].occupied = true;
+        card_meta_[mw.card_slot].fixed = false;
+        card_meta_[mw.card_slot].lease_count = mw.lease_count;
+        slot_of_[layer][mw.expert] = static_cast<int32_t>(mw.card_slot);
+        ds_slot_table_[layer][mw.expert] = static_cast<uint32_t>(slot_dram_address(mw.card_slot));
+        card_lru_push_mru(mw.card_slot);
+    }
+    for (size_t i = 0u; i < count; ++i) {
+        if (miss_idx_for_req[i] >= 0) {
+            out_slots[i] = misses[static_cast<size_t>(miss_idx_for_req[i])].card_slot;
+        }
     }
 
     return true;

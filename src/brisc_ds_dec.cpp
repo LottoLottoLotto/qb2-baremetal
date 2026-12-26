@@ -257,6 +257,29 @@ static inline void noc0_read_chunked(uint32_t src_coord, uint32_t src_addr, uint
     }
 }
 
+static inline void noc0_write_async(uint32_t dst_coord, uint32_t dst_addr, uint32_t src_l1, uint32_t bytes,
+                                    uint32_t id = 9u) {
+    const uint32_t base = kNoc0 + 1u * NOC_CMD_BUF_OFFSET;
+    g_noc0_active |= (1u << id);
+    while (PHYS_RD32(base + NOC_CMD_CTRL) != 0u) {
+    }
+    PHYS_WR32(base + NOC_TARG_ADDR_LO, src_l1);
+    PHYS_WR32(base + NOC_TARG_ADDR_MID, 0u);
+    PHYS_WR32(base + NOC_TARG_ADDR_HI, g_my_noc0);
+    PHYS_WR32(base + NOC_RET_ADDR_LO, dst_addr);
+    PHYS_WR32(base + NOC_RET_ADDR_MID, 0u);
+    PHYS_WR32(base + NOC_RET_ADDR_HI, dst_coord);
+    PHYS_WR32(base + NOC_PACKET_TAG, id << 10);
+    PHYS_WR32(base + NOC_CTRL, 0x02u | 0x10u | 0x80u | (1u << 13));
+    PHYS_WR32(base + NOC_AT_LEN_BE, bytes);
+    PHYS_WR32(base + NOC_CMD_CTRL, 1u);
+}
+
+static inline void noc0_wait_wr_ack(uint32_t expected_ack, uint32_t id = 9u) {
+    while ((int32_t)(PHYS_RD32(kNoc0WrAck) - expected_ack) < 0 || !noc_id_idle(kNoc0, id)) {
+    }
+}
+
 [[gnu::noinline, gnu::optimize("Os")]] static void noc1_write_async(uint32_t dst_coord, uint32_t dst_addr,
                                                                      uint32_t src_l1, uint32_t bytes, uint32_t id,
                                                                      uint32_t vc = 0u) {

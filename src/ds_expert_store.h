@@ -236,10 +236,13 @@ class DsExpertStore {
     }
 
     // Preloads up to `hot_slots` most-used experts (from expert_use.npy counts) into fixed on-card slots.
-    // If `packed_` is attached and an expert is present in it, loads from packed file and invokes upload_fn_.
-    // Returns number of hot experts pinned into fixed slots.
+    // If `fill_total_slots > hot_slots`, also preloads the next `(fill_total_slots - hot_slots)` hottest
+    // experts into non-fixed (evictable LRU) on-card slots so 100% of the GDDR6 pool is warm at startup.
+    // When `load_bytes` is true, reads from `packed_` or packs from `sf_` in parallel across up to 16 CPU threads.
+    // Returns total number of experts placed into on-card slots.
     size_t preload_hot_experts(const uint32_t counts[DS_NUM_LAYERS][DS_NUM_ROUTED_EXPERTS],
-                               size_t hot_slots, bool load_bytes = false, std::string *err = nullptr);
+                               size_t hot_slots, bool load_bytes = false, std::string *err = nullptr,
+                               size_t fill_total_slots = 0u);
 
     // Ensures all requested experts in `layer` are resident in on-card slots and increments their lease count.
     // Writes assigned slot indices to `out_slots[0..count-1]`.

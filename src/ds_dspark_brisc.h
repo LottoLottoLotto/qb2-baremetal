@@ -139,8 +139,7 @@ namespace {
         uint32_t q_scr_addr;
         uint32_t _pad;
         float sinks[DS_ATTN_HEADS_CHIP];
-        float cos32[DS_DSPARK_BLOCK_SIZE][32];
-        float sin32[DS_DSPARK_BLOCK_SIZE][32];
+        float cs32[DS_DSPARK_BLOCK_SIZE][64]; // [0..31] = cos32, [32..63] = sin32
     };
     static_assert(sizeof(DsparkAttnMeta) <= 1536u, "DsparkAttnMeta fits in DS_L1_SCALAR_ADDR");
 
@@ -172,74 +171,69 @@ namespace {
                              DS_L1_SCRATCH_ADDR + 0x8000u, false, false);
     }
 
-    // 3. q_norm -> qr[5, 1280] BF16; kv_norm + SWA RoPE -> write all 5 draft keys to swa_ring!
-    if (rank == 0u) {
+    // 3. Parallel 5-core q_norm -> qr[5, 1280] BF16 + kv_norm + SWA RoPE -> swa_ring!
+    if (rank < DS_DSPARK_BLOCK_SIZE) {
+        if (rank > 0u) {
+            noc0_read_sync(c.lead_coord, DS_L1_ATTN_META_ADDR, DS_L1_ATTN_META_ADDR, (1280u + 512u) * 4u);
+            noc0_read_sync(c.lead_coord, DS_L1_SCRATCH_ADDR + rank * 1280u * 4u, DS_L1_SCRATCH_ADDR, 1280u * 4u);
+            noc0_read_sync(c.lead_coord, DS_L1_SCRATCH_ADDR + 0x8000u + rank * DS_HEAD_DIM * 4u,
+                           DS_L1_SCRATCH_ADDR + 0x8000u, DS_HEAD_DIM * 4u);
+        }
         const auto *qn_w = (const float *)DS_L1_ATTN_META_ADDR;
         const auto *kvn_w = (const float *)(DS_L1_ATTN_META_ADDR + 1280u * 4u);
         auto *meta = (DsparkAttnMeta *)DS_L1_SCALAR_ADDR;
-        meta->pos_base = pos_base;
-        meta->swa_ring_addr = ld.swa_ring_addr;
-        meta->q_scr_addr = scr + kDspScrQAll;
-        meta->_pad = 0u;
-        const auto *sinks_src = (const float *)(DS_L1_ATTN_META_ADDR + (1280u + 512u) * 4u) + c.chip_rank * 16u;
-        for (uint32_t h = 0u; h < DS_ATTN_HEADS_CHIP; ++h) {
-            meta->sinks[h] = sinks_src[h];
+        if (rank == 0u) {
+            meta->pos_base = pos_base;
+            meta->swa_ring_addr = ld.swa_ring_addr;
+            meta->q_scr_addr = scr + kDspScrQAll;
+            meta->_pad = 0u;
+            const auto *sinks_src = (const float *)(DS_L1_ATTN_META_ADDR + (1280u + 512u) * 4u) + c.chip_rank * 16u;
+            for (uint32_t h = 0u; h < DS_ATTN_HEADS_CHIP; ++h) {
+                meta->sinks[h] = sinks_src[h];
+            }
         }
-
-        for (uint32_t b = 0u; b < DS_DSPARK_BLOCK_SIZE; ++b) {
-            // q_norm
-            const auto *qa = (const float *)(DS_L1_SCRATCH_ADDR + b * 1280u * 4u);
-            auto *qr_dst = (uint16_t *)(kDspXUntiledL1 + b * 1280u * 2u);
-            float sq_q = 0.0f;
-            for (uint32_t i = 0u; i < 1280u; ++i) {
-                const float v = ds_math::bf16_to_f32(ds_math::f32_to_bf16(qa[i]));
-                sq_q += v * v;
-            }
-            const float inv_q = ds_math::fast_rsqrt(sq_q * (1.0f / 1280.0f) + 1.0e-20f);
-            for (uint32_t i = 0u; i < 1280u; ++i) {
-                const float v = ds_math::bf16_to_f32(ds_math::f32_to_bf16(qa[i]));
-                qr_dst[i] = ds_math::f32_to_bf16(v * inv_q * qn_w[i]);
-            }
-
-            // kv_norm + SWA RoPE -> write to swa_ring[(pos_base + b) % 160]
-            compute_rope_sincos(pos_base + b, false, meta->cos32[b], meta->sin32[b]);
-            const auto *kv_raw = (const float *)(DS_L1_SCRATCH_ADDR + 0x8000u + b * DS_HEAD_DIM * 4u);
-            auto *kv_f32 = (float *)DS_L1_FFN_ACC_ADDR;
-            float sq_k = 0.0f;
-            for (uint32_t d = 0u; d < DS_HEAD_DIM; ++d) {
-                const float v = ds_math::bf16_to_f32(ds_math::f32_to_bf16(kv_raw[d]));
-                kv_f32[d] = v;
-                sq_k += v * v;
-            }
-            const float inv_k = ds_math::fast_rsqrt(sq_k * (1.0f / float(DS_HEAD_DIM)) + 1.0e-20f);
-            for (uint32_t d = 0u; d < DS_HEAD_DIM; ++d) {
-                kv_f32[d] = kv_f32[d] * inv_k * kvn_w[d];
-            }
-            apply_rope_64(kv_f32 + 448u, meta->cos32[b], meta->sin32[b], false);
-            auto *kv_stg = (uint16_t *)DS_L1_H_NORM_ADDR;
-            for (uint32_t d = 0u; d < DS_HEAD_DIM; ++d) {
-                kv_stg[d] = ds_math::f32_to_bf16(kv_f32[d]);
-            }
-            FENCE();
-            const uint32_t slot = (pos_base + b) % DS_SWA_RING;
-            noc0_write_sync(c.dram_noc0[slot & 7u], ld.swa_ring_addr + (slot >> 3) * 1024u, DS_L1_H_NORM_ADDR, 1024u);
-        }
+        auto *qr_dst = (uint16_t *)(kDspXUntiledL1 + rank * 1280u * 2u);
+        auto *kv_stg = (uint16_t *)(DS_L1_Y_ADDR + 0x1000u);
+        float *cs_dst = meta->cs32[rank];
+        q_kv_norm_rope_row_o2((const float *)DS_L1_SCRATCH_ADDR, (const float *)(DS_L1_SCRATCH_ADDR + 0x8000u), qn_w,
+                              kvn_w, pos_base + rank, false, (float *)DS_L1_Y_ADDR, qr_dst, kv_stg, cs_dst);
         FENCE();
-        noc0_mcast_all(DS_L1_SCALAR_ADDR, DS_L1_SCALAR_ADDR, sizeof(DsparkAttnMeta), false);
+        const uint32_t slot = (pos_base + rank) % DS_SWA_RING;
+        uint32_t wr_issued = PHYS_RD32(kNoc0WrAck);
+        noc0_write_async(c.dram_noc0[slot & 7u], ld.swa_ring_addr + (slot >> 3) * 1024u, DS_L1_Y_ADDR + 0x1000u, 1024u,
+                         9u);
+        ++wr_issued;
+        if (rank > 0u) {
+            noc0_write_async(c.lead_coord, kDspXUntiledL1 + rank * 1280u * 2u, kDspXUntiledL1 + rank * 1280u * 2u,
+                             1280u * 2u, 9u);
+            ++wr_issued;
+            const uint32_t cs_off = uint32_t((uintptr_t)cs_dst - DS_L1_SCALAR_ADDR);
+            noc0_write_async(c.lead_coord, DS_L1_SCALAR_ADDR + cs_off, DS_L1_SCALAR_ADDR + cs_off, 256u, 9u);
+            ++wr_issued;
+        }
+        noc0_wait_wr_ack(wr_issued, 9u);
     }
     sync_chip();
+    if (rank == 0u) {
+        noc0_mcast_all(DS_L1_SCALAR_ADDR, DS_L1_SCALAR_ADDR, sizeof(DsparkAttnMeta), false);
+    }
 
     // 4. wq_b ([8192, 1280]/chip) for all 5 rows -> DS_L1_SCRATCH_ADDR (160 KiB) -> spill to kDspScrQAll
     dspark_mvmul_generic(ld.attn_wq_b_addr, 8192u, 1280u, DS_DSPARK_BLOCK_SIZE, 0u, kDspXUntiledL1, DS_L1_SCRATCH_ADDR,
                          false, true);
     if (rank == 0u) {
+        uint32_t wr_issued = PHYS_RD32(kNoc0WrAck);
         for (uint32_t b = 0u; b < DS_DSPARK_BLOCK_SIZE; ++b) {
             for (uint32_t h = 0u; h < DS_ATTN_HEADS_CHIP; ++h) {
                 const uint32_t idx = b * DS_ATTN_HEADS_CHIP + h;
-                noc0_write_sync(c.dram_noc0[idx & 7u], scr + kDspScrQAll + (idx >> 3) * 2048u,
-                                DS_L1_SCRATCH_ADDR + idx * 2048u, 2048u);
+                while ((uint32_t)(wr_issued - PHYS_RD32(kNoc0WrAck)) >= 8u) {
+                }
+                noc0_write_async(c.dram_noc0[idx & 7u], scr + kDspScrQAll + (idx >> 3) * 2048u,
+                                 DS_L1_SCRATCH_ADDR + idx * 2048u, 2048u, 9u);
+                ++wr_issued;
             }
         }
+        noc0_wait_wr_ack(wr_issued, 9u);
     }
     sync_chip();
 
@@ -264,7 +258,7 @@ namespace {
             for (uint32_t d = 0u; d < DS_HEAD_DIM; ++d) {
                 qh[d] = ds_math::bf16_to_f32(ds_math::f32_to_bf16(qh[d]));
             }
-            apply_rope_64(qh + 448u, meta.cos32[b], meta.sin32[b], false);
+            apply_rope_64(qh + 448u, meta.cs32[b], meta.cs32[b] + 32u, false);
 
             const uint32_t kv_vc = rank & 3u;
             uint32_t kv_rd_issued = PHYS_RD32(kNoc0RdResp);
@@ -293,7 +287,7 @@ namespace {
             }
             const float inv = ds_math::fast_rcp(lsum);
             for (uint32_t d = 0u; d < DS_HEAD_DIM; ++d) oh[d] *= inv;
-            apply_rope_64(oh + 448u, meta.cos32[b], meta.sin32[b], true);
+            apply_rope_64(oh + 448u, meta.cs32[b], meta.cs32[b] + 32u, true);
 
             auto *o_stg = (uint16_t *)DS_L1_H_NORM_ADDR;
             for (uint32_t d = 0u; d < DS_HEAD_DIM; ++d) o_stg[d] = ds_math::f32_to_bf16(oh[d]);
@@ -428,17 +422,18 @@ namespace {
         run_hc_mixes_and_norm_multi(ld.hc_ffn_addr, DS_DSPARK_BLOCK_SIZE, scr + kDspScrXStreams, scr + kDspScrHNorm,
                                     attn_pre, ffn_pre, ffn_post, ffn_comb);
 
-        // 3e. Load & tile h_norm[0..4] ONCE for router + shared_w1/w3 + routed MXFP4!
+        // 3e. Load & tile h_norm[0..4] ONCE for router + shared_w1/w3 + ALL routed MXFP4 batches!
         if (rank == 0u) {
             for (uint32_t b = 0u; b < DS_DSPARK_BLOCK_SIZE; ++b) {
                 noc0_read_sync(c.dram_noc0[b], scr + kDspScrHNorm, kDspXUntiledL1 + b * DS_DIM * 2u, DS_DIM * 2u);
             }
             dspark_tile_x_to_l1((const uint16_t *)kDspXUntiledL1, DS_DSPARK_BLOCK_SIZE, DS_DIM, DS_L1_X_ACT_ADDR);
             noc0_mcast_all(DS_L1_X_ACT_ADDR, DS_L1_X_ACT_ADDR, DS_DIM * 16u, false);
+            noc0_mcast_all(kDspHNormTiledSave, DS_L1_X_ACT_ADDR, DS_DIM * 16u, true);
         }
         sync_chip();
 
-        // 3f. Router [128, 5120] (m_rows = 5) -> top-3 per token -> deduplicated unique expert list
+        // 3f. Router [128, 5120] (m_rows = 5) -> parallel 5-core top-3 -> deduplicated unique expert list
         dspark_mvmul_generic(ld.router_gate_addr, DS_DSPARK_EXPERTS, DS_DIM, DS_DSPARK_BLOCK_SIZE, 0u, kDspXUntiledL1,
                              DS_L1_SCRATCH_ADDR, false, false);
 
@@ -450,42 +445,42 @@ namespace {
         };
         static_assert(sizeof(DsparkRoutePlan) <= 1536u, "DsparkRoutePlan fits in DS_L1_SCALAR_ADDR");
 
-        if (rank == 0u) {
+        struct alignas(16) DsparkRtrRowRes {
+            uint16_t picks[DS_DSPARK_TOP_K];
+            uint16_t _pad;
+            float weights[DS_DSPARK_TOP_K];
+            uint32_t _pad2[3];
+        };
+        static_assert(sizeof(DsparkRtrRowRes) == 32u, "DsparkRtrRowRes must be 32 B");
+        constexpr uint32_t kDspRtrResL1 = DS_L1_SCRATCH_ADDR + 0x4000u;
+
+        if (rank < DS_DSPARK_BLOCK_SIZE) {
             noc0_read_sync(c.dram_noc0[0], ld.router_bias_addr, DS_L1_RTR_BIAS_ADDR, DS_DSPARK_EXPERTS * 4u);
-            const auto *bias = (const float *)DS_L1_RTR_BIAS_ADDR;
+            if (rank > 0u) {
+                noc0_read_sync(c.lead_coord, DS_L1_SCRATCH_ADDR + rank * DS_DSPARK_EXPERTS * 4u, DS_L1_SCRATCH_ADDR,
+                               DS_DSPARK_EXPERTS * 4u);
+            }
+            auto *rr = (DsparkRtrRowRes *)(kDspRtrResL1 + rank * 32u);
+            router_score_row_o2((const float *)DS_L1_SCRATCH_ADDR, (const float *)DS_L1_RTR_BIAS_ADDR,
+                                DS_DSPARK_EXPERTS, DS_DSPARK_TOP_K, (float *)(DS_L1_SCRATCH_ADDR + 0x8000u),
+                                rr->picks, rr->weights);
+            FENCE();
+            if (rank > 0u) {
+                noc0_write_sync(c.lead_coord, kDspRtrResL1 + rank * 32u, kDspRtrResL1 + rank * 32u, 32u);
+            }
+        }
+        sync_chip();
+
+        if (rank == 0u) {
             auto *rp = (DsparkRoutePlan *)DS_L1_SCALAR_ADDR;
             rp->n_uniq = 0u;
             uint16_t uniq_ids[16]{};
 
             for (uint32_t b = 0u; b < DS_DSPARK_BLOCK_SIZE; ++b) {
-                const auto *logits = (const float *)(DS_L1_SCRATCH_ADDR + b * DS_DSPARK_EXPERTS * 4u);
-                float scores[DS_DSPARK_EXPERTS];
-                float ranked[DS_DSPARK_EXPERTS];
-                uint8_t used[DS_DSPARK_EXPERTS];
-                for (uint32_t e = 0u; e < DS_DSPARK_EXPERTS; ++e) {
-                    scores[e] = ds_math::fast_sqrt(ds_math::fast_softplus(logits[e]));
-                    ranked[e] = scores[e] + bias[e];
-                    used[e] = 0u;
-                }
-                uint32_t picks[DS_DSPARK_TOP_K]{};
-                float wsum = 1.0e-20f;
+                const auto *rr = (const DsparkRtrRowRes *)(kDspRtrResL1 + b * 32u);
                 for (uint32_t k = 0u; k < DS_DSPARK_TOP_K; ++k) {
-                    uint32_t be = 0u;
-                    float bv = -1.0e30f;
-                    for (uint32_t e = 0u; e < DS_DSPARK_EXPERTS; ++e) {
-                        if (used[e] == 0u && ranked[e] > bv) {
-                            bv = ranked[e];
-                            be = e;
-                        }
-                    }
-                    used[be] = 1u;
-                    picks[k] = be;
-                    wsum += scores[be];
-                }
-                const float wscale = ds_math::fast_rcp(wsum) * 1.5f;
-                for (uint32_t k = 0u; k < DS_DSPARK_TOP_K; ++k) {
-                    const uint16_t eid = uint16_t(picks[k]);
-                    const float wk = scores[eid] * wscale;
+                    const uint16_t eid = rr->picks[k];
+                    const float wk = rr->weights[k];
                     uint32_t u_idx = rp->n_uniq;
                     for (uint32_t u = 0u; u < rp->n_uniq; ++u) {
                         if (uniq_ids[u] == eid) {
@@ -508,7 +503,7 @@ namespace {
         }
         sync_chip();
 
-        // 3g. Shared Expert (fused w1 36 cores + w3 36 cores, m_rows = 5!) -> SwiGLU -> w2 -> kDspScrFfnAcc
+        // 3g. Shared Expert (fused w1 36 cores + w3 36 cores, m_rows = 5!) -> parallel SwiGLU -> w2 -> chunk_acc
         if (nc >= 72u) {
             if (rank < 36u) {
                 dspark_mvmul_core(ld.shared_w1_addr, DS_MOE_HIDDEN_CHIP, DS_DIM, DS_DSPARK_BLOCK_SIZE, 0u,
@@ -524,57 +519,40 @@ namespace {
             dspark_mvmul_generic(ld.shared_w3_addr, DS_MOE_HIDDEN_CHIP, DS_DIM, DS_DSPARK_BLOCK_SIZE, 0u,
                                  kDspXUntiledL1, DS_L1_SCRATCH_ADDR + 0x4000u, false, false);
         }
-        if (rank == 0u) {
-            for (uint32_t b = 0u; b < DS_DSPARK_BLOCK_SIZE; ++b) {
-                const auto *g = (const float *)(DS_L1_SCRATCH_ADDR + b * DS_MOE_HIDDEN_CHIP * 4u);
-                const auto *u = (const float *)(DS_L1_SCRATCH_ADDR + 0x4000u + b * DS_MOE_HIDDEN_CHIP * 4u);
-                auto *h_sh = (uint16_t *)(kDspXUntiledL1 + b * DS_MOE_HIDDEN_CHIP * 2u);
-                for (uint32_t i = 0u; i < DS_MOE_HIDDEN_CHIP; ++i) {
-                    float gv = g[i];
-                    float uv = u[i];
-                    if (gv > 10.0f) gv = 10.0f;
-                    if (uv > 10.0f) uv = 10.0f;
-                    else if (uv < -10.0f) uv = -10.0f;
-                    h_sh[i] = ds_math::f32_to_bf16(ds_math::fast_silu(gv) * uv);
-                }
+        if (rank < DS_DSPARK_BLOCK_SIZE) {
+            if (rank > 0u) {
+                noc0_read_sync(c.lead_coord, DS_L1_SCRATCH_ADDR + rank * DS_MOE_HIDDEN_CHIP * 4u, DS_L1_SCRATCH_ADDR,
+                               DS_MOE_HIDDEN_CHIP * 4u);
+                noc0_read_sync(c.lead_coord, DS_L1_SCRATCH_ADDR + 0x4000u + rank * DS_MOE_HIDDEN_CHIP * 4u,
+                               DS_L1_SCRATCH_ADDR + 0x4000u, DS_MOE_HIDDEN_CHIP * 4u);
             }
+            auto *h_sh = (uint16_t *)(kDspXUntiledL1 + rank * DS_MOE_HIDDEN_CHIP * 2u);
+            shared_swiglu_row_o2((const float *)DS_L1_SCRATCH_ADDR, (const float *)(DS_L1_SCRATCH_ADDR + 0x4000u),
+                                 h_sh, DS_MOE_HIDDEN_CHIP);
             FENCE();
+            if (rank > 0u) {
+                noc0_write_sync(c.lead_coord, kDspXUntiledL1 + rank * DS_MOE_HIDDEN_CHIP * 2u,
+                                kDspXUntiledL1 + rank * DS_MOE_HIDDEN_CHIP * 2u, DS_MOE_HIDDEN_CHIP * 2u);
+            }
         }
         sync_chip();
 
         dspark_mvmul_generic(ld.shared_w2_addr, DS_DIM, DS_MOE_HIDDEN_CHIP, DS_DSPARK_BLOCK_SIZE, 0u, kDspXUntiledL1,
                              DS_L1_SCRATCH_ADDR, false, true);
-        if (rank == 0u) {
-            for (uint32_t b = 0u; b < DS_DSPARK_BLOCK_SIZE; ++b) {
-                noc0_write_sync(c.dram_noc0[b], scr + kDspScrFfnAcc, DS_L1_SCRATCH_ADDR + b * DS_DIM * 4u, DS_DIM * 4u);
-            }
-            if (m == 1u) {
-                noc0_read_sync(c.dram_noc0[0], scr + kDspScrHNorm, DS_L1_H_NORM_ADDR, 16u);
-                dbg_probes[3] = ds_math::bf16_to_f32(*(const uint16_t *)DS_L1_H_NORM_ADDR);
-                dbg_probes[4] = *(const float *)DS_L1_SCRATCH_ADDR;
-            }
+        if (rank == 0u && m == 1u) {
+            noc0_read_sync(c.dram_noc0[0], scr + kDspScrHNorm, DS_L1_H_NORM_ADDR, 16u);
+            dbg_probes[3] = ds_math::bf16_to_f32(*(const uint16_t *)DS_L1_H_NORM_ADDR);
+            dbg_probes[4] = *(const float *)DS_L1_SCRATCH_ADDR;
         }
-        sync_chip();
+        ffn_chunk_acc_init_from_scratch(DS_DSPARK_BLOCK_SIZE, scr + kDspScrFfnAcc);
 
-        // 3h. Routed MXFP4 Experts (all 384 resident in GDDR6! Batched up to 6 unique experts at a time!)
+        // 3h. Routed MXFP4 Experts (all 384 resident in GDDR6! Tiled h_norm already in kDspHNormTiledSave!)
         if (rank == 0u) { mb.host_wait_cycles = 35u + m * 10u; FENCE(); }
         {
             const auto *rp = (const DsparkRoutePlan *)DS_L1_SCALAR_ADDR;
             const uint32_t n_uniq = rp->n_uniq;
             for (uint32_t u0 = 0u; u0 < n_uniq; u0 += 6u) {
                 const uint32_t bn = ((n_uniq - u0) > 6u) ? 6u : (n_uniq - u0);
-                // Re-tile & broadcast h_norm[0..4] -> DS_L1_X_ACT_ADDR (shared_w2 or previous batch overwrote it)
-                if (rank == 0u) {
-                    for (uint32_t b = 0u; b < DS_DSPARK_BLOCK_SIZE; ++b) {
-                        noc0_read_sync(c.dram_noc0[b], scr + kDspScrHNorm, kDspXUntiledL1 + b * DS_DIM * 2u,
-                                       DS_DIM * 2u);
-                    }
-                    dspark_tile_x_to_l1((const uint16_t *)kDspXUntiledL1, DS_DSPARK_BLOCK_SIZE, DS_DIM,
-                                        DS_L1_X_ACT_ADDR);
-                    noc0_mcast_all(DS_L1_X_ACT_ADDR, DS_L1_X_ACT_ADDR, DS_DIM * 16u, false);
-                }
-                sync_chip();
-
                 uint32_t b_slots[6]{};
                 float b_w[6][DS_MAX_ROWS]{};
                 for (uint32_t i = 0u; i < bn; ++i) {
@@ -583,15 +561,13 @@ namespace {
                         b_w[i][b] = rp->weights[u0 + i][b];
                     }
                 }
-                run_mxfp4_batch_multi(b_slots, b_w, bn, DS_DSPARK_BLOCK_SIZE, scr + kDspScrFfnAcc);
+                run_mxfp4_batch_multi(b_slots, b_w, bn, DS_DSPARK_BLOCK_SIZE, scr + kDspScrFfnAcc, kDspHNormTiledSave);
             }
         }
 
-        // 3i. Single 4-chip ERISC1 All-Reduce over ffn_acc[5][5120] + Post-FFN Sinkhorn update!
+        // 3i. Gather 20-core FFN accumulators -> Lead Core 0 + Single 4-chip ERISC1 All-Reduce + Post-FFN Sinkhorn!
+        ffn_chunk_acc_gather_to_scratch(DS_DSPARK_BLOCK_SIZE, scr + kDspScrFfnAcc);
         if (rank == 0u) {
-            for (uint32_t b = 0u; b < DS_DSPARK_BLOCK_SIZE; ++b) {
-                noc0_read_sync(c.dram_noc0[b], scr + kDspScrFfnAcc, DS_L1_SCRATCH_ADDR + b * DS_DIM * 4u, DS_DIM * 4u);
-            }
             if (m == 1u) dbg_probes[5] = *(const float *)DS_L1_SCRATCH_ADDR;
             if (c.num_chips > 1u) {
                 erisc_all_reduce_f32_lead(DS_L1_SCRATCH_ADDR, DS_DSPARK_BLOCK_SIZE * DS_DIM);

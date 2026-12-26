@@ -604,9 +604,9 @@ int main(int argc, char **argv) {
         const double dsp_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_dsp0).count();
         std::printf("[PASS] All 3 DSpark layers + 384 MXFP4 experts + BFP4_b Draft LM Head loaded in %.1f s\n", dsp_sec);
 
-        // 3. Initialize DsExpertStore + preload 3,260 hot experts
+        // 3. Initialize DsExpertStore with 2,048 host RAM slots (~36.7 GiB demand-paged) & fill 100% of GDDR6 pool!
         ds::DsExpertStore store;
-        if (!store.init(64u, plan.expert_pool_num_slots, plan.expert_pool_dram_addr, plan.expert_slot_stride, false,
+        if (!store.init(2048u, plan.expert_pool_num_slots, plan.expert_pool_dram_addr, plan.expert_slot_stride, false,
                         &err)) {
             throw std::runtime_error("store.init failed: " + err);
         }
@@ -618,11 +618,15 @@ int main(int argc, char **argv) {
         if (!ds::ds_load_expert_use_npy(kExpertUsePath, expert_counts, nullptr, &err)) {
             throw std::runtime_error("ds_load_expert_use_npy failed: " + err);
         }
+        const size_t fixed_hot = (plan.expert_pool_num_slots > 256u) ? (plan.expert_pool_num_slots - 256u)
+                                                                     : (plan.expert_pool_num_slots / 2u);
         const auto t_pre0 = std::chrono::steady_clock::now();
-        const size_t n_preloaded = store.preload_hot_experts(expert_counts, packed.num_experts(), true, &err);
+        const size_t n_preloaded =
+            store.preload_hot_experts(expert_counts, fixed_hot, true, &err, plan.expert_pool_num_slots);
         const double pre_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_pre0).count();
-        std::printf("[PASS] Preloaded %zu/%zu hot experts into GDDR6 slots in %.1f s\n",
-                    n_preloaded, packed.num_experts(), pre_sec);
+        std::printf("[PASS] Preloaded %zu/%u hot experts (%u fixed + %zu LRU) into GDDR6 in %.1f s\n",
+                    n_preloaded, plan.expert_pool_num_slots, store.fixed_count(),
+                    n_preloaded - size_t(store.fixed_count()), pre_sec);
 
         constexpr double kCycPerMs = 1.35e6;
         std::vector<uint16_t> x_in_b1(4u * DS_DIM);
