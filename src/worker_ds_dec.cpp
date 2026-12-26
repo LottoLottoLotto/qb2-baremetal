@@ -115,7 +115,13 @@ static inline void wait_tensix(uint32_t wait_mask) {
     TTI_SETADCZW(4u, 0u, 0u, 0u, 0u, 15u);
     TTI_SETADCXX(4u, 15u, 0u);
 #endif
-    wait_tensix(WAIT_UNPACK0 | WAIT_UNPACK1 | WAIT_PACK | WAIT_FPU | WAIT_SFPU);
+#if DS_WORKER_RISC == DS_RISC_TRISC0
+    wait_tensix(WAIT_UNPACK0 | WAIT_UNPACK1);
+#elif DS_WORKER_RISC == DS_RISC_TRISC1
+    TTI_STALLWAIT(STALL_MATH, WAIT_FPU | WAIT_SFPU);
+#elif DS_WORKER_RISC == DS_RISC_TRISC2
+    wait_tensix(WAIT_PACK);
+#endif
 }
 
 // Lazy serialized Tensix init (TRISC0 -> TRISC1 -> TRISC2) on first Tensix op:
@@ -378,8 +384,8 @@ static void run_mxfp4_trisc0() {
             TTI_NOP;
             TTI_NOP;
             TTI_NOP;
-            TTI_SETADCXY(1u, 0u, 0u, 0u, 0u, 15u);
-            TTI_SETADCZW(1u, 0u, 0u, 0u, 0u, 15u);
+            TTI_SETADCXY(1u, 0u, 0u, 0u, 0u, 10u);
+            TTI_SETADCZW(1u, 0u, 0u, 0u, 0u, 5u);
             TTI_UNPACR(0u, 0u, 0u, 0u, 0u, 1u, 1u, 0u, 0u, 0u, 0u, 0u, 1u);
         }
         wait_tensix(WAIT_UNPACK0);
@@ -506,8 +512,8 @@ static void run_mxfp4_expand_trisc0() {
         TTI_NOP;
         TTI_NOP;
         TTI_NOP;
-        TTI_SETADCXY(1u, 0u, 0u, 0u, 0u, 15u);
-        TTI_SETADCZW(1u, 0u, 0u, 0u, 0u, 15u);
+        TTI_SETADCXY(1u, 0u, 0u, 0u, 0u, 10u);
+        TTI_SETADCZW(1u, 0u, 0u, 0u, 0u, 5u);
         TTI_UNPACR(0u, 0u, 0u, 0u, 0u, 1u, 1u, 0u, 0u, 0u, 0u, 0u, 1u);
     }
     wait_tensix(WAIT_UNPACK0);
@@ -714,8 +720,12 @@ static void run_mxfp4_expand_trisc1() {
     uint32_t half = 0u;
     for (uint32_t t = 0u; t < DS_MXFP4_TILES_PER_PAGE; ++t) {
         const uint32_t db = half ? 64u : 0u;
+        const uint32_t zb = half ? 4u : 0u;
         tensix_instruction(TT_OP_SEMWAIT(STALL_MATH | STALL_SYNC, DS_SEM_EMPTY, 1u));
         tensix_instruction(TT_OP_SEMGET(DS_SEM_EMPTY));
+        for (uint32_t z = 0u; z < 4u; ++z) {
+            tensix_instruction(TT_OP_ZEROACC(1u, 1u, 0u, 0u, zb + z));
+        }
         TTI_SETRWC(0u, 0u, 0u, 0u, 0u, 15u);
         for (uint32_t r = 0u; r < 64u; r += 8u) {
             tensix_instruction(TT_OP_MOVA2D(0u, r, 0u, 2u, db + r));

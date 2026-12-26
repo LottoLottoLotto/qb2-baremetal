@@ -216,7 +216,7 @@ static inline void noc_wait_id(uint32_t base, uint32_t id) {
     PHYS_WR32(base + NOC_CMD_CTRL, 1u);
 }
 
-[[gnu::noinline, gnu::optimize("Os")]] static void noc1_write_sync(uint32_t dst_coord, uint32_t dst_addr,
+[[maybe_unused, gnu::noinline, gnu::optimize("Os")]] static void noc1_write_sync(uint32_t dst_coord, uint32_t dst_addr,
                                                                     uint32_t src_l1, uint32_t bytes, uint32_t vc = 0u) {
     const uint32_t base = kNoc1 + 1u * NOC_CMD_BUF_OFFSET;
     constexpr uint32_t kMaxChunk = 16384u;
@@ -439,7 +439,7 @@ static inline void noc_drain_all() {
     PHYS_WR32(kTrisc2Pc, DS_L1_TRISC2_ADDR);
     PHYS_WR32(kTriscPcOvr, 0x7u);
     PHYS_WR32(kNcriscPcOvr, 0x1u);
-    ten_cfg(185u, 0xEu);
+    ten_cfg(185u, 0x1Eu);
     FENCE();
 
     PHYS_WR32(kSoftReset, sr0 & ~kSubResetBits);
@@ -770,7 +770,6 @@ static inline void noc_drain_all() {
         m.go = seq;
         FENCE();
 
-        const uint32_t vc = rank & 3u;
         uint32_t w_loaded = 0u;
         uint32_t out_done = 0u;
         while (w_loaded < my_strips || out_done < my_strips) {
@@ -791,7 +790,7 @@ static inline void noc_drain_all() {
                 if (rank == 0u) {
                     memcpy((void *)dst_lead, (const void *)out_slot, 64u);
                 } else {
-                    noc1_write_sync(c.lead_noc1_coord, dst_lead, out_slot, 64u, vc);
+                    noc0_write_sync(c.lead_coord, dst_lead, out_slot, 64u);
                 }
                 ++out_done;
                 m.out_free = out_done;
@@ -866,7 +865,6 @@ static inline void noc_drain_all() {
     const volatile DsDecodeConfig &c = cfg_ro();
     const uint32_t rank = c.core_rank;
     const uint32_t nc = c.num_cores;
-    const uint32_t vc = rank & 3u;
 
     // Broadcast BF16 x[5120] from Lead Core 0 to all cores
     if (rank == 0u) {
@@ -883,7 +881,7 @@ static inline void noc_drain_all() {
         if (rank == 0u) {
             memcpy((void *)dst_lead, (const void *)DS_L1_OUT_RING_ADDR, 128u);
         } else {
-            noc1_write_sync(c.lead_noc1_coord, dst_lead, DS_L1_OUT_RING_ADDR, 128u, vc);
+            noc0_write_sync(c.lead_coord, dst_lead, DS_L1_OUT_RING_ADDR, 128u);
         }
     }
     sync_chip();
@@ -916,7 +914,7 @@ static inline void noc_drain_all() {
         if (rank == 0u) {
             memcpy((void *)dst_lead, (const void *)DS_L1_OUT_RING_ADDR, 128u);
         } else {
-            noc1_write_sync(c.lead_noc1_coord, dst_lead, DS_L1_OUT_RING_ADDR, 128u, vc);
+            noc0_write_sync(c.lead_coord, dst_lead, DS_L1_OUT_RING_ADDR, 128u);
         }
     }
 
@@ -927,7 +925,7 @@ static inline void noc_drain_all() {
         if (rank == 0u) {
             memcpy((void *)dst_lead, (const void *)DS_L1_OUT_RING_ADDR, 1024u);
         } else {
-            noc1_write_sync(c.lead_noc1_coord, dst_lead, DS_L1_OUT_RING_ADDR, 1024u, vc);
+            noc0_write_sync(c.lead_coord, dst_lead, DS_L1_OUT_RING_ADDR, 1024u);
         }
     }
     sync_chip();

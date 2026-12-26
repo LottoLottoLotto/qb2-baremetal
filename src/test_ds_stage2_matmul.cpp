@@ -77,8 +77,26 @@ bool wait_done(TtQb2Session &sess, const uint32_t lead[4], uint32_t want, int ti
                     r, lead[r], DS_L1_WORKER_MB_ADDR + uint32_t(offsetof(DsWorkerMailbox, done)) + 12u);
                 const uint32_t wd4 = sess.read_l1_u32(
                     r, lead[r], DS_L1_WORKER_MB_ADDR + uint32_t(offsetof(DsWorkerMailbox, done)) + 16u);
-                std::fprintf(stderr, "  chip %zu timeout: ep=%u wgo=%u tis=%u lead_wd=[%u,%u,%u,%u]\n", r, epoch, wgo,
-                             tis, wd1, wd2, wd3, wd4);
+                uint32_t ep3 = 0u, miss = 999u;
+                for (uint32_t ci = 1u; ci < sess.grid(r).coords.size(); ++ci) {
+                    if (sess.read_l1_u32(r, lead[r], DS_L1_SYNC_ARR_ADDR + ci * 16u) == 3u) {
+                        ++ep3;
+                    } else if (miss == 999u) {
+                        miss = ci;
+                    }
+                }
+                const uint32_t mc = (miss < sess.grid(r).coords.size()) ? sess.grid(r).coords[miss] : lead[r];
+                const uint32_t mtis = sess.read_l1_u32(r, mc, DS_L1_WORKER_MB_ADDR + uint32_t(offsetof(DsWorkerMailbox, tensix_init_stage)));
+                const uint32_t mwgo = sess.read_l1_u32(r, mc, DS_L1_WORKER_MB_ADDR);
+                const uint32_t mwr = sess.read_l1_u32(r, mc, DS_L1_WORKER_MB_ADDR + uint32_t(offsetof(DsWorkerMailbox, w_ready)));
+                const uint32_t mor = sess.read_l1_u32(r, mc, DS_L1_WORKER_MB_ADDR + uint32_t(offsetof(DsWorkerMailbox, out_ready)));
+                const uint32_t mwd1 = sess.read_l1_u32(r, mc, DS_L1_WORKER_MB_ADDR + uint32_t(offsetof(DsWorkerMailbox, done)) + 4u);
+                const uint32_t mwd2 = sess.read_l1_u32(r, mc, DS_L1_WORKER_MB_ADDR + uint32_t(offsetof(DsWorkerMailbox, done)) + 8u);
+                const uint32_t mwd3 = sess.read_l1_u32(r, mc, DS_L1_WORKER_MB_ADDR + uint32_t(offsetof(DsWorkerMailbox, done)) + 12u);
+                const uint32_t mwd4 = sess.read_l1_u32(r, mc, DS_L1_WORKER_MB_ADDR + uint32_t(offsetof(DsWorkerMailbox, done)) + 16u);
+                std::fprintf(stderr, "  chip %zu ep=%u ep3=%u/119 miss=%u(0x%X tis=%u wgo=%u wr=%u or=%u wd=[%u,%u,%u,%u]) lead_wd=[%u,%u,%u,%u]\n",
+                             r, epoch, ep3, miss, mc, mtis, mwgo, mwr, mor, mwd1, mwd2, mwd3, mwd4, wd1, wd2, wd3, wd4);
+                (void)wgo; (void)tis;
             }
             return false;
         }
@@ -455,6 +473,15 @@ int main() {
             std::printf("[PASS] DS_OP_UNIT_MXFP4_EXPERT (0,102) 4-chip SwiGLU+AR: min_PCC=%.6f max_err=%.5f "
                         "chip_diff=%.6f total=%.2f us (eth=%.2f us)\n",
                         min_pcc, max_err, max_chip_diff, double(cyc_tot) / 1350.0, double(cyc_eth) / 1350.0);
+            std::printf("  first8 got:");
+            for (uint32_t i = 0; i < 8u; ++i) {
+                std::printf(" %+.5f", got[0][i]);
+            }
+            std::printf("\n  first8 ref:");
+            for (uint32_t i = 0; i < 8u; ++i) {
+                std::printf(" %+.5f", y_ref[i]);
+            }
+            std::printf("\n");
             if (min_pcc < 0.999) {
                 throw std::runtime_error("DS_OP_UNIT_MXFP4_EXPERT PCC < 0.999!");
             }
