@@ -1348,6 +1348,141 @@ int main(int argc, char **argv) {
                                 "tok=%u logit=%.5f cycles=%u\n",
                                 kSubRows, da_mb.argmax_token_id, double(da_mb.argmax_logit), da_mb.total_cycles);
                 }
+
+                // 4. Stage-15B: Non-zero DS_OP_STEP_DECODE_40L (m_rows=6) vs PREFILL_32 parity!
+                //    Populates router_gate strips 0..1 with varied BFP8 weights so 6 rows pick BOTH B1 (na==1)
+                //    AND B8 (na>=2) experts, exercising parallel m_rows-core Sinkhorn, direct-DRAM apply_hc_post_multi,
+                //    AND B1/B8 wave-grouped run_mxfp4_batch_multi (all_b1 + B8 waves)!
+                {
+                    constexpr uint32_t kDecRows = 6u;
+                    std::printf("[ds-stage5-spec:SIM] Testing Stage-15B DS_OP_STEP_DECODE_40L (m_rows=%u, NON-ZERO Sinkhorn + B1/B8 MXFP4, 1L) vs PREFILL_32 parity...\n",
+                                kDecRows);
+                    // Populate router_gate strips 0..1 (experts 0..31) with varied BFP8 weights
+                    {
+                        const uint32_t rg_base = plan.layers[0].router_gate_addr;
+                        constexpr uint32_t kKTiles = DS_DIM / 16u;
+                        constexpr uint32_t kStripBytes = kKTiles * 272u;
+                        std::vector<uint8_t> strip_buf(kStripBytes);
+                        for (uint32_t s = 0u; s < 2u; ++s) {
+                            for (uint32_t kt = 0u; kt < kKTiles; ++kt) {
+                                uint8_t *tile = strip_buf.data() + kt * 272u;
+                                std::memset(tile, 125u, 16u); // ~0.25 scale
+                                for (uint32_t b = 0u; b < 256u; ++b) {
+                                    // Distinct per-expert pattern across 16 columns so rows select different top-6!
+                                    const uint32_t v = (s * 73u + kt * 19u + (b & 15u) * 37u + (b >> 4) * 11u) & 0x7Fu;
+                                    const uint8_t sign = (((s + kt + b) & 3u) == 0u) ? 0x80u : 0x00u;
+                                    tile[16u + b] = uint8_t(sign | (v >> 1));
+                                }
+                            }
+                            sess.write_dram(0u, s & 7u, rg_base + (s >> 3) * kStripBytes, strip_buf.data(),
+                                            strip_buf.size());
+                        }
+                    }
+
+                    // Reference: DS_OP_STEP_PREFILL_32 (m_rows=6, start_pos=0, 1L)
+                    (void)run_sim_pf32_chunk(0u, kDecRows, false);
+                    std::vector<uint16_t> ref_x(size_t(kDecRows) * 4u * DS_DIM);
+                    std::vector<float> ref_ffn(size_t(kDecRows) * DS_DIM);
+                    for (uint32_t r = 0u; r < kDecRows; ++r) {
+                        sess.read_dram(0u, r & 7u, plan.scratch_dram_addr + DS_PF32_X_STREAMS_OFF,
+                                       ref_x.data() + size_t(r) * 4u * DS_DIM, 4u * DS_DIM * sizeof(uint16_t));
+                        sess.read_dram(0u, r & 7u, plan.scratch_dram_addr + DS_PF32_FFN_ACC_OFF,
+                                       ref_ffn.data() + size_t(r) * DS_DIM, DS_DIM * sizeof(float));
+                    }
+
+                    // Candidate: DS_OP_STEP_DECODE_40L (m_rows=6, start_pos=0, 1L)
+                    sess.write_l1(0, lead[0], DS_L1_X_ACT_ADDR, test_emb.data(),
+                                  size_t(kDecRows) * DS_DIM * sizeof(uint16_t));
+                    ++step_seq;
+                    DsStepMailbox cmd_dec{};
+                    cmd_dec.op = DS_OP_STEP_DECODE_40L;
+                    cmd_dec.m_rows = kDecRows;
+                    cmd_dec.start_pos = 0u;
+                    cmd_dec.max_layers = 1u;
+                    cmd_dec.flags = 0u;
+                    sess.write_l1(0, lead[0], DS_L1_STEP_MB_ADDR + 8u, reinterpret_cast<const uint8_t *>(&cmd_dec) + 8u,
+                                  56u);
+                    sess.write_l1_u32(0, lead[0], DS_L1_STEP_MB_ADDR, step_seq);
+
+                    ++rseq;
+                    if (!wait_router_seq(sess, lead, 1u, rseq, 180000)) {
+                        throw std::runtime_error("SIM Stage-15B timeout waiting for decode router_seq");
+                    }
+                    DsStepMailbox rmb{};
+                    sess.read_l1(0, lead[0], DS_L1_STEP_MB_ADDR, &rmb, sizeof(rmb));
+                    const uint32_t n_uniq = rmb.num_unique_experts;
+                    uint32_t n_b1 = 0u, n_b8 = 0u;
+                    std::vector<uint32_t> slot_addrs(n_uniq);
+                    for (uint32_t u = 0u; u < n_uniq; ++u) {
+                        const uint16_t eid = rmb.unique_expert_ids[u];
+                        slot_addrs[u] = plan.expert_pool_dram_addr + (eid % 16u) * plan.expert_slot_stride;
+                        uint32_t cnt = 0u;
+                        for (uint32_t r = 0u; r < kDecRows; ++r) {
+                            for (uint32_t k = 0u; k < DS_TOP_K; ++k) {
+                                if (rmb.router_picks[r][k] == eid) ++cnt;
+                            }
+                        }
+                        if (cnt == 1u) ++n_b1;
+                        else if (cnt >= 2u) ++n_b8;
+                    }
+                    sess.write_l1(0, lead[0], DS_L1_STEP_MB_ADDR + uint32_t(offsetof(DsStepMailbox, slot_addrs)),
+                                  slot_addrs.data(), n_uniq * sizeof(uint32_t));
+                    sess.write_l1_u32(0, lead[0], DS_L1_STEP_MB_ADDR + uint32_t(offsetof(DsStepMailbox, missing_mask)), 0u);
+                    sess.write_l1_u32(0, lead[0], DS_L1_STEP_MB_ADDR + uint32_t(offsetof(DsStepMailbox, missing_mask_hi)), 0u);
+                    sess.write_l1_u32(0, lead[0], DS_L1_STEP_MB_ADDR + uint32_t(offsetof(DsStepMailbox, cpu_miss_active)), 0u);
+                    sess.write_l1_u32(0, lead[0], DS_L1_STEP_MB_ADDR + uint32_t(offsetof(DsStepMailbox, cpu_miss_seq)), rseq);
+                    sess.write_l1_u32(0, lead[0], DS_L1_STEP_MB_ADDR + uint32_t(offsetof(DsStepMailbox, slots_ready_seq)), rseq);
+
+                    if (!wait_done(sess, lead, 1u, step_seq, 240000)) {
+                        throw std::runtime_error("SIM Stage-15B timeout waiting for decode done");
+                    }
+                    DsStepMailbox dec_mb{};
+                    sess.read_l1(0, lead[0], DS_L1_STEP_MB_ADDR, &dec_mb, sizeof(dec_mb));
+
+                    std::vector<uint16_t> dec_x(size_t(kDecRows) * 4u * DS_DIM);
+                    std::vector<float> dec_ffn(size_t(kDecRows) * DS_DIM);
+                    for (uint32_t r = 0u; r < kDecRows; ++r) {
+                        sess.read_dram(0u, r, plan.scratch_dram_addr + 0x000000u,
+                                       dec_x.data() + size_t(r) * 4u * DS_DIM, 4u * DS_DIM * sizeof(uint16_t));
+                        sess.read_dram(0u, r, plan.scratch_dram_addr + 0x010000u,
+                                       dec_ffn.data() + size_t(r) * DS_DIM, DS_DIM * sizeof(float));
+                    }
+
+                    double df_sa = 0.0, df_sb = 0.0, df_sab = 0.0, df_sa2 = 0.0, df_sb2 = 0.0;
+                    float d_ffn_max_abs = 0.0f, d_ffn_max_diff = 0.0f;
+                    for (size_t i = 0; i < ref_ffn.size(); ++i) {
+                        const float a = ref_ffn[i], b = dec_ffn[i];
+                        d_ffn_max_abs = std::max(d_ffn_max_abs, std::fabs(b));
+                        d_ffn_max_diff = std::max(d_ffn_max_diff, std::fabs(a - b));
+                        df_sa += double(a); df_sb += double(b);
+                        df_sab += double(a) * double(b);
+                        df_sa2 += double(a) * double(a); df_sb2 += double(b) * double(b);
+                    }
+                    const double df_n = double(ref_ffn.size());
+                    const double df_den = std::sqrt((df_n * df_sa2 - df_sa * df_sa) * (df_n * df_sb2 - df_sb * df_sb));
+                    const double d_ffn_pcc = (df_den > 0.0) ? ((df_n * df_sab - df_sa * df_sb) / df_den) : 1.0;
+
+                    double dx_sa = 0.0, dx_sb = 0.0, dx_sab = 0.0, dx_sa2 = 0.0, dx_sb2 = 0.0;
+                    uint32_t dx_diff = 0u;
+                    for (size_t i = 0; i < ref_x.size(); ++i) {
+                        if (ref_x[i] != dec_x[i]) ++dx_diff;
+                        const double a = double(ds_math::bf16_to_f32(ref_x[i]));
+                        const double b = double(ds_math::bf16_to_f32(dec_x[i]));
+                        dx_sa += a; dx_sb += b; dx_sab += a * b; dx_sa2 += a * a; dx_sb2 += b * b;
+                    }
+                    const double dx_n = double(ref_x.size());
+                    const double dx_den = std::sqrt((dx_n * dx_sa2 - dx_sa * dx_sa) * (dx_n * dx_sb2 - dx_sb * dx_sb));
+                    const double x_pcc = (dx_den > 0.0) ? ((dx_n * dx_sab - dx_sa * dx_sb) / dx_den) : 1.0;
+
+                    std::printf("[PASS:SIM] Stage-15B DS_OP_STEP_DECODE_40L (m_rows=%u, n_uniq=%u [B1=%u, B8=%u]) "
+                                "parity vs PREFILL_32: x_pcc=%.6f diff_bf16=%u/%zu ffn_pcc=%.6f ffn_max_abs=%.4f "
+                                "ffn_max_diff=%.2e cycles=%u\n",
+                                kDecRows, n_uniq, n_b1, n_b8, x_pcc, dx_diff, ref_x.size(), d_ffn_pcc,
+                                double(d_ffn_max_abs), double(d_ffn_max_diff), dec_mb.total_cycles);
+                    if (n_b1 == 0u || n_b8 == 0u || x_pcc < 0.99999 || d_ffn_pcc < 0.99999 || d_ffn_max_abs < 1.0e-4f) {
+                        throw std::runtime_error("SIM Stage-15B DECODE_40L vs PREFILL_32 parity FAILED!");
+                    }
+                }
             }
 
             // Clean stop in SIM
