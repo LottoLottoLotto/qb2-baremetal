@@ -13,13 +13,18 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <condition_variable>
 #include <cstring>
+#include <exception>
 #include <fcntl.h>
+#include <mutex>
 #include <numeric>
+#include <stdexcept>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/uio.h>
+#include <thread>
 #include <unistd.h>
 
 namespace ds {
@@ -561,6 +566,131 @@ std::vector<DsExpertKey> ds_rank_experts_by_use(const uint32_t counts[DS_NUM_LAY
         return a < b;
     });
     return keys;
+}
+
+// --- Per-bank coalescing + Persistent 4-Chip Upload Pool ---
+
+void ds_pack_expert_chip_banks(const uint8_t *chip_src, uint8_t *chip_bank_buf) noexcept {
+    // Page p in [0..539] maps to bank ch = p % 8 at bank offset (p / 8) * DS_EXPERT_PAGE.
+    // Iterating p sequentially keeps reads completely linear in host hugepage memory while
+    // writing to 8 independent bank streams.
+    for (size_t p = 0u; p < DS_EXPERT_PAGES; ++p) {
+        const size_t ch = p & (DS_DRAM_CHANNELS - 1u);
+        const size_t bank_idx = p / DS_DRAM_CHANNELS;
+        uint8_t *dst = chip_bank_buf + ch * DS_EXPERT_BANK_STRIDE + bank_idx * DS_EXPERT_PAGE;
+        std::memcpy(dst, chip_src + p * DS_EXPERT_PAGE, DS_EXPERT_PAGE);
+    }
+}
+
+struct DsChipUploadPool::Impl {
+    DsHugeBuffer staging;
+    size_t chip_stride = 0u;
+
+    std::mutex call_mu;   // serializes concurrent callers to run_4chip
+    std::mutex work_mu;   // synchronizes dispatcher <-> 4 worker threads
+    std::condition_variable cv_work;
+    std::condition_variable cv_done;
+
+    const std::function<void(uint32_t, uint8_t *)> *current_fn = nullptr;
+    std::array<std::exception_ptr, DS_NUM_CHIPS> excs{};
+    uint64_t epoch = 0u;
+    uint32_t pending = 0u;
+    bool stop = false;
+    std::array<std::thread, DS_NUM_CHIPS> workers;
+
+    Impl() {
+        chip_stride = align_up(DS_EXPERT_CHIP_STAGING_BYTES, DS_HUGE_PAGE);
+        std::string err;
+        if (!staging.allocate(size_t(DS_NUM_CHIPS) * chip_stride, false, &err)) {
+            throw std::runtime_error("DsChipUploadPool: hugepage staging allocate failed: " + err);
+        }
+        for (uint32_t c = 0u; c < DS_NUM_CHIPS; ++c) {
+            workers[c] = std::thread([this, c]() { worker_loop(c); });
+        }
+    }
+
+    ~Impl() {
+        {
+            std::lock_guard<std::mutex> lk(work_mu);
+            stop = true;
+            ++epoch;
+        }
+        cv_work.notify_all();
+        for (auto &t : workers) {
+            if (t.joinable()) t.join();
+        }
+    }
+
+    uint8_t *chip_buf(uint32_t chip) noexcept {
+        return staging.data() + size_t(chip) * chip_stride;
+    }
+
+    void worker_loop(uint32_t chip) {
+        uint64_t seen_epoch = 0u;
+        for (;;) {
+            const std::function<void(uint32_t, uint8_t *)> *fn = nullptr;
+            {
+                std::unique_lock<std::mutex> lk(work_mu);
+                cv_work.wait(lk, [&]() { return stop || epoch != seen_epoch; });
+                if (stop) return;
+                seen_epoch = epoch;
+                fn = current_fn;
+            }
+            try {
+                if (fn != nullptr) {
+                    (*fn)(chip, chip_buf(chip));
+                }
+            } catch (...) {
+                excs[chip] = std::current_exception();
+            }
+            {
+                std::lock_guard<std::mutex> lk(work_mu);
+                if (--pending == 0u) {
+                    cv_done.notify_one();
+                }
+            }
+        }
+    }
+};
+
+DsChipUploadPool::DsChipUploadPool() : impl_(std::make_unique<Impl>()) {}
+DsChipUploadPool::~DsChipUploadPool() = default;
+
+void DsChipUploadPool::run_4chip(bool parallel,
+                                 const std::function<void(uint32_t chip, uint8_t *chip_staging)> &fn) {
+    std::lock_guard<std::mutex> call_lk(impl_->call_mu);
+    if (!parallel) {
+        for (uint32_t c = 0u; c < DS_NUM_CHIPS; ++c) {
+            fn(c, impl_->chip_buf(c));
+        }
+        return;
+    }
+
+    for (auto &e : impl_->excs) e = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(impl_->work_mu);
+        impl_->current_fn = &fn;
+        impl_->pending = DS_NUM_CHIPS;
+        ++impl_->epoch;
+    }
+    impl_->cv_work.notify_all();
+
+    {
+        std::unique_lock<std::mutex> lk(impl_->work_mu);
+        impl_->cv_done.wait(lk, [&]() { return impl_->pending == 0u; });
+        impl_->current_fn = nullptr;
+    }
+
+    for (uint32_t c = 0u; c < DS_NUM_CHIPS; ++c) {
+        if (impl_->excs[c]) {
+            std::rethrow_exception(impl_->excs[c]);
+        }
+    }
+}
+
+DsChipUploadPool &ds_chip_upload_pool() {
+    static DsChipUploadPool pool;
+    return pool;
 }
 
 // --- DsExpertStore ---

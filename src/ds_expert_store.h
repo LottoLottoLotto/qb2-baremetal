@@ -8,9 +8,11 @@
 #include "ds_config.h"
 
 #include <array>
+#include <concepts>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -119,19 +121,71 @@ bool ds_load_expert_use_npy(const std::string &path,
 // Returns all 40 * 384 = 15,360 expert keys sorted by descending usage count (tie-broken by (layer, expert)).
 std::vector<DsExpertKey> ds_rank_experts_by_use(const uint32_t counts[DS_NUM_LAYERS][DS_NUM_ROUTED_EXPERTS]);
 
-// Direct TtQb2Session::write_dram upload hook for one 4-bit MXFP4 expert across 4 chips x 8 DRAM channels.
-// Page p (0..539) of chip c is written to channel (p % 8) at slot_dram_addr + (p / 8) * DS_EXPERT_PAGE.
+// Per-bank coalescing geometry for 8-channel striped MXFP4 expert upload:
+//   ch = 0..3 receive 68 pages (68 * 8,704 = 591,872 B)
+//   ch = 4..7 receive 67 pages (67 * 8,704 = 583,168 B)
+inline constexpr size_t DS_EXPERT_BANK_MAX_PAGES =
+    (DS_EXPERT_PAGES + DS_DRAM_CHANNELS - 1u) / DS_DRAM_CHANNELS; // 68
+inline constexpr size_t DS_EXPERT_BANK_STRIDE = DS_EXPERT_BANK_MAX_PAGES * DS_EXPERT_PAGE; // 591,872 B
+inline constexpr size_t DS_EXPERT_CHIP_STAGING_BYTES = DS_DRAM_CHANNELS * DS_EXPERT_BANK_STRIDE; // 4,734,976 B
+
+constexpr size_t ds_expert_bank_pages(uint32_t ch) noexcept {
+    return (ch < (DS_EXPERT_PAGES % DS_DRAM_CHANNELS)) ? DS_EXPERT_BANK_MAX_PAGES : (DS_EXPERT_BANK_MAX_PAGES - 1u);
+}
+
+// Reorders one chip's 540 sequential MXFP4 pages into 8 contiguous per-bank slices at `chip_bank_buf`,
+// where bank `ch` starts at `chip_bank_buf + ch * DS_EXPERT_BANK_STRIDE`.
+void ds_pack_expert_chip_banks(const uint8_t *chip_src, uint8_t *chip_bank_buf) noexcept;
+
+// Persistent 4-thread chip worker pool (1 thread per chip r=0..3) with 2 MiB hugepage staging buffers.
+// Avoids thread-spawn overhead on hot decode/upload paths while parallelizing across all 4 PCIe links.
+class DsChipUploadPool {
+  public:
+    DsChipUploadPool();
+    ~DsChipUploadPool();
+    DsChipUploadPool(const DsChipUploadPool &) = delete;
+    DsChipUploadPool &operator=(const DsChipUploadPool &) = delete;
+
+    // Runs `fn(chip, chip_staging_buf)` across chips 0..3 in parallel (when `parallel == true`) or sequentially.
+    // `chip_staging_buf` points to a 2 MiB-aligned hugepage region of at least DS_EXPERT_CHIP_STAGING_BYTES.
+    // Any exception thrown on a worker thread is captured and rethrown on the caller thread.
+    void run_4chip(bool parallel, const std::function<void(uint32_t chip, uint8_t *chip_staging)> &fn);
+
+  private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
+// Process-wide persistent 4-chip upload pool (lazily initialized on first use).
+DsChipUploadPool &ds_chip_upload_pool();
+
+// Returns true when `session.write_dram(r, ...)` is safe to invoke concurrently across chips r=0..3.
+// On silicon (TtQb2Session::is_silicon() == true), each chip has an independent BAR4 WC mapping;
+// on ttsim (is_silicon() == false), libttsim.so calls are serialized for safety.
+template <typename SessionT>
+inline bool ds_session_parallel_dram_safe(const SessionT &session) noexcept {
+    if constexpr (requires { { session.is_silicon() } -> std::convertible_to<bool>; }) {
+        return static_cast<bool>(session.is_silicon());
+    } else {
+        return true;
+    }
+}
+
+// Accelerated 4-chip parallel + per-bank coalesced TtQb2Session::write_dram upload hook for one
+// 4-bit MXFP4 expert across 4 chips x 8 DRAM channels.
+// Each chip worker packs its 540 pages into 8 contiguous hugepage bank buffers (68/67 pages = 592/583 KiB)
+// and issues only 8 large write_dram calls (32 total across 4 chips in parallel, vs 2,160 tiny serial writes).
 template <typename SessionT>
 inline void ds_upload_expert_to_slot(SessionT &session, uint64_t slot_dram_addr,
                                      const uint8_t *const chip_ptrs[DS_NUM_CHIPS]) {
-    for (uint32_t chip = 0u; chip < DS_NUM_CHIPS; ++chip) {
-        const uint8_t *base = chip_ptrs[chip];
-        for (size_t p = 0u; p < DS_EXPERT_PAGES; ++p) {
-            const uint32_t ch = static_cast<uint32_t>(p % DS_DRAM_CHANNELS);
-            const uint64_t off = slot_dram_addr + uint64_t(p / DS_DRAM_CHANNELS) * DS_EXPERT_PAGE;
-            session.write_dram(chip, ch, off, base + p * DS_EXPERT_PAGE, DS_EXPERT_PAGE);
+    const bool parallel = ds_session_parallel_dram_safe(session);
+    ds_chip_upload_pool().run_4chip(parallel, [&](uint32_t chip, uint8_t *chip_staging) {
+        ds_pack_expert_chip_banks(chip_ptrs[chip], chip_staging);
+        for (uint32_t ch = 0u; ch < DS_DRAM_CHANNELS; ++ch) {
+            const size_t bytes = ds_expert_bank_pages(ch) * DS_EXPERT_PAGE;
+            session.write_dram(chip, ch, slot_dram_addr, chip_staging + size_t(ch) * DS_EXPERT_BANK_STRIDE, bytes);
         }
-    }
+    });
 }
 
 struct DsExpertStoreStats {
