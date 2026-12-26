@@ -70,6 +70,14 @@ void test_status_and_invalid_args() {
     uint32_t aiclk = 0u;
     CHECK(ds_engine_get_stats(nullptr, &pf_tps, &dec_tps, &aiclk) == DS_ERR_INVALID_ARG);
 
+    // Stage-14C: Null engine checks for Host-RAM KV prefix cache API
+    int cached_tok = 0;
+    DsStepStats stats{};
+    CHECK(ds_engine_kv_save_slot(nullptr, 0, &tok, 1) == DS_ERR_INVALID_ARG);
+    CHECK(ds_engine_kv_load_slot(nullptr, 0) == DS_ERR_INVALID_ARG);
+    CHECK(ds_engine_kv_clear_slot(nullptr, 0) == DS_ERR_INVALID_ARG);
+    CHECK(ds_engine_prefill_cached(nullptr, 0, &tok, 1, 0, &cached_tok, &stats) == DS_ERR_INVALID_ARG);
+
     // Null destroy is a safe no-op
     ds_engine_destroy(nullptr);
     std::printf("[PASS] ds_status_str & invalid-arg error handling\n");
@@ -137,7 +145,79 @@ void test_sim_lifecycle(const char *sim_path) {
     CHECK(dec_tps > 0.0);
     CHECK(aiclk == 0u);
 
-    // Reset for next request and clean destroy
+    // Reset for next request
+    CHECK(ds_engine_reset(eng) == DS_OK);
+
+    // Stage-14C: Host-RAM KV Prefix Cache (FastSlotBuf) bit-exact round-trip test
+    {
+        const int32_t prompt16[16] = {0,   128803, 3085, 344,  270, 6102, 12,  99,
+                                      405, 777,    1024, 2048, 55,  88,   123, 456};
+        const int32_t prompt_clobber[12] = {999, 888, 777, 666, 555, 444, 333, 222, 111, 50, 40, 30};
+
+        // 1. Continuous reference (16 tokens on empty slot 1)
+        int cached_ref = -1;
+        DsStepStats stats_ref{};
+        const int ref_tok = ds_engine_prefill_cached(eng, 1, prompt16, 16, 0, &cached_ref, &stats_ref);
+        CHECK(ref_tok >= 0);
+        CHECK(cached_ref == 0);
+        CHECK(stats_ref.cached_tokens == 0);
+        CHECK(stats_ref.computed_tokens == 16);
+
+        std::vector<float> ref_logits(64u, 0.0f);
+        CHECK(ds_engine_decode_step(eng, ref_tok, 16u, ref_logits.data(), ref_logits.size()) == DS_OK);
+        float max_abs_ref = 0.0f;
+        for (float v : ref_logits) {
+            CHECK(!std::isnan(v));
+            if (std::fabs(v) > max_abs_ref) max_abs_ref = std::fabs(v);
+        }
+        CHECK(max_abs_ref > 1.0e-4f);
+
+        // 2. Prefill 12-token prefix A, save to slot 0, clobber DRAM with different prompt B
+        CHECK(ds_engine_reset(eng) == DS_OK);
+        CHECK(ds_engine_prefill(eng, prompt16, 12u, nullptr, 0u) == DS_OK);
+        CHECK(ds_engine_kv_save_slot(eng, 0, prompt16, 12) == DS_OK);
+
+        CHECK(ds_engine_reset(eng) == DS_OK);
+        CHECK(ds_engine_prefill(eng, prompt_clobber, 12u, nullptr, 0u) == DS_OK);
+
+        // 3. Reset & call ds_engine_prefill_cached(slot 0, full 16 tokens, save_after=1)
+        CHECK(ds_engine_reset(eng) == DS_OK);
+        int cached_hit = -1;
+        DsStepStats stats_hit{};
+        const int hit_tok = ds_engine_prefill_cached(eng, 0, prompt16, 16, 1, &cached_hit, &stats_hit);
+        CHECK(hit_tok == ref_tok);
+        CHECK(cached_hit == 12);
+        CHECK(stats_hit.cached_tokens == 12);
+        CHECK(stats_hit.computed_tokens == 4);
+
+        std::vector<float> hit_logits(64u, 0.0f);
+        CHECK(ds_engine_decode_step(eng, hit_tok, 16u, hit_logits.data(), hit_logits.size()) == DS_OK);
+        CHECK(std::memcmp(ref_logits.data(), hit_logits.data(), ref_logits.size() * sizeof(float)) == 0);
+
+        // 4. Exact-length cache hit (all 16 tokens saved in slot 0 -> reuses 15, computes 1)
+        CHECK(ds_engine_reset(eng) == DS_OK);
+        CHECK(ds_engine_prefill(eng, prompt_clobber, 12u, nullptr, 0u) == DS_OK);
+        int cached_exact = -1;
+        DsStepStats stats_exact{};
+        const int exact_tok = ds_engine_prefill_cached(eng, 0, prompt16, 16, 0, &cached_exact, &stats_exact);
+        CHECK(exact_tok == ref_tok);
+        CHECK(cached_exact == 15);
+        CHECK(stats_exact.computed_tokens == 1);
+
+        // 5. Explicit load/clear & invalid slot checks
+        CHECK(ds_engine_kv_load_slot(eng, 0) == 16);
+        CHECK(ds_engine_kv_clear_slot(eng, 0) == DS_OK);
+        CHECK(ds_engine_kv_load_slot(eng, 0) < 0);
+        CHECK(ds_engine_kv_clear_slot(eng, -1) == DS_OK);
+        CHECK(ds_engine_kv_save_slot(eng, 999, prompt16, 12) < 0);
+        CHECK(ds_engine_kv_load_slot(eng, -1) < 0);
+
+        std::printf("[PASS] Stage-14C Host-RAM KV Prefix Cache round-trip (cached=%d/16, exact_tok=%d, "
+                    "max_logit=%.4f, 100%% bit-exact logits)\n",
+                    cached_hit, hit_tok, double(max_abs_ref));
+    }
+
+    // Clean destroy
     CHECK(ds_engine_reset(eng) == DS_OK);
     ds_engine_destroy(eng);
 
