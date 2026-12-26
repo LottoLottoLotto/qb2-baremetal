@@ -427,4 +427,49 @@ def rules(ctx):
                            '_out/ds_dspark.o', '_out/ds_cpu_experts.o', '_out/yyjson.o', '_out/json.o']
     ctx.rule('_out/test-ds-stage5-spec', ds_stage5_spec_objs,
              cmd=['g++', *compile_opts, *ds_stage5_spec_objs, '-o', '_out/test-ds-stage5-spec', '-ldl', '-lpthread'])
+
+    # Stage-6B: Servable C11 shared library (_out/libds_regen.so) & smoke test (_out/test-ds-c-api)
+    pic_opts = [*compile_opts, '-fPIC']
+    ds_pic_objs = []
+    ctx.rule('_out/ds_c_api.pic.o', ['src/ds_c_api.cpp', 'src/ds_c_api.h', *ds_fw_incs],
+             cmd=['g++', *pic_opts, '-MMD', '-c', 'src/ds_c_api.cpp', '-o', '_out/ds_c_api.pic.o'],
+             depfile='_out/ds_c_api.pic.d')
+    ds_pic_objs.append('_out/ds_c_api.pic.o')
+    ctx.rule('_out/tt_backend.pic.o', ['src/tt_backend.cpp', *fw_incs],
+             cmd=['g++', *pic_opts, '-MMD', '-c', 'src/tt_backend.cpp', '-o', '_out/tt_backend.pic.o'],
+             depfile='_out/tt_backend.pic.d')
+    ds_pic_objs.append('_out/tt_backend.pic.o')
+    for pic_cpp in ('tensor.cpp', 'requant.cpp', 'unicode.cpp', 'json.cpp',
+                    'ds_safetensors.cpp', 'ds_expert_store.cpp', 'ds_model_loader.cpp', 'ds_dspark.cpp'):
+        pic_obj = f'_out/{pic_cpp.replace(".cpp", ".pic.o")}'
+        ctx.rule(pic_obj, f'src/{pic_cpp}',
+                 cmd=['g++', *pic_opts, '-MMD', '-c', f'src/{pic_cpp}', '-o', pic_obj],
+                 depfile=pic_obj.replace('.o', '.d'))
+        ds_pic_objs.append(pic_obj)
+    for isa in ('v3', 'v4'):
+        pic_obj = f'_out/tt_matvec_{isa}.pic.o'
+        ctx.rule(pic_obj, 'src/tt_matvec.cpp',
+                 cmd=['g++', *pic_opts, f'-march=x86-64-{isa}', '-Wno-psabi', '-MMD',
+                      '-c', 'src/tt_matvec.cpp', '-o', pic_obj],
+                 depfile=pic_obj.replace('.o', '.d'))
+        ds_pic_objs.append(pic_obj)
+    ctx.rule('_out/ds_cpu_experts.pic.o', 'src/ds_cpu_experts.cpp',
+             cmd=['g++', *pic_opts, '-march=native', '-Wno-psabi', '-MMD',
+                  '-c', 'src/ds_cpu_experts.cpp', '-o', '_out/ds_cpu_experts.pic.o'],
+             depfile='_out/ds_cpu_experts.pic.d')
+    ds_pic_objs.append('_out/ds_cpu_experts.pic.o')
+    ctx.rule('_out/yyjson.pic.o', 'third_party/yyjson/yyjson.c',
+             cmd=['gcc', '-O3', '-march=x86-64-v3', '-fPIC', '-MMD',
+                  '-c', 'third_party/yyjson/yyjson.c', '-o', '_out/yyjson.pic.o'],
+             depfile='_out/yyjson.pic.d')
+    ds_pic_objs.append('_out/yyjson.pic.o')
+
+    ctx.rule('_out/libds_regen.so', ds_pic_objs,
+             cmd=['g++', *pic_opts, '-shared', *ds_pic_objs, '-o', '_out/libds_regen.so', '-ldl', '-lpthread'])
+    ctx.rule('_out/test_ds_c_api.o', ['src/test_ds_c_api.cpp', 'src/ds_c_api.h'],
+             cmd=['g++', *compile_opts, '-MMD', '-c', 'src/test_ds_c_api.cpp', '-o', '_out/test_ds_c_api.o'],
+             depfile='_out/test_ds_c_api.d')
+    ctx.rule('_out/test-ds-c-api', ['_out/test_ds_c_api.o', '_out/libds_regen.so'],
+             cmd=['g++', *compile_opts, '_out/test_ds_c_api.o', '-L_out', '-lds_regen',
+                  '-Wl,-rpath,$ORIGIN', '-o', '_out/test-ds-c-api'])
     # --- /DEEPSEEK_V41_STORE ---

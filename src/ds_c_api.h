@@ -52,6 +52,19 @@ ds_status_t ds_engine_prefill(ds_engine_t *engine, const int32_t *token_ids, siz
 ds_status_t ds_engine_decode_step(ds_engine_t *engine, int32_t token_id, uint32_t pos,
                                   float *out_logits, size_t logits_cap);
 
+// Reset sequence position & KV/DSpark/Engram history for a new request without reloading weights.
+ds_status_t ds_engine_reset(ds_engine_t *engine);
+
+// Run one adaptive DSpark + 4-gram speculative verify step at sequence position `pos` for
+// `last_token_id`, returning 1..6 bit-exact accepted greedy tokens in `out_tokens`.
+ds_status_t ds_engine_spec_step(ds_engine_t *engine, int32_t last_token_id, uint32_t pos,
+                                float conf_thresh, int32_t *out_tokens, size_t max_out_tokens,
+                                size_t *out_num_accepted);
+
+// Query runtime telemetry (any output pointer may be NULL).
+ds_status_t ds_engine_get_stats(const ds_engine_t *engine, double *out_last_prefill_tps,
+                                double *out_last_decode_tps, uint32_t *out_aiclk_mhz);
+
 void ds_engine_destroy(ds_engine_t *engine);
 
 #ifdef __cplusplus
