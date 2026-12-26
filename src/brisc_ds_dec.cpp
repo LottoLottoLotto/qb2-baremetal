@@ -1026,14 +1026,8 @@ static inline void noc_drain_all() {
 //     layout_mode == 0: K-cat across `num_pages` pages (2 strips x (32*num_pages) K-tiles -> 128 B out)
 //     layout_mode == 1: w2[16..17] (16 strips x 4 K-tiles -> 1,024 B out)
 //     layout_mode == 2: w2[0..15] across `num_pages` pages (2*num_pages strips x 32 K-tiles -> 128*num_pages B out)
-[[gnu::noinline, gnu::optimize("Os")]] static void run_mxfp4_pages_mvmul_batched(uint32_t slot_dram_addr,
-                                                                                  uint32_t page_base,
-                                                                                  uint32_t num_pages,
-                                                                                  uint32_t layout_mode,
-                                                                                  uint32_t x_l1_addr,
-                                                                                  uint32_t out_l1_addr,
-                                                                                  uint32_t m_rows = 1u,
-                                                                                  uint32_t x_grp_bytes = 0u) {
+[[gnu::noinline, gnu::optimize("Os")]] static void run_mxfp4_expand_only(uint32_t slot_dram_addr, uint32_t page_base,
+                                                                          uint32_t num_pages, uint32_t layout_mode) {
     const volatile DsDecodeConfig &c = cfg_ro();
     volatile DsWorkerMailbox &m = wmb();
 
@@ -1089,6 +1083,12 @@ static inline void noc_drain_all() {
     }
     FENCE();
     if (c.core_rank == 0u) g_mxfp4_exp_cycles += uint64_t(wall_clock() - t_exp0);
+}
+
+[[gnu::noinline, gnu::optimize("Os")]] static void run_mxfp4_mm_only(uint32_t num_pages, uint32_t layout_mode,
+                                                                      uint32_t x_l1_addr, uint32_t out_l1_addr,
+                                                                      uint32_t m_rows = 1u, uint32_t x_grp_bytes = 0u) {
+    const volatile DsDecodeConfig &c = cfg_ro();
 
     // 2. Single 5-RISC BFP8 MVMUL pass over all expanded BFP8 chunks (chunk_tiles = 4)
     const uint32_t t_mm0 = (c.core_rank == 0u) ? wall_clock() : 0u;
@@ -1122,6 +1122,18 @@ static inline void noc_drain_all() {
     FENCE();
     run_workers(DS_WCMD_BFP8_MVMUL);
     if (c.core_rank == 0u) g_mxfp4_mm_cycles += uint64_t(wall_clock() - t_mm0);
+}
+
+[[gnu::noinline, gnu::optimize("Os")]] static void run_mxfp4_pages_mvmul_batched(uint32_t slot_dram_addr,
+                                                                                  uint32_t page_base,
+                                                                                  uint32_t num_pages,
+                                                                                  uint32_t layout_mode,
+                                                                                  uint32_t x_l1_addr,
+                                                                                  uint32_t out_l1_addr,
+                                                                                  uint32_t m_rows = 1u,
+                                                                                  uint32_t x_grp_bytes = 0u) {
+    run_mxfp4_expand_only(slot_dram_addr, page_base, num_pages, layout_mode);
+    run_mxfp4_mm_only(num_pages, layout_mode, x_l1_addr, out_l1_addr, m_rows, x_grp_bytes);
 }
 
 [[gnu::noinline, gnu::optimize("Os")]] static void run_mxfp4_page_mvmul(uint32_t slot_dram_addr, uint32_t page_idx,

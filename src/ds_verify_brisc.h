@@ -444,6 +444,26 @@ static inline void attn_wait_ncrisc_half(uint32_t seq) {
     }
 }
 
+[[gnu::noinline, gnu::optimize("O2")]] static void pack_w2_rows_add_o2(float *dst, const float *out_ring,
+                                                                       uint32_t m_rows) {
+    for (uint32_t b = 0u; b < m_rows; ++b) {
+        float *row_d = dst + b * 256u;
+        for (uint32_t st = 0u; st < 16u; ++st) {
+            const float *src = out_ring + st * 128u + b * 16u;
+            float *d = row_d + st * 16u;
+            for (uint32_t j = 0u; j < 16u; ++j) {
+                d[j] += src[j];
+            }
+        }
+    }
+}
+
+[[gnu::noinline, gnu::optimize("O2")]] static void add_f32_256_o2(float *dst, const float *src) {
+    for (uint32_t i = 0u; i < 256u; ++i) {
+        dst[i] += src[i];
+    }
+}
+
 [[gnu::noinline, gnu::optimize("O2")]] static void accum_w2_chunk_o2(float *acc, const float *src_base,
                                                                      const int8_t *single_row_wave, uint32_t u_wave,
                                                                      uint32_t m_rows) {
@@ -1352,47 +1372,87 @@ static inline void attn_wait_ncrisc_half(uint32_t seq) {
             mxfp4_swiglu_o2(h_stg, (const float *)DS_L1_OUT_RING_ADDR, weights[u], m_rows);
         }
         FENCE();
-        const uint32_t dst_lead = DS_L1_SCRATCH_ADDR + task * h_task_bytes;
-        if (rank == 0u) {
-            memcpy((void *)dst_lead, (const void *)h_stg, wr_bytes);
+        if (nc >= batch_n) {
+            const uint32_t dst_owner = DS_L1_SCRATCH_ADDR + ot * h_task_bytes;
+            if (rank == u) {
+                memcpy((void *)dst_owner, (const void *)h_stg, wr_bytes);
+            } else {
+                noc0_write_sync(c.all_coords[u], dst_owner, DS_L1_HC4_STREAMS_ADDR + 256u, wr_bytes);
+            }
         } else {
-            noc0_write_sync(c.lead_coord, dst_lead, DS_L1_HC4_STREAMS_ADDR + 256u, wr_bytes);
+            const uint32_t dst_lead = DS_L1_SCRATCH_ADDR + task * h_task_bytes;
+            if (rank == 0u) {
+                memcpy((void *)dst_lead, (const void *)h_stg, wr_bytes);
+            } else {
+                noc0_write_sync(c.lead_coord, dst_lead, DS_L1_HC4_STREAMS_ADDR + 256u, wr_bytes);
+            }
         }
     }
     sync_chip();
 
-    // Pack h_all[batch_n] at DS_L1_X_ACT_ADDR (B1: 1,152 B untiled; B8: 9,216 B tiled) & mcast!
-    if (rank == 0u) {
-        for (uint32_t u = 0u; u < batch_n; ++u) {
+    // Stage-9A: Parallel pack & tile h_all[batch_n] across batch_n cores into DS_L1_X_ACT_ADDR & mcast!
+    if (nc >= batch_n) {
+        if (rank < batch_n) {
+            const uint32_t u = rank;
+            const uint32_t dst_u = DS_L1_X_ACT_ADDR + u * 9216u;
             if (single_row[u] >= 0) {
                 for (uint32_t ot = 0u; ot < DS_MOE_HIDDEN_TILES_CHIP; ++ot) {
-                    const uint32_t src_addr = DS_L1_SCRATCH_ADDR + (u * DS_MOE_HIDDEN_TILES_CHIP + ot) * h_task_bytes;
-                    memcpy((void *)(DS_L1_X_ACT_ADDR + u * 9216u + ot * 64u), (const void *)src_addr, 64u);
+                    const uint32_t src_addr = DS_L1_SCRATCH_ADDR + ot * h_task_bytes;
+                    memcpy((void *)(dst_u + ot * 64u), (const void *)src_addr, 64u);
                 }
             } else {
                 for (uint32_t ot = 0u; ot < DS_MOE_HIDDEN_TILES_CHIP; ++ot) {
-                    const auto *src =
-                        (const uint16_t *)(DS_L1_SCRATCH_ADDR + (u * DS_MOE_HIDDEN_TILES_CHIP + ot) * h_task_bytes);
+                    const auto *src = (const uint16_t *)(DS_L1_SCRATCH_ADDR + ot * h_task_bytes);
                     for (uint32_t b = 0u; b < m_rows; ++b) {
                         memcpy((void *)(kDspXUntiledL1 + (b * DS_MOE_HIDDEN_CHIP + ot * 32u) * 2u),
                                (const void *)(src + b * 32u), 64u);
                     }
                 }
-                dspark_tile_x_to_l1((const uint16_t *)kDspXUntiledL1, m_rows, DS_MOE_HIDDEN_CHIP,
-                                    DS_L1_X_ACT_ADDR + u * 9216u);
+                dspark_tile_x_to_l1((const uint16_t *)kDspXUntiledL1, m_rows, DS_MOE_HIDDEN_CHIP, dst_u);
+            }
+            FENCE();
+            if (rank > 0u) {
+                noc0_write_sync(c.lead_coord, dst_u, dst_u, (single_row[u] >= 0) ? 1152u : 9216u);
             }
         }
-        FENCE();
-        noc0_mcast_all(DS_L1_X_ACT_ADDR, DS_L1_X_ACT_ADDR, batch_n * 9216u, false);
+        sync_chip();
+        if (rank == 0u) {
+            noc0_mcast_all(DS_L1_X_ACT_ADDR, DS_L1_X_ACT_ADDR, batch_n * 9216u, false);
+        }
+        sync_chip();
+    } else {
+        if (rank == 0u) {
+            for (uint32_t u = 0u; u < batch_n; ++u) {
+                if (single_row[u] >= 0) {
+                    for (uint32_t ot = 0u; ot < DS_MOE_HIDDEN_TILES_CHIP; ++ot) {
+                        const uint32_t src_addr =
+                            DS_L1_SCRATCH_ADDR + (u * DS_MOE_HIDDEN_TILES_CHIP + ot) * h_task_bytes;
+                        memcpy((void *)(DS_L1_X_ACT_ADDR + u * 9216u + ot * 64u), (const void *)src_addr, 64u);
+                    }
+                } else {
+                    for (uint32_t ot = 0u; ot < DS_MOE_HIDDEN_TILES_CHIP; ++ot) {
+                        const auto *src = (const uint16_t *)(DS_L1_SCRATCH_ADDR +
+                                                             (u * DS_MOE_HIDDEN_TILES_CHIP + ot) * h_task_bytes);
+                        for (uint32_t b = 0u; b < m_rows; ++b) {
+                            memcpy((void *)(kDspXUntiledL1 + (b * DS_MOE_HIDDEN_CHIP + ot * 32u) * 2u),
+                                   (const void *)(src + b * 32u), 64u);
+                        }
+                    }
+                    dspark_tile_x_to_l1((const uint16_t *)kDspXUntiledL1, m_rows, DS_MOE_HIDDEN_CHIP,
+                                        DS_L1_X_ACT_ADDR + u * 9216u);
+                }
+            }
+            FENCE();
+            noc0_mcast_all(DS_L1_X_ACT_ADDR, DS_L1_X_ACT_ADDR, batch_n * 9216u, false);
+        }
+        sync_chip();
     }
-    sync_chip();
 
     if (nc >= 20u) {
-        // Fast 20-core parallel in-L1 w2 reduction (ZERO DRAM traffic, B1 fast path for single-row experts!)
+        // Stage-9A: Fused single-wave Phase-2 (w2[0..511] + w2[512..575] summed in-place before ONE NoC send & sync!)
         const uint32_t max_u_wave = nc / 20u; // 6 on 120c -> 1 wave for all batch_n <= 6!
         const uint32_t pack_bytes = m_rows * 1024u;
 
-        // Phase 2A: w2[0..511]
         for (uint32_t u_base = 0u; u_base < batch_n; u_base += max_u_wave) {
             const uint32_t rem_u = batch_n - u_base;
             const uint32_t u_wave = (rem_u > max_u_wave) ? max_u_wave : rem_u;
@@ -1403,66 +1463,27 @@ static inline void attn_wait_ncrisc_half(uint32_t seq) {
                 const uint32_t u = u_base + u_local;
                 const bool is_b1 = (single_row[u] >= 0);
                 const uint32_t send_bytes = is_b1 ? 1024u : pack_bytes;
-                uint32_t send_src = DS_L1_SCRATCH_ADDR;
                 if (slot_addrs[u] == 0u) {
                     memset((void *)DS_L1_SCRATCH_ADDR, 0, send_bytes);
                 } else if (is_b1) {
                     run_mxfp4_pages_mvmul_batched(slot_addrs[u], 360u + r * 8u, 8u, 2u, DS_L1_X_ACT_ADDR + u * 9216u,
                                                   DS_L1_OUT_RING_ADDR, 1u);
-                    if (u_local == 0u) {
-                        memcpy((void *)DS_L1_SCRATCH_ADDR, (const void *)DS_L1_OUT_RING_ADDR, 1024u);
-                    } else {
-                        send_src = DS_L1_OUT_RING_ADDR;
-                    }
+                    memcpy((void *)DS_L1_SCRATCH_ADDR, (const void *)DS_L1_OUT_RING_ADDR, 1024u);
+                    run_mxfp4_pages_mvmul_batched(slot_addrs[u], 520u + r, 1u, 1u,
+                                                  DS_L1_X_ACT_ADDR + u * 9216u + 1024u, DS_L1_OUT_RING_ADDR, 1u);
+                    add_f32_256_o2((float *)DS_L1_SCRATCH_ADDR, (const float *)DS_L1_OUT_RING_ADDR);
                 } else {
                     run_mxfp4_pages_mvmul_batched(slot_addrs[u], 360u + r * 8u, 8u, 2u, DS_L1_X_ACT_ADDR + u * 9216u,
                                                   DS_L1_OUT_RING_ADDR, m_rows);
                     pack_w2_rows_o2((float *)DS_L1_SCRATCH_ADDR, (const float *)DS_L1_OUT_RING_ADDR, m_rows);
-                }
-                FENCE();
-                if (u_local > 0u) {
-                    noc0_write_sync(c.all_coords[r], DS_L1_SCRATCH_ADDR + u_local * 6144u, send_src, send_bytes);
-                }
-            }
-            sync_chip();
-            if (rank < 20u) {
-                accum_w2_chunk_o2((float *)kDspL1FfnChunkAcc, (const float *)DS_L1_SCRATCH_ADDR, single_row + u_base,
-                                  u_wave, m_rows);
-                FENCE();
-            }
-            sync_chip();
-        }
-
-        // Phase 2B: w2[512..575]
-        for (uint32_t u_base = 0u; u_base < batch_n; u_base += max_u_wave) {
-            const uint32_t rem_u = batch_n - u_base;
-            const uint32_t u_wave = (rem_u > max_u_wave) ? max_u_wave : rem_u;
-            const uint32_t wave_tasks = u_wave * 20u;
-            if (rank < wave_tasks) {
-                const uint32_t u_local = rank / 20u;
-                const uint32_t r = rank - u_local * 20u;
-                const uint32_t u = u_base + u_local;
-                const bool is_b1 = (single_row[u] >= 0);
-                const uint32_t send_bytes = is_b1 ? 1024u : pack_bytes;
-                uint32_t send_src = DS_L1_SCRATCH_ADDR;
-                if (slot_addrs[u] == 0u) {
-                    memset((void *)DS_L1_SCRATCH_ADDR, 0, send_bytes);
-                } else if (is_b1) {
-                    run_mxfp4_pages_mvmul_batched(slot_addrs[u], 520u + r, 1u, 1u,
-                                                  DS_L1_X_ACT_ADDR + u * 9216u + 1024u, DS_L1_OUT_RING_ADDR, 1u);
-                    if (u_local == 0u) {
-                        memcpy((void *)DS_L1_SCRATCH_ADDR, (const void *)DS_L1_OUT_RING_ADDR, 1024u);
-                    } else {
-                        send_src = DS_L1_OUT_RING_ADDR;
-                    }
-                } else {
                     run_mxfp4_pages_mvmul_batched(slot_addrs[u], 520u + r, 1u, 1u,
                                                   DS_L1_X_ACT_ADDR + u * 9216u + 8192u, DS_L1_OUT_RING_ADDR, m_rows);
-                    pack_w2_rows_o2((float *)DS_L1_SCRATCH_ADDR, (const float *)DS_L1_OUT_RING_ADDR, m_rows);
+                    pack_w2_rows_add_o2((float *)DS_L1_SCRATCH_ADDR, (const float *)DS_L1_OUT_RING_ADDR, m_rows);
                 }
                 FENCE();
                 if (u_local > 0u) {
-                    noc0_write_sync(c.all_coords[r], DS_L1_SCRATCH_ADDR + u_local * 6144u, send_src, send_bytes);
+                    noc0_write_sync(c.all_coords[r], DS_L1_SCRATCH_ADDR + u_local * 6144u, DS_L1_SCRATCH_ADDR,
+                                    send_bytes);
                 }
             }
             sync_chip();
