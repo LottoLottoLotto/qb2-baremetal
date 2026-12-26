@@ -554,24 +554,27 @@ int main(int argc, char **argv) {
             std::printf("[ds-stage5-spec] WARNING: Host NOC-DMA buffer unavailable; falling back to read_l1\n");
         }
 
-        // Stage-13C + Stage-15C: Allocate per-chip 12-slot Host NOC-DMA buffers on ALL 4 chips for
-        // device-initiated 120-core dual-NOC PCIe pull; Chip 0 gets 64 MiB so it also fits zero-copy
-        // prefill cpu_miss h_norm (20 MiB) + cpu_miss_out (40 MiB) side-by-side!
+        // Stage-13C + Stage-15C + Stage-16C: Allocate per-chip 128 MiB Host NOC-DMA buffers on ALL 4 chips so
+        // Chip 0 zero-copy cpu_miss ([0..60 MiB)) and 12-slot MXFP4 PCIe pull ([64..121.38 MiB)) are 100% disjoint!
         constexpr uint32_t kPciePullBufSlots = DS_PF256_PCIE_PULL_MAX_BATCH;
-        constexpr uint32_t kPciePullBufBytes =
+        constexpr uint32_t kPciePullStreamBytes =
             kPciePullBufSlots * uint32_t(ds::DS_EXPERT_CHIP_STAGING_BYTES);
         constexpr uint32_t kPcieCpuMissMinBytes =
             DS_PF256_PCIE_CPU_MISS_OUT_OFF + DS_PF256_MAX_ROWS * DS_DIM * uint32_t(sizeof(float));
-        constexpr uint32_t kPciePullBufBytesChip0 =
-            (kPciePullBufBytes >= kPcieCpuMissMinBytes) ? kPciePullBufBytes : (64u * 1024u * 1024u);
+        constexpr uint32_t kPciePullMinBytes = DS_PF256_PCIE_STREAM_OFF + kPciePullStreamBytes;
+        constexpr uint32_t kPciePullBufBytes = 128u * 1024u * 1024u;
+        static_assert(kPcieCpuMissMinBytes <= DS_PF256_PCIE_STREAM_OFF,
+                      "h_norm + cpu_miss_out must not overlap DS_PF256_PCIE_STREAM_OFF");
+        static_assert(kPciePullMinBytes <= kPciePullBufBytes,
+                      "DS_PF256_PCIE_STREAM_OFF + 12 expert staging slots must fit in 128 MiB");
         TtQb2Session::HostDmaBuf pcie_pull_buf[4]{};
         bool pcie_pull_ready = sess.is_silicon() && (nchips == 4u);
         if (pcie_pull_ready) {
             for (size_t r = 0; r < nchips; ++r) {
-                const uint32_t req_bytes = (r == 0u) ? kPciePullBufBytesChip0 : kPciePullBufBytes;
+                const uint32_t req_bytes = kPciePullBufBytes;
                 pcie_pull_buf[r] = sess.alloc_host_dma_buf(r, req_bytes);
                 if (pcie_pull_buf[r].ptr == nullptr || pcie_pull_buf[r].noc_addr == 0ull ||
-                    pcie_pull_buf[r].pcie_noc0_coord == 0u) {
+                    pcie_pull_buf[r].pcie_noc0_coord == 0u || pcie_pull_buf[r].size < kPciePullMinBytes) {
                     pcie_pull_ready = false;
                     std::printf("[ds-stage5-spec] WARNING: chip %zu PCIe pull HostDmaBuf (%u B) unavailable; "
                                 "falling back to write_dram\n",
@@ -2278,7 +2281,7 @@ int main(int argc, char **argv) {
                     if (is_pull_pack) {
                         uint8_t *chip_dsts[ds::DS_NUM_CHIPS];
                         for (uint32_t c = 0u; c < ds::DS_NUM_CHIPS; ++c) {
-                            chip_dsts[c] = static_cast<uint8_t *>(pbufs[c].ptr) +
+                            chip_dsts[c] = static_cast<uint8_t *>(pbufs[c].ptr) + size_t(DS_PF256_PCIE_STREAM_OFF) +
                                            size_t(pslot_idx) * ds::DS_EXPERT_CHIP_STAGING_BYTES;
                         }
                         bool ok = false;
@@ -3012,13 +3015,69 @@ int main(int argc, char **argv) {
 
                 DsPf256SlotsIn sin{};
                 const uint32_t dyn_slots = store.card_slots() - store.fixed_count();
-                const bool use_pcie_pull = pcie_pull_ready && (total_rows >= 4096u) && (dyn_slots >= n_uniq);
-                const bool use_pcie_stream = use_pcie_pull || ((total_rows >= 4096u) && (dyn_slots >= n_uniq));
+                // Stage-16C: Hybrid High-na Cold-Expert Dual-NOC PCIe Offload for 1K/2K prefill (total_rows >= 512).
+                // Offload only the heaviest-na cold experts to Blackhole FPU via 120-core Dual-NOC PCIe pull,
+                // while Zen-5 computes the remaining lighter-na cold experts in parallel!
+                static const int32_t kStreamEnvMinNa = []() -> int32_t {
+                    if (const char *s = std::getenv("DS_STREAM_MIN_NA"); s != nullptr && *s != '\0') {
+                        return std::atoi(s);
+                    }
+                    return -1;
+                }();
+                static const double kStreamEnvMaxFrac = []() -> double {
+                    if (const char *s = std::getenv("DS_STREAM_MAX_FRAC"); s != nullptr && *s != '\0') {
+                        return std::atof(s);
+                    }
+                    return -1.0;
+                }();
+                const bool use_pcie_pull = pcie_pull_ready && (total_rows >= 512u) && (dyn_slots >= n_uniq);
+                const bool use_pcie_stream = use_pcie_pull;
                 std::vector<ColdExpertStreamer::MissItem> stream_misses;
+                struct ColdCand {
+                    uint16_t u_idx = 0u;
+                    uint16_t expert_id = 0u;
+                    uint16_t na = 0u;
+                };
+                std::vector<ColdCand> cold_cands;
+                uint16_t exp_na[ds::DS_NUM_ROUTED_EXPERTS]{};
                 if (use_pcie_stream) {
                     stream_misses.reserve(n_uniq);
+                    cold_cands.reserve(n_uniq);
+                    for (uint32_t r = 0u; r < total_rows; ++r) {
+                        for (uint32_t k = 0u; k < DS_TOP_K; ++k) {
+                            const uint16_t eid = rout.router_picks[r][k];
+                            if (eid < ds::DS_NUM_ROUTED_EXPERTS && rout.router_weights[r][k] != 0.0f) {
+                                bool dup = false;
+                                for (uint32_t pk = 0u; pk < k; ++pk) {
+                                    if (rout.router_picks[r][pk] == eid && rout.router_weights[r][pk] != 0.0f) {
+                                        dup = true;
+                                        break;
+                                    }
+                                }
+                                if (!dup) ++exp_na[eid];
+                            }
+                        }
+                    }
                 }
                 uint32_t num_cold = 0u;
+                auto add_cpu_miss_task = [&](uint16_t eid) {
+                    ++cpu_misses_out;
+                    ds::DsCpuExpertTask &ct = pf256_cold_tasks[num_cold++];
+                    ct.expert_id = eid;
+                    uint32_t act_rows = 0u;
+                    for (uint32_t r = 0u; r < total_rows; ++r) {
+                        float w = 0.0f;
+                        for (uint32_t k = 0u; k < DS_TOP_K; ++k) {
+                            if (rout.router_picks[r][k] == eid) {
+                                w = rout.router_weights[r][k];
+                                break;
+                            }
+                        }
+                        if (w != 0.0f) ++act_rows;
+                        ct.weights[r] = w;
+                    }
+                    prepacker.record_miss_and_maybe_push(uint16_t(l), eid, act_rows);
+                };
                 for (uint32_t u = 0u; u < n_uniq; ++u) {
                     const uint16_t eid = rout.unique_experts[u];
                     const uint32_t addr = (eid < ds::DS_NUM_ROUTED_EXPERTS) ? slot_tbl[l][eid] : 0u;
@@ -3027,30 +3086,34 @@ int main(int argc, char **argv) {
                         ++hits_out;
                         store.touch_lru(uint16_t(l), eid);
                     } else if (use_pcie_stream && eid < ds::DS_NUM_ROUTED_EXPERTS) {
-                        stream_misses.push_back(ColdExpertStreamer::MissItem{uint16_t(u), eid});
+                        cold_cands.push_back(ColdCand{uint16_t(u), eid, exp_na[eid]});
                     } else {
-                        ++cpu_misses_out;
-                        ds::DsCpuExpertTask &ct = pf256_cold_tasks[num_cold++];
-                        ct.expert_id = eid;
-                        uint32_t act_rows = 0u;
-                        for (uint32_t r = 0u; r < total_rows; ++r) {
-                            float w = 0.0f;
-                            for (uint32_t k = 0u; k < DS_TOP_K; ++k) {
-                                if (rout.router_picks[r][k] == eid) {
-                                    w = rout.router_weights[r][k];
-                                    break;
-                                }
-                            }
-                            if (w != 0.0f) ++act_rows;
-                            ct.weights[r] = w;
+                        add_cpu_miss_task(eid);
+                    }
+                }
+                if (use_pcie_stream && !cold_cands.empty()) {
+                    std::sort(cold_cands.begin(), cold_cands.end(), [](const ColdCand &a, const ColdCand &b) {
+                        return (a.na != b.na) ? (a.na > b.na) : (a.u_idx < b.u_idx);
+                    });
+                    const uint32_t min_na =
+                        (kStreamEnvMinNa >= 0) ? uint32_t(kStreamEnvMinNa) : ((total_rows >= 1536u) ? 32u : 20u);
+                    const uint32_t max_stream =
+                        (kStreamEnvMaxFrac >= 0.0)
+                            ? uint32_t(double(cold_cands.size()) * std::clamp(kStreamEnvMaxFrac, 0.0, 1.0))
+                            : ((total_rows >= 1536u) ? 30u : 24u);
+                    for (const auto &cand : cold_cands) {
+                        if (stream_misses.size() < max_stream && cand.na >= min_na) {
+                            stream_misses.push_back(ColdExpertStreamer::MissItem{cand.u_idx, cand.expert_id});
+                        } else {
+                            add_cpu_miss_task(cand.expert_id);
                         }
-                        prepacker.record_miss_and_maybe_push(uint16_t(l), eid, act_rows);
                     }
                 }
 
-                // Stage-13C: For large prefill (total_rows >= 1024 on silicon with PIN_PAGES_NOC_DMA),
-                // stream ALL cold experts via 2x6 double-buffered AVX2 packing + 4-chip 64-core device-initiated
-                // PCIe NOC-DMA pull directly into GDDR6 LRU slots (100% lossless MXFP4, ZERO Zen-5 CPU misses!).
+                // Stage-13C + Stage-16C: Stream heavy-na cold experts via 2x6 double-buffered AVX2 packing +
+                // 4-chip 120-core Dual-NOC PCIe pull directly into GDDR6 LRU slots (100% lossless MXFP4!),
+                // then immediately signal slots_ready_seq so Blackhole executes hot + streamed experts while
+                // Zen-5 runs the remaining lighter-na cold experts in parallel!
                 if (use_pcie_stream && !stream_misses.empty()) {
                     double pack_wait_ms = 0.0, upload_ms = 0.0, stream_tot_ms = 0.0;
                     if (use_pcie_pull) {
@@ -3100,12 +3163,12 @@ int main(int argc, char **argv) {
                                       DS_L1_STEP_MB_ADDR + uint32_t(offsetof(DsStepMailbox, slots_ready_seq)), rseq);
                 }
 
-                // Run Zen-5 AVX-512 cold experts in parallel with shared + hot GDDR6 experts!
+                // Run Zen-5 AVX-512 cold experts in parallel with shared + hot + streamed GDDR6 experts!
                 if (num_cold > 0u) {
                     const auto t_c0 = std::chrono::steady_clock::now();
-                    if (use_pcie_cpu_miss && !use_pcie_stream) {
-                        // Stage-15C: ZERO-COPY h_norm (already pushed to pcie_pull_buf[0] by Chip 0 120 cores!)
-                        // and ZERO-COPY cpu_miss_out (written directly to pcie_pull_buf[0] + 20 MiB for Chip 0 pull!)
+                    if (use_pcie_cpu_miss) {
+                        // Stage-15C + Stage-16C: ZERO-COPY h_norm ([0..20 MiB)) & cpu_miss_out ([20..60 MiB))
+                        // in pcie_pull_buf[0], 100% non-overlapping with DS_PF256_PCIE_STREAM_OFF ([64..121.38 MiB))!
                         std::atomic_thread_fence(std::memory_order_acquire);
                         const auto *h_norm_dma = reinterpret_cast<const uint16_t *>(
                             static_cast<const uint8_t *>(pcie_pull_buf[0].ptr) + DS_PF256_PCIE_HNORM_OFF);
@@ -3710,11 +3773,23 @@ int main(int argc, char **argv) {
                 const uint64_t pf_tot_exp = pf_hits + pf_misses + pf_cpu_t.streamed_experts;
                 const double pf_hit_pct =
                     (pf_tot_exp > 0u) ? (100.0 * double(pf_hits) / double(pf_tot_exp)) : 100.0;
+                const double pf_stream_gbps =
+                    (pf_cpu_t.streamed_experts > 0u && pf_cpu_t.stream_ms > 0.0)
+                        ? (double(pf_cpu_t.streamed_experts) * double(ds::DS_NUM_CHIPS) *
+                           double(DS_MXFP4_SLOT_BYTES) / (pf_cpu_t.stream_ms * 1e6))
+                        : 0.0;
                 std::printf("  [prefill-1024-fast] first_tok=%u | hits=%llu cpu_misses=%llu (%.1f%% GDDR6 hit rate) | "
+                            "streamed=%llu (%.1f ms: pack_wait=%.1f pcie_pull=%.1f, %.3f ms/exp, %.2f GB/s) | "
                             "promoted=%llu (%.1f ms idle-chip flush) | "
                             "cpu_miss=%.1f ms (rd=%.1f cpu=%.1f wr=%.1f)\n",
                             next_tok, static_cast<unsigned long long>(pf_hits),
                             static_cast<unsigned long long>(pf_misses), pf_hit_pct,
+                            static_cast<unsigned long long>(pf_cpu_t.streamed_experts), pf_cpu_t.stream_ms,
+                            pf_cpu_t.stream_pack_ms, pf_cpu_t.stream_upload_ms,
+                            (pf_cpu_t.streamed_experts > 0u)
+                                ? (pf_cpu_t.stream_ms / double(pf_cpu_t.streamed_experts))
+                                : 0.0,
+                            pf_stream_gbps,
                             static_cast<unsigned long long>(pf_cpu_t.promoted_count), pf_cpu_t.promote_ms,
                             pf_cpu_t.total_ms, pf_cpu_t.rd_ms, pf_cpu_t.cpu_ms, pf_cpu_t.wr_ms);
             }

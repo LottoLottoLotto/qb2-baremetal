@@ -192,9 +192,13 @@
 #define DS_EXPERT_BANK_STRIDE_FW     626688u  // 68 * 9,216 B per-channel stride
 #define DS_EXPERT_CHIP_STAGING_FW    5013504u // 8 * 626,688 B per-chip staging bytes
 
-// Stage-15C: Chip 0 HostDmaBuf offsets for zero-copy prefill cpu_miss h_norm (20 MiB) & cpu_miss_out (40 MiB)
+// Stage-15C + Stage-16C: HostDmaBuf non-overlapping layout (128 MiB/chip on silicon):
+//   [0x0000000, 0x1400000) = h_norm (20 MiB, Chip 0)
+//   [0x1400000, 0x3C00000) = cpu_miss_out (40 MiB, Chip 0)
+//   [0x4000000, 0x7960000) = 12-slot double-buffered MXFP4 pull area (57.38 MiB, all 4 chips)
 #define DS_PF256_PCIE_HNORM_OFF        0x0000000u // [total_rows, 5120] BF16 row-major (max 20.00 MiB)
 #define DS_PF256_PCIE_CPU_MISS_OUT_OFF 0x1400000u // [total_rows, 5120] FP32 row-major (max 40.00 MiB, ends 0x3C00000 = 60 MiB)
+#define DS_PF256_PCIE_STREAM_OFF       0x4000000u // 12 * 5,013,504 B = 57.38 MiB (ends 0x7960000 < 128 MiB)
 
 // Boot sentinel written to DsStepMailbox::done on Lead Core 0 after all 120 cores + 4 workers are ready.
 #define DS_BOOT_READY_MAGIC 0xB007D541u

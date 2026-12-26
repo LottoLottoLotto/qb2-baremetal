@@ -4445,7 +4445,8 @@ static inline uint32_t pf256_hu_off(uint32_t scr, uint32_t u, uint32_t g) {
     const uint32_t sub = rank >> 3;
     const uint32_t n_pages = (ch < 4u) ? 68u : 67u;
     const uint32_t dram_noc1 = c.dram_noc1[ch];
-    const uint64_t pcie_base64 = uint64_t(c.pcie_pull_noc_lo) | (uint64_t(c.pcie_pull_noc_hi) << 32);
+    const uint64_t pcie_base64 =
+        (uint64_t(c.pcie_pull_noc_lo) | (uint64_t(c.pcie_pull_noc_hi) << 32)) + uint64_t(DS_PF256_PCIE_STREAM_OFF);
     const uint64_t ch_base_off = uint64_t(ch) * uint64_t(DS_EXPERT_BANK_STRIDE_FW);
     const uint32_t vc_rd = rank & 3u;
     const uint32_t vc_wr = rank & 3u;
