@@ -260,16 +260,16 @@ DsDramPlan compute_dram_plan(const DsDramPlanConfig &cfg) {
 
         // Optional Engram wkv + gates (layers 1 and 14).
         if (ds_is_engram_layer(l)) {
-            const uint64_t wkv_bytes = uint64_t(DS_ENGRAM_WKV_OUT / kTileDim) *
-                                       uint64_t(DS_ENGRAM_ROW_WIDTH / kTileDim) * DS_BFP8_TILE_BYTES;
-            d.engram_wkv_addr = alloc(p + "engram_wkv", striped_ch_bytes(wkv_bytes), plan.main_static_chip_bytes);
-            const uint64_t gate_bytes = 2u * uint64_t(DS_COPIES) * DS_WIDTH * sizeof(float);
-            d.engram_gate_addr = alloc(p + "engram_gate", striped_ch_bytes(gate_bytes), plan.main_static_chip_bytes);
+            d.engram_wkv_addr = alloc(p + "engram_wkv",
+                                      bfp8_strip_ch_bytes(DS_ENGRAM_WKV_OUT, DS_ENGRAM_ROW_WIDTH),
+                                      plan.main_static_chip_bytes);
+            const uint32_t gate_ch = align_up_u32(DS_COPIES * DS_WIDTH * sizeof(float), kDramAlign);
+            d.engram_gate_addr = alloc(p + "engram_gate", gate_ch, plan.main_static_chip_bytes);
         }
     }
 
-    // Target LM Head ([32320, 5120] BFP8, 8-ch striped) + Final Norm ([5120] FP32).
-    plan.lm_head_dram_addr = alloc("lm_head", striped_ch_bytes(bfp8_matrix_chip_bytes(DS_VOCAB_CHIP, DS_WIDTH)),
+    // Target LM Head ([32320, 5120] BFP8_STRIP, 8-ch striped) + Final Norm ([5120] FP32).
+    plan.lm_head_dram_addr = alloc("lm_head", bfp8_strip_ch_bytes(DS_VOCAB_CHIP, DS_WIDTH),
                                    plan.main_static_chip_bytes);
     plan.final_norm_dram_addr = alloc("final_norm", align_up_u32(DS_WIDTH * sizeof(float), kDramAlign),
                                       plan.main_static_chip_bytes);
@@ -357,9 +357,7 @@ DsDramPlan compute_dram_plan(const DsDramPlanConfig &cfg) {
     // ------------------------------------------------------------------------
     // 4. Scratch / Embeddings / Logits
     // ------------------------------------------------------------------------
-    plan.embed_in_dram_addr = alloc("embed_in",
-                                    striped_ch_bytes(uint64_t(DS_MAX_ROWS) * DS_WIDTH * sizeof(uint16_t)),
-                                    plan.scratch_chip_bytes);
+    plan.embed_in_dram_addr = alloc("embed_in", align_up_u32(32768u, kDramAlign), plan.scratch_chip_bytes);
     plan.logits_out_dram_addr = alloc("logits_out",
                                       striped_ch_bytes(uint64_t(DS_MAX_ROWS) * DS_VOCAB_CHIP * sizeof(float)),
                                       plan.scratch_chip_bytes);

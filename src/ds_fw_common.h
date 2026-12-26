@@ -162,6 +162,7 @@
 #define DS_OP_UNIT_BFP8_MVMUL      12u // Stage-2 unit test: 4-chip 120-core BFP8 MVMUL (+ optional ERISC1 AR)
 #define DS_OP_UNIT_MXFP4_EXPERT    13u // Stage-2 unit test: 4-chip 540-page MXFP4 SwiGLU expert + ERISC1 AR
 #define DS_OP_UNIT_LAYER0_DECODE   14u // Stage-3A: Full real DeepSeek-V4.1-Flash Layer-0 decode (HC4+MLA+MoE)
+#define DS_OP_STEP_DECODE_40L      15u // Stage-3B: Full 40-layer real DeepSeek-V4.1-Flash decode + Engram + LM head
 
 // BRISC -> 4-RISC Worker opcodes (DsWorkerMailbox::cmd)
 #define DS_WCMD_STOP                0xFFFFFFFFu
@@ -316,11 +317,14 @@ struct alignas(64) DsStepMailbox {
     uint32_t _pad_ack;
     uint32_t slot_addrs[DS_MAX_UNIQUE_EXPERTS]; // 192 B: resolved DRAM base addr for each unique expert
 
-    // Device -> Host cycle telemetry (offset 0x2D0)
+    // Device -> Host cycle telemetry + LM head argmax (offset 0x2D0)
     uint32_t total_cycles;
     uint32_t eth_cycles;
     uint32_t host_wait_cycles;         // cycles BRISC waited for slots_ready_seq after shared-expert overlap
     uint32_t compute_cycles;           // cycles spent in HC4/RMSNorm/MXFP4 compute
+    uint32_t argmax_token_id;          // per-chip global token ID of max logit (when flags & 1)
+    float argmax_logit;                // per-chip max logit value (when flags & 1)
+    uint32_t _pad_tail[2];
 };
 static_assert(sizeof(DsStepMailbox) <= 2048u, "DsStepMailbox exceeds 2 KiB L1 slot");
 

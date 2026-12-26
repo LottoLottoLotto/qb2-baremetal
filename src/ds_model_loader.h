@@ -365,6 +365,75 @@ inline bool ds_load_layer_weights_decode(SessionT &session, const DsSafetensors 
         ds_upload_replicated_ch0_4chip(session, desc.attn_meta_addr, meta.data(), meta.size() * sizeof(float));
     }
 
+    // 5. Optional Far-KV Compressor (layers 2, 8, 14, 20)
+    if (ds_is_kv_source(layer_idx)) {
+        const uint32_t ratio = ds_compress_ratio(layer_idx);
+        constexpr uint32_t kCompMatCh = 4u * (DS_WIDTH / 16u) * 272u; // 348,160 B/ch
+        DsStriped4Chip cwkv;
+        if (!ds_pack_bfp8_strip_4chip(st, prefix + "attn.compressor.wkv.weight", "",
+                                      DsShardMode::Replicated, cwkv, err)) {
+            return false;
+        }
+        ds_upload_striped_4chip(session, desc.far_proj_addr, cwkv.banks);
+        uint32_t norm_off = kCompMatCh;
+        if (ratio == 2u) {
+            DsStriped4Chip cwgate;
+            if (!ds_pack_bfp8_strip_4chip(st, prefix + "attn.compressor.wgate.weight", "",
+                                          DsShardMode::Replicated, cwgate, err)) {
+                return false;
+            }
+            ds_upload_striped_4chip(session, desc.far_proj_addr + kCompMatCh, cwgate.banks);
+            norm_off = 2u * kCompMatCh;
+        }
+        std::vector<float> cnorm;
+        if (!ds_pack_norm_fp32(st, prefix + "attn.compressor.norm.weight", DS_HEAD_DIM, cnorm, err)) {
+            return false;
+        }
+        ds_upload_replicated_ch0_4chip(session, desc.far_proj_addr + norm_off, cnorm.data(),
+                                       cnorm.size() * sizeof(float));
+    }
+
+    // 6. Optional Engram wkv (BFP8_STRIP [25600, 6144]) + q_weight * k_weight (FP32 [4, 5120] ch0)
+    if (ds_is_engram_layer(layer_idx)) {
+        DsStriped4Chip ewkv;
+        if (!ds_pack_bfp8_strip_4chip(st, prefix + "engram.wkv.weight", prefix + "engram.wkv.scale",
+                                      DsShardMode::Replicated, ewkv, err)) {
+            return false;
+        }
+        ds_upload_striped_4chip(session, desc.engram_wkv_addr, ewkv.banks);
+
+        const DsTensorView *qw = st.find(prefix + "engram.q_weight");
+        const DsTensorView *kw = st.find(prefix + "engram.k_weight");
+        if (!qw || !kw || qw->dtype != DsDtype::BF16 || kw->dtype != DsDtype::BF16 ||
+            qw->numel() != DS_COPIES * DS_WIDTH || kw->numel() != DS_COPIES * DS_WIDTH) {
+            if (err) *err = "ds_load_layer_weights_decode: missing or invalid engram q/k weights";
+            return false;
+        }
+        std::vector<float> gate_w(DS_COPIES * DS_WIDTH);
+        const auto *qb = reinterpret_cast<const uint16_t *>(qw->data);
+        const auto *kb = reinterpret_cast<const uint16_t *>(kw->data);
+        for (size_t i = 0u; i < gate_w.size(); ++i) {
+            gate_w[i] = DsSafetensors::bf16_to_f32(qb[i]) * DsSafetensors::bf16_to_f32(kb[i]);
+        }
+        ds_upload_replicated_ch0_4chip(session, desc.engram_gate_addr, gate_w.data(), gate_w.size() * sizeof(float));
+    }
+
+    return true;
+}
+
+// Loads, packs (BFP8_STRIP ColParallel [32320, 5120]/chip), and uploads the target LM head + final norm.
+template <typename SessionT>
+inline bool ds_load_lm_head_weights_decode(SessionT &session, const DsSafetensors &st, const DsDramPlan &plan,
+                                           std::string *err = nullptr) {
+    DsStriped4Chip lm_head;
+    std::vector<float> final_norm;
+    if (!ds_pack_bfp8_strip_4chip(st, "head.weight", "", DsShardMode::ColParallel, lm_head, err) ||
+        !ds_pack_norm_fp32(st, "norm.weight", DS_WIDTH, final_norm, err)) {
+        return false;
+    }
+    ds_upload_striped_4chip(session, plan.lm_head_dram_addr, lm_head.banks);
+    ds_upload_replicated_ch0_4chip(session, plan.final_norm_dram_addr, final_norm.data(),
+                                   final_norm.size() * sizeof(float));
     return true;
 }
 
