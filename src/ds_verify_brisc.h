@@ -993,10 +993,7 @@ static inline void attn_wait_ncrisc_half(uint32_t seq) {
     sync_chip();
 
     if (do_ar && c.num_chips > 1u) {
-        if (rank == 0u) {
-            erisc_all_reduce_f32_lead(out_lead_l1, m_rows * n_out);
-        }
-        sync_chip();
+        erisc_all_reduce_f32_chip(out_lead_l1, m_rows * n_out);
     }
 }
 
@@ -2663,11 +2660,11 @@ static inline void attn_wait_ncrisc_half(uint32_t seq) {
                 }
                 FENCE();
             }
-            if (c.num_chips > 1u) {
-                erisc_all_reduce_f32_lead(DS_L1_SCRATCH_ADDR, m_rows * DS_DIM);
-            }
         }
         sync_chip();
+        if (c.num_chips > 1u) {
+            erisc_all_reduce_f32_chip(DS_L1_SCRATCH_ADDR, m_rows * DS_DIM);
+        }
         {
             const uint32_t ts = wall_clock();
             apply_hc_post_multi(DS_L1_SCRATCH_ADDR, m_rows, scr + kDspScrXStreams, ffn_post, ffn_comb);

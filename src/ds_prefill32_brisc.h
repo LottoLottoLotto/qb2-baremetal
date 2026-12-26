@@ -242,12 +242,13 @@ static float g_pf32_engram_gates[DS_PF32_MAX_ROWS][4];
     if (c.num_chips <= 1u) {
         return;
     }
-    if (c.core_rank == 0u) {
-        const uint32_t strip_b = m_rows * 64u;
-        const uint32_t max_st = 81920u / strip_b; // <= 80 KiB per AllReduce chunk (fits 4 x 80 KiB in DS_L1_Y_ADDR!)
-        const uint32_t batch_st = (max_st > 40u) ? 40u : ((max_st > 0u) ? max_st : 1u);
-        for (uint32_t st0 = 0u; st0 < n_strips; st0 += batch_st) {
-            const uint32_t nst = ((n_strips - st0) > batch_st) ? batch_st : (n_strips - st0);
+    const uint32_t rank = c.core_rank;
+    const uint32_t strip_b = m_rows * 64u;
+    const uint32_t max_st = 81920u / strip_b; // <= 80 KiB per AllReduce chunk (fits 4 x 80 KiB in DS_L1_Y_ADDR!)
+    const uint32_t batch_st = (max_st > 40u) ? 40u : ((max_st > 0u) ? max_st : 1u);
+    for (uint32_t st0 = 0u; st0 < n_strips; st0 += batch_st) {
+        const uint32_t nst = ((n_strips - st0) > batch_st) ? batch_st : (n_strips - st0);
+        if (rank == 0u) {
             uint32_t rd_issued = PHYS_RD32(kNoc0RdResp);
             for (uint32_t i = 0u; i < nst; ++i) {
                 const uint32_t gs = st0 + i;
@@ -257,12 +258,17 @@ static float g_pf32_engram_gates[DS_PF32_MAX_ROWS][4];
             while ((int32_t)(PHYS_RD32(kNoc0RdResp) - rd_issued) < 0 || !noc_id_idle(kNoc0, 0u)) {
             }
             FENCE();
-            erisc_all_reduce_f32_lead(DS_L1_SCRATCH_ADDR, nst * m_rows * 16u);
+        }
+        erisc_all_reduce_f32_chip(DS_L1_SCRATCH_ADDR, nst * m_rows * 16u);
+        if (rank == 0u) {
+            uint32_t wr_issued = PHYS_RD32(kNoc0WrAck);
             for (uint32_t i = 0u; i < nst; ++i) {
                 const uint32_t gs = st0 + i;
-                noc0_write_sync(c.dram_noc0[gs & 7u], dram_base + (gs >> 3) * strip_b,
-                                DS_L1_SCRATCH_ADDR + i * strip_b, strip_b);
+                noc0_write_async(c.dram_noc0[gs & 7u], dram_base + (gs >> 3) * strip_b,
+                                 DS_L1_SCRATCH_ADDR + i * strip_b, strip_b, 9u);
+                ++wr_issued;
             }
+            noc0_wait_wr_ack(wr_issued, 9u);
         }
     }
     sync_chip();
@@ -274,21 +280,33 @@ static float g_pf32_engram_gates[DS_PF32_MAX_ROWS][4];
     if (c.num_chips <= 1u) {
         return;
     }
-    if (c.core_rank == 0u) {
-        constexpr uint32_t kRowB = DS_DIM * 4u; // 20,480 B (4 rows = 80 KiB)
-        for (uint32_t r0 = 0u; r0 < m_rows; r0 += 4u) {
-            const uint32_t nr = ((m_rows - r0) > 4u) ? 4u : (m_rows - r0);
+    const uint32_t rank = c.core_rank;
+    constexpr uint32_t kRowB = DS_DIM * 4u; // 20,480 B (4 rows = 80 KiB)
+    for (uint32_t r0 = 0u; r0 < m_rows; r0 += 4u) {
+        const uint32_t nr = ((m_rows - r0) > 4u) ? 4u : (m_rows - r0);
+        if (rank == 0u) {
+            uint32_t rd_issued = PHYS_RD32(kNoc0RdResp);
             for (uint32_t i = 0u; i < nr; ++i) {
                 const uint32_t r = r0 + i;
-                noc0_read_sync(c.dram_noc0[r & 7u], dram_base + (r >> 3) * kRowB, DS_L1_SCRATCH_ADDR + i * kRowB,
-                               kRowB);
+                noc0_read_chunked(c.dram_noc0[r & 7u], dram_base + (r >> 3) * kRowB, DS_L1_SCRATCH_ADDR + i * kRowB,
+                                  kRowB, 0u, 0u, rd_issued);
             }
-            erisc_all_reduce_f32_lead(DS_L1_SCRATCH_ADDR, nr * DS_DIM);
+            while ((int32_t)(PHYS_RD32(kNoc0RdResp) - rd_issued) < 0 || !noc_id_idle(kNoc0, 0u)) {
+            }
+            FENCE();
+        }
+        erisc_all_reduce_f32_chip(DS_L1_SCRATCH_ADDR, nr * DS_DIM);
+        if (rank == 0u) {
+            uint32_t wr_issued = PHYS_RD32(kNoc0WrAck);
             for (uint32_t i = 0u; i < nr; ++i) {
                 const uint32_t r = r0 + i;
-                noc0_write_sync(c.dram_noc0[r & 7u], dram_base + (r >> 3) * kRowB, DS_L1_SCRATCH_ADDR + i * kRowB,
-                                kRowB);
+                const uint32_t dst_d = dram_base + (r >> 3) * kRowB;
+                const uint32_t src_l = DS_L1_SCRATCH_ADDR + i * kRowB;
+                noc0_write_async(c.dram_noc0[r & 7u], dst_d, src_l, 16384u, 9u);
+                noc0_write_async(c.dram_noc0[r & 7u], dst_d + 16384u, src_l + 16384u, kRowB - 16384u, 9u);
+                wr_issued += 2u;
             }
+            noc0_wait_wr_ack(wr_issued, 9u);
         }
     }
     sync_chip();

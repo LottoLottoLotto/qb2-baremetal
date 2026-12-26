@@ -681,12 +681,23 @@ static inline void noc_drain_all() {
     g_eth_cycles += (wall_clock() - t0);
 }
 
-// Lead-core FP32 All-Reduce over 4-chip ERISC1 ring using DS_L1_Y_ADDR (4 x 88 KiB).
-[[gnu::noinline, gnu::optimize("Os")]] static void erisc_all_reduce_f32_lead(uint32_t buf_l1, uint32_t count) {
+// Stage-9C: Hot -O2 4-chip FP32 All-Reduce sum (bit-exact IEEE-754 parenthesization with run_ar_sum_f32_ncrisc).
+[[gnu::noinline, gnu::optimize("O2")]] static void ar_sum4_f32_o2(float *dst, const float *p0, const float *p1,
+                                                                  const float *p2, const float *p3, uint32_t n) {
+    for (uint32_t i = 0u; i < n; ++i) {
+        dst[i] = (p0[i] + p1[i]) + (p2[i] + p3[i]);
+    }
+}
+
+// Collective 120-core parallel FP32 All-Reduce over 4-chip ERISC1 ring using DS_L1_Y_ADDR (4 x 80 KiB)
+// and DS_L1_MXFP4_EXP_ADDR (non-lead staging). Input & output reside at `buf_l1` on Lead Core 0.
+[[gnu::noinline, gnu::optimize("Os")]] static void erisc_all_reduce_f32_chip(uint32_t buf_l1, uint32_t count) {
     const volatile DsDecodeConfig &c = cfg_ro();
     if (c.num_chips <= 1u) {
         return;
     }
+    const uint32_t rank = c.core_rank;
+    const uint32_t nc = c.num_cores;
     constexpr uint32_t kMaxElems = 20480u; // 80 KiB/chip (4 * 80 KiB = 320 KiB <= 352 KiB DS_L1_Y_ADDR)
     uint32_t off = 0u;
     while (off < count) {
@@ -694,17 +705,43 @@ static inline void noc_drain_all() {
         const uint32_t n = (rem > kMaxElems) ? kMaxElems : rem;
         const uint32_t bytes_raw = n * 4u;
         const uint32_t bytes_pad = (bytes_raw + 255u) & ~255u;
-        const uint32_t my_slot = DS_L1_Y_ADDR + c.chip_rank * bytes_pad;
-        memcpy((void *)my_slot, (const void *)(buf_l1 + off * 4u), bytes_raw);
-        auto *pad_p = (uint32_t *)(my_slot + bytes_raw);
-        for (uint32_t b = bytes_raw; b < bytes_pad; b += 4u) {
-            *pad_p++ = 0u;
+        if (rank == 0u) {
+            const uint32_t my_slot = DS_L1_Y_ADDR + c.chip_rank * bytes_pad;
+            memcpy((void *)my_slot, (const void *)(buf_l1 + off * 4u), bytes_raw);
+            auto *pad_p = (uint32_t *)(my_slot + bytes_raw);
+            for (uint32_t b = bytes_raw; b < bytes_pad; b += 4u) {
+                *pad_p++ = 0u;
+            }
+            FENCE();
+            uint32_t t0 = 0u;
+            const uint32_t seq = erisc_all_gather_start(my_slot, DS_L1_Y_ADDR, bytes_pad, bytes_pad, t0);
+            erisc_all_gather_wait(seq, t0);
+            noc0_mcast_all(DS_L1_Y_ADDR, DS_L1_Y_ADDR, 4u * bytes_pad, false);
         }
-        FENCE();
-        uint32_t t0 = 0u;
-        const uint32_t seq = erisc_all_gather_start(my_slot, DS_L1_Y_ADDR, bytes_pad, bytes_pad, t0);
-        erisc_all_gather_wait(seq, t0);
-        run_workers(DS_WCMD_AR_SUM_F32, DS_L1_Y_ADDR, bytes_pad, buf_l1 + off * 4u, n);
+        sync_chip();
+
+        const uint32_t n_vec = (n + 3u) >> 2;
+        const uint32_t v0 = (rank * n_vec) / nc;
+        const uint32_t v1 = ((rank + 1u) * n_vec) / nc;
+        const uint32_t i0 = v0 << 2;
+        uint32_t i1 = v1 << 2;
+        if (i1 > n) {
+            i1 = n;
+        }
+        if (i1 > i0) {
+            const uint32_t slice_n = i1 - i0;
+            const auto *p0 = (const float *)(DS_L1_Y_ADDR + 0u * bytes_pad) + i0;
+            const auto *p1 = (const float *)(DS_L1_Y_ADDR + 1u * bytes_pad) + i0;
+            const auto *p2 = (const float *)(DS_L1_Y_ADDR + 2u * bytes_pad) + i0;
+            const auto *p3 = (const float *)(DS_L1_Y_ADDR + 3u * bytes_pad) + i0;
+            auto *dst = (rank == 0u) ? (float *)(buf_l1 + (off + i0) * 4u) : (float *)DS_L1_MXFP4_EXP_ADDR;
+            ar_sum4_f32_o2(dst, p0, p1, p2, p3, slice_n);
+            FENCE();
+            if (rank > 0u) {
+                noc0_write_sync(c.lead_coord, buf_l1 + (off + i0) * 4u, DS_L1_MXFP4_EXP_ADDR, slice_n * 4u);
+            }
+        }
+        sync_chip();
         off += n;
     }
 }
@@ -771,11 +808,10 @@ static inline void noc_drain_all() {
     }
     sync_chip();
 
-    // 4-chip ERISC1 All-Reduce on Lead Core 0 (reduces DS_DIM FP32 partial output in DS_L1_OUT_RING_ADDR)
-    if (rank == 0u && c.num_chips > 1u) {
-        erisc_all_reduce_f32_lead(DS_L1_OUT_RING_ADDR, DS_DIM);
+    // 4-chip ERISC1 All-Reduce (reduces DS_DIM FP32 partial output in DS_L1_OUT_RING_ADDR)
+    if (c.num_chips > 1u) {
+        erisc_all_reduce_f32_chip(DS_L1_OUT_RING_ADDR, DS_DIM);
     }
-    sync_chip();
 }
 
 // ============================================================================
@@ -994,16 +1030,15 @@ static inline void noc_drain_all() {
     sync_chip();
 
     const bool direct_out = (out_lead_l1 != DS_L1_OUT_RING_ADDR);
-    if (!direct_out || (do_ar && c.num_chips > 1u)) {
+    if (!direct_out) {
         if (rank == 0u) {
-            if (!direct_out) {
-                memcpy((void *)out_lead_l1, (const void *)DS_L1_SCRATCH_ADDR, n_out * 4u);
-                FENCE();
-            }
-            if (do_ar && c.num_chips > 1u) {
-                erisc_all_reduce_f32_lead(out_lead_l1, n_out);
-            }
+            memcpy((void *)out_lead_l1, (const void *)DS_L1_SCRATCH_ADDR, n_out * 4u);
+            FENCE();
         }
+    }
+    if (do_ar && c.num_chips > 1u) {
+        erisc_all_reduce_f32_chip(out_lead_l1, n_out);
+    } else if (!direct_out) {
         sync_chip();
     }
 }
@@ -1222,11 +1257,12 @@ static inline void noc_drain_all() {
             out[i] = pa[i] + pb[i];
         }
         FENCE();
-        if (c.num_chips > 1u) {
-            erisc_all_reduce_f32_lead(DS_L1_OUT_RING_ADDR, DS_DIM);
-        }
     }
-    sync_chip();
+    if (c.num_chips > 1u) {
+        erisc_all_reduce_f32_chip(DS_L1_OUT_RING_ADDR, DS_DIM);
+    } else {
+        sync_chip();
+    }
 }
 
 // ============================================================================
@@ -2601,11 +2637,12 @@ static inline uint32_t far_kv_half_ring_addr(uint32_t scratch_dram_addr, uint32_
             }
             memcpy((void *)DS_L1_OUT_RING_ADDR, (const void *)DS_L1_FFN_ACC_ADDR, DS_DIM * 4u);
             FENCE();
-            if (c.num_chips > 1u) {
-                erisc_all_reduce_f32_lead(DS_L1_OUT_RING_ADDR, DS_DIM);
-            }
         }
-        sync_chip();
+        if (c.num_chips > 1u) {
+            erisc_all_reduce_f32_chip(DS_L1_OUT_RING_ADDR, DS_DIM);
+        } else {
+            sync_chip();
+        }
         {
             const uint32_t ts = wall_clock();
             apply_hc_post_parallel(DS_L1_OUT_RING_ADDR, ffn_post, ffn_comb);

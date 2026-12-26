@@ -585,14 +585,16 @@ namespace {
 
         // 3i. Gather 20-core FFN accumulators -> Lead Core 0 + Single 4-chip ERISC1 All-Reduce + Post-FFN Sinkhorn!
         ffn_chunk_acc_gather_to_scratch(DS_DSPARK_BLOCK_SIZE, scr + kDspScrFfnAcc);
-        if (rank == 0u) {
-            if (m == 1u) dbg_probes[5] = *(const float *)DS_L1_SCRATCH_ADDR;
-            if (c.num_chips > 1u) {
-                erisc_all_reduce_f32_lead(DS_L1_SCRATCH_ADDR, DS_DSPARK_BLOCK_SIZE * DS_DIM);
-            }
-            if (m == 1u) dbg_probes[6] = *(const float *)DS_L1_SCRATCH_ADDR;
+        if (rank == 0u && m == 1u) {
+            dbg_probes[5] = *(const float *)DS_L1_SCRATCH_ADDR;
         }
         sync_chip();
+        if (c.num_chips > 1u) {
+            erisc_all_reduce_f32_chip(DS_L1_SCRATCH_ADDR, DS_DSPARK_BLOCK_SIZE * DS_DIM);
+        }
+        if (rank == 0u && m == 1u) {
+            dbg_probes[6] = *(const float *)DS_L1_SCRATCH_ADDR;
+        }
 
         apply_hc_post_multi(DS_L1_SCRATCH_ADDR, DS_DSPARK_BLOCK_SIZE, scr + kDspScrXStreams, ffn_post, ffn_comb);
         for (uint32_t b = 0u; b < DS_DSPARK_BLOCK_SIZE; ++b) {
