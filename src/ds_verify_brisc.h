@@ -1709,6 +1709,7 @@ static inline void attn_wait_ncrisc_half(uint32_t seq) {
     static_assert(sizeof(VfyAttnMeta) <= 4096u, "VfyAttnMeta fits in DS_L1_HC4_STREAMS_ADDR");
 
     // 1. Tile h_norm[0..m_rows-1] (ALREADY in Lead Core 0's kDspXUntiledL1!) & mcast ONCE to DS_L1_X_ACT_ADDR (80 KiB)
+    const uint32_t t_qa0 = wall_clock();
     if (rank == 0u) {
         noc0_read_sync(c.dram_noc0[0], ld.attn_meta_addr, DS_L1_ATTN_META_ADDR, 7424u);
         dspark_tile_x_to_l1((const uint16_t *)kDspXUntiledL1, m_rows, DS_DIM, DS_L1_X_ACT_ADDR);
@@ -1880,10 +1881,15 @@ static inline void attn_wait_ncrisc_half(uint32_t seq) {
         noc0_mcast_all(DS_L1_HC4_STREAMS_ADDR, DS_L1_HC4_STREAMS_ADDR, sizeof(VfyAttnMeta), false);
     }
 
-    // 5. wq_b ([8192, 1280]/chip) for all m_rows -> DS_L1_SCRATCH_ADDR (<= 192 KiB).
-    //    Stage-5F/6A: On 120-core silicon (nc >= total_attn_tasks), ZERO DRAM spill! Each attention core reads its
-    //    2048 B qh directly from Lead Core 0's L1 before sync_chip()! (Fallback to kDspScrQAll only on <96-core ttsim.)
-    dspark_mvmul_generic(ld.attn_wq_b_addr, 8192u, 1280u, m_rows, 0u, kDspXUntiledL1, DS_L1_SCRATCH_ADDR, false, true);
+    // 5. wq_b ([8192, 1280]/chip) for all m_rows -> DS_L1_SCRATCH_ADDR (<= 192 KiB), strip-major 1-packet gather!
+    //    Stage-9B: strip_major = true writes 1 packet per strip (6x fewer NoC packets!). Each attention core reads
+    //    its 32 strips directly from Lead Core 0's L1 via pipelined noc0_read_chunked (fallback on <96-core ttsim).
+    const uint32_t t_qb0 = wall_clock();
+    if (rank == 0u) {
+        g_attn_qa_cycles += uint64_t(t_qb0 - t_qa0);
+    }
+    dspark_mvmul_generic(ld.attn_wq_b_addr, 8192u, 1280u, m_rows, 0u, kDspXUntiledL1, DS_L1_SCRATCH_ADDR, false, true,
+                         true);
     const uint32_t total_q_tasks = m_rows * DS_ATTN_HEADS_CHIP;
     const uint32_t cph = (nc >= 96u && m_rows >= 2u && m_rows <= 3u) ? ((m_rows == 2u) ? 3u : 2u) : 1u;
     const uint32_t total_attn_tasks = total_q_tasks * cph;
@@ -1891,29 +1897,46 @@ static inline void attn_wait_ncrisc_half(uint32_t seq) {
     if (direct_q_l1) {
         if (rank < total_attn_tasks) {
             const uint32_t rh = (cph == 1u) ? rank : (rank / cph);
+            const uint32_t r = rh >> 4;
+            const uint32_t h = rh & 15u;
+            const uint32_t st_base = h * 32u;
             if (rank == 0u) {
-                memcpy((void *)DS_L1_Q_F32_ADDR, (const void *)DS_L1_SCRATCH_ADDR, 2048u);
+                for (uint32_t s = 0u; s < 32u; ++s) {
+                    memcpy((void *)(DS_L1_Q_F32_ADDR + s * 64u),
+                           (const void *)(DS_L1_SCRATCH_ADDR + ((st_base + s) * m_rows + r) * 64u), 64u);
+                }
             } else {
-                noc0_read_sync(c.lead_coord, DS_L1_SCRATCH_ADDR + rh * 2048u, DS_L1_Q_F32_ADDR, 2048u);
+                const uint32_t vc = rank & 3u;
+                uint32_t q_rd = PHYS_RD32(kNoc0RdResp);
+                for (uint32_t s = 0u; s < 32u; ++s) {
+                    noc0_read_chunked(c.lead_coord, DS_L1_SCRATCH_ADDR + ((st_base + s) * m_rows + r) * 64u,
+                                      DS_L1_Q_F32_ADDR + s * 64u, 64u, 0u, vc, q_rd);
+                }
+                while ((int32_t)(PHYS_RD32(kNoc0RdResp) - q_rd) < 0 || !noc_id_idle(kNoc0, 0u)) {
+                }
             }
         }
         sync_chip();
     } else {
         if (rank == 0u) {
-            uint32_t wr_issued = PHYS_RD32(kNoc0WrAck);
             for (uint32_t r = 0u; r < m_rows; ++r) {
                 for (uint32_t h = 0u; h < DS_ATTN_HEADS_CHIP; ++h) {
                     const uint32_t idx = r * DS_ATTN_HEADS_CHIP + h;
-                    while ((int32_t)(wr_issued - PHYS_RD32(kNoc0WrAck)) >= 8) {
+                    const uint32_t st_base = h * 32u;
+                    for (uint32_t s = 0u; s < 32u; ++s) {
+                        memcpy((void *)(DS_L1_Q_F32_ADDR + s * 64u),
+                               (const void *)(DS_L1_SCRATCH_ADDR + ((st_base + s) * m_rows + r) * 64u), 64u);
                     }
-                    noc0_write_async(c.dram_noc0[idx & 7u], scr + kDspScrQAll + (idx >> 3) * 2048u,
-                                     DS_L1_SCRATCH_ADDR + idx * 2048u, 2048u, 9u);
-                    ++wr_issued;
+                    FENCE();
+                    noc0_write_sync(c.dram_noc0[idx & 7u], scr + kDspScrQAll + (idx >> 3) * 2048u,
+                                    DS_L1_Q_F32_ADDR, 2048u);
                 }
             }
-            noc0_wait_wr_ack(wr_issued, 9u);
         }
         sync_chip();
+    }
+    if (rank == 0u) {
+        g_attn_qb_cycles += uint64_t(wall_clock() - t_qb0);
     }
 
     // 6. Parallel Causal Attention: Lead Core 0 loads shared MLA KV cache ONCE & mcasts (96x less GDDR6 traffic!),
@@ -2045,6 +2068,8 @@ static inline void attn_wait_ncrisc_half(uint32_t seq) {
 
     // 7. Fused 120-core block-diagonal wo_a (grp 0 on cores 0..59 + grp 1 on cores 60..119 in ONE pass!),
     //    with strip-major gather + parallel m_rows-core -O2 BF16 conversion!
+    const uint32_t t_wo0 = wall_clock();
+    const uint32_t e_wo0 = g_eth_cycles;
     constexpr uint32_t kWoAOutL1 = kDspXUntiledL1; // 24 KiB <= 96 KiB
     const uint32_t grp1_x_off = (m_rows <= 1u) ? 8192u : 0x10000u;
     if (rank == 0u) {
@@ -2091,6 +2116,11 @@ static inline void attn_wait_ncrisc_half(uint32_t seq) {
 
     // 8. wo_b ([5120, 2048] RowParallel, m_rows, strip-major 1-packet gather!) + single 4-chip ERISC1 All-Reduce
     dspark_mvmul_generic(ld.attn_wo_b_addr, DS_DIM, 2048u, m_rows, 0u, kWoAOutL1, DS_L1_SCRATCH_ADDR, true, true, true);
+    if (rank == 0u) {
+        const uint32_t dt_wo = wall_clock() - t_wo0;
+        const uint32_t de_wo = g_eth_cycles - e_wo0;
+        g_attn_wo_cycles += uint64_t((dt_wo > de_wo) ? (dt_wo - de_wo) : 0u);
+    }
 }
 
 // ============================================================================
@@ -2297,6 +2327,9 @@ static inline void attn_wait_ncrisc_half(uint32_t seq) {
     const uint32_t t0 = wall_clock();
     g_eth_cycles = 0u;
     g_attn_core_cycles = 0u;
+    g_attn_qa_cycles = 0u;
+    g_attn_qb_cycles = 0u;
+    g_attn_wo_cycles = 0u;
     g_mxfp4_exp_cycles = 0u;
     g_mxfp4_mm_cycles = 0u;
     uint32_t host_wait_cyc = 0u;
@@ -2706,6 +2739,9 @@ static inline void attn_wait_ncrisc_half(uint32_t seq) {
         pr.total_cycles = uint64_t(tot);
         pr.mxfp4_exp_cycles = g_mxfp4_exp_cycles;
         pr.mxfp4_mm_cycles = g_mxfp4_mm_cycles;
+        pr.attn_qa_cycles = g_attn_qa_cycles;
+        pr.attn_qb_cycles = g_attn_qb_cycles;
+        pr.attn_wo_cycles = g_attn_wo_cycles;
         FENCE();
     }
     sync_chip();

@@ -78,6 +78,9 @@ static uint32_t g_sync_arr_target = 0u;
 static uint32_t g_worker_seq = 0u;
 static uint32_t g_eth_cycles = 0u;
 static uint64_t g_attn_core_cycles = 0u;
+static uint64_t g_attn_qa_cycles = 0u;
+static uint64_t g_attn_qb_cycles = 0u;
+static uint64_t g_attn_wo_cycles = 0u;
 static uint64_t g_mxfp4_exp_cycles = 0u;
 static uint64_t g_mxfp4_mm_cycles = 0u;
 static uint32_t g_my_noc0 = 0u;
@@ -2351,6 +2354,9 @@ static inline uint32_t far_kv_half_ring_addr(uint32_t scratch_dram_addr, uint32_
     const uint32_t t0 = wall_clock();
     g_eth_cycles = 0u;
     g_attn_core_cycles = 0u;
+    g_attn_qa_cycles = 0u;
+    g_attn_qb_cycles = 0u;
+    g_attn_wo_cycles = 0u;
     g_mxfp4_exp_cycles = 0u;
     g_mxfp4_mm_cycles = 0u;
     uint32_t host_wait_cyc = 0u;
@@ -2683,6 +2689,9 @@ static inline uint32_t far_kv_half_ring_addr(uint32_t scratch_dram_addr, uint32_
         pr.total_cycles = uint64_t(tot);
         pr.mxfp4_exp_cycles = g_mxfp4_exp_cycles;
         pr.mxfp4_mm_cycles = g_mxfp4_mm_cycles;
+        pr.attn_qa_cycles = g_attn_qa_cycles;
+        pr.attn_qb_cycles = g_attn_qb_cycles;
+        pr.attn_wo_cycles = g_attn_wo_cycles;
         FENCE();
     }
     sync_chip();

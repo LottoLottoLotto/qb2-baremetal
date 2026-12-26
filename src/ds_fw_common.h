@@ -518,7 +518,9 @@ struct alignas(64) DsProfCounters {
     uint64_t total_cycles;     // Full step wall clock
     uint64_t mxfp4_exp_cycles; // Sub-breakdown: MXFP4 DRAM read + 5-RISC expand
     uint64_t mxfp4_mm_cycles;  // Sub-breakdown: MXFP4 expanded BFP8 MVMUL
-    uint64_t _pad[3];
+    uint64_t attn_qa_cycles;   // Sub-breakdown: Steps 1-4 (h_norm tile + far-KV + wq_a/wkv + q_kv_norm_rope)
+    uint64_t attn_qb_cycles;   // Sub-breakdown: Step 5 (wq_b + direct_q_l1)
+    uint64_t attn_wo_cycles;   // Sub-breakdown: Steps 7-8 (wo_a + wo_b excl. eth_cycles)
 };
 static_assert(sizeof(DsProfCounters) <= 256u, "DsProfCounters exceeds 256 B");
 

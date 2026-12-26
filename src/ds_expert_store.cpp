@@ -200,6 +200,24 @@ bool ds_pack_expert_from_raw_ptrs(const uint8_t *w1_nib, const uint8_t *w1_sc,
     return true;
 }
 
+bool ds_prepack_expert_all_chips_banks(const uint8_t *w1_nib, const uint8_t *w1_sc,
+                                       const uint8_t *w3_nib, const uint8_t *w3_sc,
+                                       const uint8_t *w2_nib, const uint8_t *w2_sc,
+                                       uint8_t *raw_scratch_4chip,
+                                       uint8_t *banks_out_4chip) noexcept {
+    if (!w1_nib || !w1_sc || !w3_nib || !w3_sc || !w2_nib || !w2_sc ||
+        !raw_scratch_4chip || !banks_out_4chip) {
+        return false;
+    }
+    for (uint32_t chip = 0u; chip < DS_NUM_CHIPS; ++chip) {
+        uint8_t *raw_c = raw_scratch_4chip + size_t(chip) * DS_EXPERT_STEP;
+        uint8_t *banks_c = banks_out_4chip + size_t(chip) * DS_EXPERT_CHIP_STAGING_BYTES;
+        pack_expert_chip_from_raw_ptrs(chip, w1_nib, w1_sc, w3_nib, w3_sc, w2_nib, w2_sc, raw_c);
+        ds_pack_expert_chip_banks(raw_c, banks_c);
+    }
+    return true;
+}
+
 bool ds_pack_expert_from_safetensors(const DsSafetensors &sf, uint16_t layer, uint16_t expert,
                                      uint8_t *chip_dsts[DS_NUM_CHIPS], std::string *err, const char *stack) {
     const bool is_mtp = (stack != nullptr && std::strcmp(stack, "mtp") == 0);
@@ -1567,6 +1585,53 @@ bool DsExpertStore::promote_from_raw_ptrs(uint16_t layer, uint16_t expert,
         const uint8_t *cptrs[DS_NUM_CHIPS] = {ptrs[0], ptrs[1], ptrs[2], ptrs[3]};
         const auto t_dma0 = std::chrono::steady_clock::now();
         upload_fn_(slot, slot_dram_address(slot), cptrs);
+        stats_.dma_ns += uint64_t(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t_dma0).count());
+        stats_.uploads++;
+    }
+
+    // Publish slot metadata and push to MRU.
+    card_meta_[slot].key = DsExpertKey{layer, expert};
+    card_meta_[slot].occupied = true;
+    card_meta_[slot].fixed = false;
+    card_meta_[slot].lease_count = 0u;
+    slot_of_[layer][expert] = static_cast<int32_t>(slot);
+    ds_slot_table_[layer][expert] = static_cast<uint32_t>(slot_dram_address(slot));
+    card_lru_push_mru(slot);
+    return true;
+}
+
+bool DsExpertStore::upload_prepacked_banks(uint16_t layer, uint16_t expert, const uint8_t *all_chips_banks,
+                                           std::string *err) {
+    if (layer >= DS_NUM_LAYERS || expert >= DS_NUM_ROUTED_EXPERTS || all_chips_banks == nullptr) {
+        if (err) *err = "upload_prepacked_banks: invalid arguments";
+        return false;
+    }
+
+    // Already resident in GDDR6 -> just touch LRU (if non-fixed) and return immediately.
+    if (slot_of_[layer][expert] >= 0) {
+        touch_lru(layer, expert);
+        return true;
+    }
+
+    // Pop a free card slot or evict the LRU non-fixed slot (never evicting fixed slots).
+    uint32_t slot = 0u;
+    if (!card_free_.empty()) {
+        slot = card_free_.back();
+        card_free_.pop_back();
+    } else {
+        const int32_t victim = card_evict_lru();
+        if (victim < 0) {
+            if (err) *err = "upload_prepacked_banks: no evictable non-fixed card slots";
+            return false;
+        }
+        slot = static_cast<uint32_t>(victim);
+    }
+
+    // Upload all 4 chips in parallel from pre-staged 9,216 B BFP4_b bank buffers (ZERO CPU packing!).
+    if (upload_banks_fn_) {
+        const auto t_dma0 = std::chrono::steady_clock::now();
+        upload_banks_fn_(slot, slot_dram_address(slot), all_chips_banks);
         stats_.dma_ns += uint64_t(
             std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t_dma0).count());
         stats_.uploads++;

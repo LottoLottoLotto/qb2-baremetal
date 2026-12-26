@@ -44,6 +44,14 @@ bool ds_pack_expert_from_raw_ptrs(const uint8_t *w1_nib, const uint8_t *w1_sc,
                                   const uint8_t *w2_nib, const uint8_t *w2_sc,
                                   uint8_t *chip_dsts[DS_NUM_CHIPS]) noexcept;
 
+// Stage-9B: Packs all 4 chips from DDR5 raw pointers (using `raw_scratch_4chip` of 4 * DS_EXPERT_STEP bytes)
+// AND stages all 4 chips into `banks_out_4chip` (4 * DS_EXPERT_CHIP_STAGING_BYTES bytes, ready for zero-CPU upload).
+bool ds_prepack_expert_all_chips_banks(const uint8_t *w1_nib, const uint8_t *w1_sc,
+                                       const uint8_t *w3_nib, const uint8_t *w3_sc,
+                                       const uint8_t *w2_nib, const uint8_t *w2_sc,
+                                       uint8_t *raw_scratch_4chip,
+                                       uint8_t *banks_out_4chip) noexcept;
+
 // 2 MiB hugepage-aligned anonymous host memory (MAP_PRIVATE | MAP_ANONYMOUS, MADV_HUGEPAGE, MADV_DONTFORK).
 // Never backed by a file (avoids kernel 7.0 KMD pin hang on file-backed pages).
 class DsHugeBuffer {
@@ -212,6 +220,26 @@ inline void ds_upload_expert_to_slot(SessionT &session, uint64_t slot_dram_addr,
     });
 }
 
+// Stage-9B: Zero-CPU-packing 4-chip parallel DRAM upload from a pre-staged 4-chip bank buffer
+// (`4 * DS_EXPERT_CHIP_STAGING_BYTES`, chip `c` bank `ch` at
+// `all_chips_banks + c * DS_EXPERT_CHIP_STAGING_BYTES + ch * DS_EXPERT_BANK_STRIDE`).
+template <typename SessionT>
+inline void ds_upload_prepacked_banks_to_slot(SessionT &session, uint64_t slot_dram_addr,
+                                              const uint8_t *all_chips_banks) {
+    const bool parallel = ds_session_parallel_dram_safe(session);
+    ds_chip_upload_pool().run_4chip(parallel, [&](uint32_t chip, uint8_t * /*chip_staging*/) {
+        const uint8_t *chip_banks = all_chips_banks + size_t(chip) * DS_EXPERT_CHIP_STAGING_BYTES;
+        for (uint32_t ch = 0u; ch < DS_DRAM_CHANNELS; ++ch) {
+            const size_t bytes = ds_expert_bank_pages(ch) * DS_EXPERT_DRAM_PAGE;
+            session.write_dram(chip, ch, slot_dram_addr, chip_banks + size_t(ch) * DS_EXPERT_BANK_STRIDE, bytes);
+        }
+        if constexpr (requires(uint32_t &f) { session.read_dram(chip, 0u, slot_dram_addr, &f, sizeof(f)); }) {
+            uint32_t fence_u32 = 0u;
+            session.read_dram(chip, 0u, slot_dram_addr, &fence_u32, sizeof(fence_u32));
+        }
+    });
+}
+
 struct DsExpertStoreStats {
     uint64_t hits = 0u;
     uint64_t misses = 0u;
@@ -228,6 +256,8 @@ class DsExpertStore {
   public:
     // Optional upload callback: (slot_index, slot_dram_addr, chip_ptrs[4]).
     using UploadFn = std::function<void(uint32_t, uint64_t, const uint8_t *const[DS_NUM_CHIPS])>;
+    // Optional pre-staged banks upload callback: (slot_index, slot_dram_addr, all_chips_banks).
+    using UploadBanksFn = std::function<void(uint32_t, uint64_t, const uint8_t *)>;
 
     DsExpertStore();
     ~DsExpertStore() = default;
@@ -244,13 +274,18 @@ class DsExpertStore {
     void attach_packed_file(const DsPackedExpertsFile *packed) noexcept { packed_ = packed; }
     void attach_safetensors(const DsSafetensors *sf) noexcept { sf_ = sf; }
     void set_upload_callback(UploadFn fn) { upload_fn_ = std::move(fn); }
+    void set_upload_banks_callback(UploadBanksFn fn) { upload_banks_fn_ = std::move(fn); }
 
-    // Convenience: bind directly to a TtQb2Session via ds_upload_expert_to_slot.
+    // Convenience: bind directly to a TtQb2Session via ds_upload_expert_to_slot + ds_upload_prepacked_banks_to_slot.
     template <typename SessionT>
     void bind_session(SessionT &session) {
         upload_fn_ = [&session](uint32_t /*slot*/, uint64_t dram_addr,
                                 const uint8_t *const chip_ptrs[DS_NUM_CHIPS]) {
             ds_upload_expert_to_slot(session, dram_addr, chip_ptrs);
+        };
+        upload_banks_fn_ = [&session](uint32_t /*slot*/, uint64_t dram_addr,
+                                      const uint8_t *all_chips_banks) {
+            ds_upload_prepacked_banks_to_slot(session, dram_addr, all_chips_banks);
         };
     }
 
@@ -279,6 +314,12 @@ class DsExpertStore {
                                const uint8_t *w3_nib, const uint8_t *w3_sc,
                                const uint8_t *w2_nib, const uint8_t *w2_sc,
                                std::string *err = nullptr);
+
+    // Stage-9B: Uploads a pre-packed, pre-staged 4-chip bank buffer (`4 * DS_EXPERT_CHIP_STAGING_BYTES`) into a
+    // dynamic (non-fixed) GDDR6 LRU slot with ZERO CPU packing on the caller thread (~0.8-1.0 ms total!).
+    // If already resident in GDDR6, touches its LRU position (if non-fixed) and returns true immediately.
+    bool upload_prepacked_banks(uint16_t layer, uint16_t expert, const uint8_t *all_chips_banks,
+                                std::string *err = nullptr);
 
     // Moves a non-fixed resident expert to the MRU end of the card LRU list (no-op if fixed or absent).
     void touch_lru(uint16_t layer, uint16_t expert) noexcept;
@@ -343,6 +384,7 @@ class DsExpertStore {
     const DsPackedExpertsFile *packed_ = nullptr;
     const DsSafetensors *sf_ = nullptr;
     UploadFn upload_fn_;
+    UploadBanksFn upload_banks_fn_;
 
     uint32_t ds_slot_table_[DS_NUM_LAYERS][DS_NUM_ROUTED_EXPERTS];
     int32_t slot_of_[DS_NUM_LAYERS][DS_NUM_ROUTED_EXPERTS];

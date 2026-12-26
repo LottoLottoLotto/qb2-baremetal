@@ -1559,6 +1559,9 @@ static_assert(sizeof(Pf32BatchPlan) == 1024u, "Pf32BatchPlan must be 1,024 B (64
     const uint32_t t0 = wall_clock();
     g_eth_cycles = 0u;
     g_attn_core_cycles = 0u;
+    g_attn_qa_cycles = 0u;
+    g_attn_qb_cycles = 0u;
+    g_attn_wo_cycles = 0u;
     g_mxfp4_exp_cycles = 0u;
     g_mxfp4_mm_cycles = 0u;
     uint32_t host_wait_cyc = 0u;
@@ -2087,6 +2090,9 @@ static_assert(sizeof(Pf32BatchPlan) == 1024u, "Pf32BatchPlan must be 1,024 B (64
         pr.total_cycles = uint64_t(tot);
         pr.mxfp4_exp_cycles = g_mxfp4_exp_cycles;
         pr.mxfp4_mm_cycles = g_mxfp4_mm_cycles;
+        pr.attn_qa_cycles = g_attn_qa_cycles;
+        pr.attn_qb_cycles = g_attn_qb_cycles;
+        pr.attn_wo_cycles = g_attn_wo_cycles;
         FENCE();
     }
     sync_chip();

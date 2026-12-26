@@ -29,14 +29,17 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <fstream>
 #include <map>
+#include <mutex>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <unistd.h>
 #include <vector>
 
@@ -371,7 +374,10 @@ struct StepProfMs {
     double comp = 0.0;
     double hc = 0.0;
     double attn = 0.0;
+    double attn_qa = 0.0;
+    double attn_qb = 0.0;
     double attn_core = 0.0;
+    double attn_wo = 0.0;
     double router = 0.0;
     double shared = 0.0;
     double mxfp4 = 0.0;
@@ -387,7 +393,10 @@ struct StepProfMs {
         comp += o.comp;
         hc += o.hc;
         attn += o.attn;
+        attn_qa += o.attn_qa;
+        attn_qb += o.attn_qb;
         attn_core += o.attn_core;
+        attn_wo += o.attn_wo;
         router += o.router;
         shared += o.shared;
         mxfp4 += o.mxfp4;
@@ -775,7 +784,7 @@ int main(int argc, char **argv) {
         std::printf("[PASS] Zen-5 AVX-512 DsCpuExperts initialized (%u threads, 15,360 experts indexed in %.1f ms)\n",
                     cpu_experts.num_threads(), cpu_init_ms);
 
-        // 4. Stage-7C: Preload 4,906 hottest experts as permanently pinned + 512 dynamic LRU slots in GDDR6!
+        // 4. Stage-9B: Preload 4,394 hottest experts as permanently pinned + 1,024 dynamic LRU slots in GDDR6!
         ds::DsExpertStore store;
         if (!store.init(4u, plan.expert_pool_num_slots, plan.expert_pool_dram_addr, plan.expert_slot_stride, false,
                         &err)) {
@@ -790,12 +799,12 @@ int main(int argc, char **argv) {
             throw std::runtime_error("ds_load_expert_use_npy failed: " + err);
         }
         const size_t hot_pinned =
-            (plan.expert_pool_num_slots > 512u) ? (plan.expert_pool_num_slots - 512u) : plan.expert_pool_num_slots;
+            (plan.expert_pool_num_slots > 1024u) ? (plan.expert_pool_num_slots - 1024u) : plan.expert_pool_num_slots;
         const auto t_pre0 = std::chrono::steady_clock::now();
         const size_t n_preloaded = store.preload_hot_experts(
             expert_counts, hot_pinned, true, &err, plan.expert_pool_num_slots);
         const double pre_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_pre0).count();
-        std::printf("[PASS] Preloaded %zu/%u hottest experts in GDDR6 (%u fixed + %zu dynamic LRU) in %.1f s (Stage-7C)\n",
+        std::printf("[PASS] Preloaded %zu/%u hottest experts in GDDR6 (%u fixed + %zu dynamic LRU) in %.1f s (Stage-9B)\n",
                     n_preloaded, plan.expert_pool_num_slots, store.fixed_count(),
                     n_preloaded - size_t(store.fixed_count()), pre_sec);
 
@@ -833,7 +842,10 @@ int main(int argc, char **argv) {
             pm.tot = double(prof.total_cycles) / kCycPerMs;
             pm.hc = double(prof.hc_cycles) / kCycPerMs;
             pm.attn = double(prof.attn_cycles) / kCycPerMs;
+            pm.attn_qa = double(prof.attn_qa_cycles) / kCycPerMs;
+            pm.attn_qb = double(prof.attn_qb_cycles) / kCycPerMs;
             pm.attn_core = double(prof.attn_core_cycles) / kCycPerMs;
+            pm.attn_wo = double(prof.attn_wo_cycles) / kCycPerMs;
             pm.router = double(prof.router_cycles) / kCycPerMs;
             pm.shared = double(prof.shared_cycles) / kCycPerMs;
             pm.mxfp4 = double(prof.mxfp4_cycles) / kCycPerMs;
@@ -863,82 +875,192 @@ int main(int argc, char **argv) {
             }
         };
 
-        // Stage-7C/7E: Lightweight deduplicated FIFO queue + 2-hit frequency filter for attn-overlapped LRU promotion.
-        constexpr size_t kPromoteQueueCap = 512u;
-        struct PromoteQueue {
-            std::array<ds::DsExpertKey, kPromoteQueueCap> ring{};
-            size_t head = 0u;
-            size_t tail = 0u;
-            size_t count = 0u;
-            uint8_t in_queue[DS_NUM_LAYERS][ds::DS_NUM_ROUTED_EXPERTS]{};
+        // Stage-9B: CPU-only background expert pre-packer (1 lightweight thread + 64-slot ready ring = ~1.28 GiB).
+        // Never contends with Zen-5 cpu_experts.compute_layer() (guarded by cpu_busy atomic) and never touches PCIe!
+        // Main thread flushes ready pre-packed bank buffers strictly after wait_done() when all 4 chips are 100% IDLE.
+        constexpr size_t kBgReqCap = 512u;
+        constexpr size_t kBgReadyCap = 64u;
+        constexpr size_t kBgSlotBytes = size_t(ds::DS_NUM_CHIPS) * ds::DS_EXPERT_CHIP_STAGING_BYTES;
+        constexpr size_t kBgSlotStride = ((kBgSlotBytes + 4095u) / 4096u) * 4096u;
+        struct BgPrepacker {
+            const ds::DsCpuExperts *cpu = nullptr;
+            ds::DsHugeBuffer ready_buf;
+            ds::DsHugeBuffer raw_scratch;
+
+            std::mutex mu;
+            std::condition_variable cv;
+            std::atomic<bool> cpu_busy{false};
+            std::atomic<bool> stop{false};
+            bool packing = false;
+            uint64_t clear_gen = 0u;
+
+            std::array<ds::DsExpertKey, kBgReqCap> req_ring{};
+            size_t req_head = 0u;
+            size_t req_tail = 0u;
+            size_t req_count = 0u;
+            uint8_t in_req[DS_NUM_LAYERS][ds::DS_NUM_ROUTED_EXPERTS]{};
             uint16_t session_miss_cnt[DS_NUM_LAYERS][ds::DS_NUM_ROUTED_EXPERTS]{};
 
-            void clear() noexcept {
-                head = 0u;
-                tail = 0u;
-                count = 0u;
-                std::memset(in_queue, 0, sizeof(in_queue));
+            std::array<ds::DsExpertKey, kBgReadyCap> ready_keys{};
+            size_t ready_head = 0u;
+            size_t ready_tail = 0u;
+            size_t ready_count = 0u;
+            uint8_t in_ready[DS_NUM_LAYERS][ds::DS_NUM_ROUTED_EXPERTS]{};
+
+            std::thread worker;
+
+            BgPrepacker() = default;
+            ~BgPrepacker() { shutdown(); }
+            BgPrepacker(const BgPrepacker &) = delete;
+            BgPrepacker &operator=(const BgPrepacker &) = delete;
+
+            bool init(const ds::DsCpuExperts *cpu_ptr, std::string *err_out) {
+                cpu = cpu_ptr;
+                if (!ready_buf.allocate(kBgReadyCap * kBgSlotStride, false, err_out)) return false;
+                if (!raw_scratch.allocate(size_t(ds::DS_NUM_CHIPS) * ds::DS_EXPERT_STEP, false, err_out)) return false;
+                stop.store(false, std::memory_order_release);
+                worker = std::thread([this]() { worker_loop(); });
+                return true;
+            }
+
+            void shutdown() {
+                stop.store(true, std::memory_order_release);
+                cv.notify_all();
+                if (worker.joinable()) worker.join();
+            }
+
+            void set_cpu_busy(bool busy) noexcept {
+                cpu_busy.store(busy, std::memory_order_release);
+                if (!busy) {
+                    cv.notify_one();
+                }
+            }
+
+            void clear() {
+                std::unique_lock<std::mutex> lk(mu);
+                ++clear_gen;
+                cv.wait(lk, [&]() { return !packing; });
+                req_head = 0u;
+                req_tail = 0u;
+                req_count = 0u;
+                ready_head = 0u;
+                ready_tail = 0u;
+                ready_count = 0u;
+                std::memset(in_req, 0, sizeof(in_req));
+                std::memset(in_ready, 0, sizeof(in_ready));
                 std::memset(session_miss_cnt, 0, sizeof(session_miss_cnt));
             }
 
-            void push(uint16_t l, uint16_t e) noexcept {
+            void record_miss_and_maybe_push(uint16_t l, uint16_t e, uint32_t act_rows = 1u) {
                 if (l >= DS_NUM_LAYERS || e >= ds::DS_NUM_ROUTED_EXPERTS) return;
-                if (in_queue[l][e] != 0u || count >= kPromoteQueueCap) return;
-                ring[tail] = ds::DsExpertKey{l, e};
-                tail = (tail + 1u) % kPromoteQueueCap;
-                ++count;
-                in_queue[l][e] = 1u;
-            }
-
-            void record_miss_and_maybe_push(uint16_t l, uint16_t e, uint32_t act_rows = 1u) noexcept {
-                if (l >= DS_NUM_LAYERS || e >= ds::DS_NUM_ROUTED_EXPERTS) return;
-                if (session_miss_cnt[l][e] < 0xFFFFu) ++session_miss_cnt[l][e];
-                if (session_miss_cnt[l][e] >= 2u || act_rows >= 2u) {
-                    push(l, e);
-                }
-            }
-
-            bool pop_other_layer(uint32_t avoid_layer, ds::DsExpertKey &out) noexcept {
-                const size_t n = count;
-                for (size_t i = 0u; i < n; ++i) {
-                    const ds::DsExpertKey k = ring[head];
-                    head = (head + 1u) % kPromoteQueueCap;
-                    --count;
-                    if (k.layer != avoid_layer) {
-                        in_queue[k.layer][k.expert] = 0u;
-                        out = k;
-                        return true;
+                bool notify = false;
+                {
+                    std::lock_guard<std::mutex> lk(mu);
+                    if (session_miss_cnt[l][e] < 0xFFFFu) ++session_miss_cnt[l][e];
+                    if ((session_miss_cnt[l][e] >= 2u || act_rows >= 2u) &&
+                        in_req[l][e] == 0u && in_ready[l][e] == 0u && req_count < kBgReqCap) {
+                        req_ring[req_tail] = ds::DsExpertKey{l, e};
+                        req_tail = (req_tail + 1u) % kBgReqCap;
+                        ++req_count;
+                        in_req[l][e] = 1u;
+                        notify = true;
                     }
-                    ring[tail] = k;
-                    tail = (tail + 1u) % kPromoteQueueCap;
-                    ++count;
                 }
-                return false;
+                if (notify) cv.notify_one();
             }
-        };
-        PromoteQueue promote_queue{};
 
-        auto promote_during_attn = [&](uint32_t cur_layer, uint32_t budget, CpuMissTiming &timing_out) {
-            const auto &slot_tbl = store.slot_table();
-            for (uint32_t p = 0u; p < budget; ++p) {
-                ds::DsExpertKey pk{};
-                if (!promote_queue.pop_other_layer(cur_layer, pk)) break;
-                if (slot_tbl[pk.layer][pk.expert] != 0u) {
-                    store.touch_lru(pk.layer, pk.expert);
-                    continue;
+            void flush_ready(ds::DsExpertStore &store_ref, uint32_t max_count, CpuMissTiming &timing_out,
+                             std::string *err_out) {
+                const auto &slot_tbl = store_ref.slot_table();
+                for (uint32_t i = 0u; i < max_count; ++i) {
+                    size_t slot = 0u;
+                    ds::DsExpertKey key{};
+                    {
+                        std::lock_guard<std::mutex> lk(mu);
+                        if (ready_count == 0u) break;
+                        slot = ready_head;
+                        key = ready_keys[slot];
+                    }
+                    if (slot_tbl[key.layer][key.expert] != 0u) {
+                        store_ref.touch_lru(key.layer, key.expert);
+                    } else {
+                        const uint8_t *banks = ready_buf.data() + slot * kBgSlotStride;
+                        const auto t_p0 = std::chrono::steady_clock::now();
+                        if (!store_ref.upload_prepacked_banks(key.layer, key.expert, banks, err_out)) {
+                            throw std::runtime_error("upload_prepacked_banks failed: " +
+                                                     (err_out ? *err_out : std::string("unknown")));
+                        }
+                        timing_out.promote_ms +=
+                            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_p0).count();
+                        ++timing_out.promoted_count;
+                    }
+                    {
+                        std::lock_guard<std::mutex> lk(mu);
+                        ready_head = (ready_head + 1u) % kBgReadyCap;
+                        --ready_count;
+                        in_ready[key.layer][key.expert] = 0u;
+                    }
+                    cv.notify_one();
                 }
-                ds::DsCpuExpertRawPtrs raw{};
-                if (!cpu_experts.get_expert_raw_ptrs(pk.layer, pk.expert, raw)) continue;
-                const auto t_p0 = std::chrono::steady_clock::now();
-                if (!store.promote_from_raw_ptrs(pk.layer, pk.expert, raw.w1_nib, raw.w1_sc,
-                                                 raw.w3_nib, raw.w3_sc, raw.w2_nib, raw.w2_sc, &err)) {
-                    throw std::runtime_error("promote_from_raw_ptrs failed: " + err);
+            }
+
+            void worker_loop() {
+                for (;;) {
+                    ds::DsExpertKey key{};
+                    size_t dst_slot = 0u;
+                    uint64_t gen = 0u;
+                    {
+                        std::unique_lock<std::mutex> lk(mu);
+                        cv.wait(lk, [&]() {
+                            return stop.load(std::memory_order_acquire) ||
+                                   (!cpu_busy.load(std::memory_order_acquire) && req_count > 0u &&
+                                    ready_count < kBgReadyCap);
+                        });
+                        if (stop.load(std::memory_order_acquire)) return;
+                        if (cpu_busy.load(std::memory_order_acquire) || req_count == 0u || ready_count >= kBgReadyCap) {
+                            continue;
+                        }
+                        key = req_ring[req_head];
+                        req_head = (req_head + 1u) % kBgReqCap;
+                        --req_count;
+                        in_req[key.layer][key.expert] = 0u;
+                        dst_slot = ready_tail;
+                        gen = clear_gen;
+                        packing = true;
+                    }
+
+                    bool ok = false;
+                    if (!stop.load(std::memory_order_acquire)) {
+                        ds::DsCpuExpertRawPtrs raw{};
+                        if (cpu != nullptr && cpu->get_expert_raw_ptrs(key.layer, key.expert, raw)) {
+                            uint8_t *banks_out = ready_buf.data() + dst_slot * kBgSlotStride;
+                            ok = ds::ds_prepack_expert_all_chips_banks(raw.w1_nib, raw.w1_sc, raw.w3_nib, raw.w3_sc,
+                                                                       raw.w2_nib, raw.w2_sc, raw_scratch.data(),
+                                                                       banks_out);
+                        }
+                    }
+
+                    {
+                        std::lock_guard<std::mutex> lk(mu);
+                        packing = false;
+                        if (ok && gen == clear_gen && in_ready[key.layer][key.expert] == 0u && ready_count < kBgReadyCap) {
+                            ready_keys[dst_slot] = key;
+                            ready_tail = (ready_tail + 1u) % kBgReadyCap;
+                            ++ready_count;
+                            in_ready[key.layer][key.expert] = 1u;
+                        }
+                    }
+                    cv.notify_all();
                 }
-                timing_out.promote_ms +=
-                    std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_p0).count();
-                ++timing_out.promoted_count;
             }
         };
+
+        BgPrepacker prepacker;
+        if (!prepacker.init(&cpu_experts, &err)) {
+            throw std::runtime_error("BgPrepacker::init failed: " + err);
+        }
+        std::printf("[PASS] Stage-9B background CPU pre-packer started (64-slot ready ring = %.2f GiB)\n",
+                    double(kBgReadyCap * kBgSlotStride) / double(1ull << 30));
 
         auto service_router_handshakes = [&](uint32_t m_rows, uint32_t pos_dbg, uint32_t &uniq_sum_out,
                                              uint64_t &hits_out, uint64_t &cpu_misses_out,
@@ -981,7 +1103,7 @@ int main(int argc, char **argv) {
                         store.touch_lru(uint16_t(l), eid);
                     } else {
                         ++cpu_misses_out;
-                        promote_queue.record_miss_and_maybe_push(uint16_t(l), eid, 1u);
+                        prepacker.record_miss_and_maybe_push(uint16_t(l), eid, 1u);
                         ds::DsCpuExpertTask &ct = cold_tasks[num_cold++];
                         ct.expert_id = eid;
                         for (uint32_t r = 0u; r < m_rows; ++r) {
@@ -1024,7 +1146,9 @@ int main(int argc, char **argv) {
                         sess.read_l1(0u, lead[0], h_l1, h_norm_cpu.data(), size_t(m_rows) * DS_DIM * sizeof(uint16_t));
                     }
                     const auto t_c1 = std::chrono::steady_clock::now();
+                    prepacker.set_cpu_busy(true);
                     cpu_experts.compute_layer(l, h_norm_cpu.data(), m_rows, cold_tasks, num_cold, cpu_out_f32.data());
+                    prepacker.set_cpu_busy(false);
                     const auto t_c2 = std::chrono::steady_clock::now();
                     const uint32_t out_bytes = m_rows * DS_DIM * uint32_t(sizeof(float));
                     sess.write_dram(0u, 0u, plan.scratch_dram_addr + DS_CPU_MISS_OUT_OFF, cpu_out_f32.data(),
@@ -1151,6 +1275,8 @@ int main(int argc, char **argv) {
                                          ") at pos=" + std::to_string(pos_base));
             }
             read_prof(pm);
+            // Stage-9B: Fast idle-chip flush of pre-packed experts (up to 8 per decode step, ZERO PCIe contention!)
+            prepacker.flush_ready(store, 8u, cpu_timing_out, &err);
             if (!do_lm) return;
             DsStepMailbox out_mb{};
             sess.read_l1(0u, lead[0], DS_L1_STEP_MB_ADDR, &out_mb, sizeof(out_mb));
@@ -1235,7 +1361,7 @@ int main(int argc, char **argv) {
                             if (w != 0.0f) ++act_rows;
                             ct.weights[r] = w;
                         }
-                        promote_queue.record_miss_and_maybe_push(uint16_t(l), eid, act_rows);
+                        prepacker.record_miss_and_maybe_push(uint16_t(l), eid, act_rows);
                     }
                 }
 
@@ -1271,7 +1397,9 @@ int main(int argc, char **argv) {
                         }
                     }
                     const auto t_c1 = std::chrono::steady_clock::now();
+                    prepacker.set_cpu_busy(true);
                     cpu_experts.compute_layer(l, h_norm_cpu.data(), m_rows, cold_tasks, num_cold, cpu_out_f32.data());
+                    prepacker.set_cpu_busy(false);
                     const auto t_c2 = std::chrono::steady_clock::now();
                     const uint32_t out_bytes = m_rows * DS_DIM * uint32_t(sizeof(float));
                     sess.write_dram(0u, 0u, plan.scratch_dram_addr + DS_PF32_CPU_MISS_OUT_OFF, cpu_out_f32.data(),
@@ -1325,9 +1453,9 @@ int main(int argc, char **argv) {
                                          std::to_string(m_rows) + ") at pos=" + std::to_string(pos_base));
             }
             read_prof(pm);
-            // Stage-7E: Safe idle-chip LRU promotion between prefill chunks (ZERO mid-layer PCIe contention!)
-            if (m_rows >= 8u && promote_queue.count > 0u) {
-                promote_during_attn(0xFFFFFFFFu, 16u, cpu_timing_out);
+            // Stage-9B: Fast idle-chip flush of pre-packed experts between prefill chunks (up to 48, ZERO PCIe contention!)
+            if (m_rows >= 8u) {
+                prepacker.flush_ready(store, 48u, cpu_timing_out, &err);
             }
             if (!do_lm) return 0u;
             DsStepMailbox out_mb{};
@@ -1394,7 +1522,7 @@ int main(int argc, char **argv) {
 
         auto run_spec_generation = [&](const char *tag, const std::vector<uint32_t> &prompt_ids,
                                        uint32_t limit_tokens) -> std::vector<uint32_t> {
-            promote_queue.clear();
+            prepacker.clear();
             std::printf("\n====================================================================\n");
             std::printf("[ds-stage5-spec:%s] 6-Row Batched Prefill (%zu prompt tokens, adaptive=%s thresh=%.2f ngram=%s)...\n",
                         tag, prompt_ids.size(), fixed_depth ? "OFF" : "ON", double(conf_thresh),
@@ -1564,9 +1692,10 @@ int main(int argc, char **argv) {
                             sum_vfy.tot * inv, sum_vfy.comp * inv, sum_vfy.eth * inv, sum_vfy.wait * inv,
                             total_ms * inv);
                 std::printf(
-                    "  Verify breakdown: hc=%.2f attn=%.2f(core=%.2f) rtr=%.2f sh=%.2f mx=%.2f(exp=%.2f,mm=%.2f) "
-                    "eng=%.2f lm=%.2f | uniq_exp/L=%.1f\n",
-                    sum_vfy.hc * inv, sum_vfy.attn * inv, sum_vfy.attn_core * inv,
+                    "  Verify breakdown: hc=%.2f attn=%.2f(qa=%.2f,qb=%.2f,core=%.2f,wo=%.2f) rtr=%.2f sh=%.2f "
+                    "mx=%.2f(exp=%.2f,mm=%.2f) eng=%.2f lm=%.2f | uniq_exp/L=%.1f\n",
+                    sum_vfy.hc * inv, sum_vfy.attn * inv, sum_vfy.attn_qa * inv, sum_vfy.attn_qb * inv,
+                    sum_vfy.attn_core * inv, sum_vfy.attn_wo * inv,
                     sum_vfy.router * inv, sum_vfy.shared * inv, sum_vfy.mxfp4 * inv,
                     sum_vfy.mxfp4_exp * inv, sum_vfy.mxfp4_mm * inv,
                     sum_vfy.engram * inv, sum_vfy.lmhead * inv,
@@ -1583,7 +1712,7 @@ int main(int argc, char **argv) {
                             vfy_cpu_timing.rd_ms * inv, vfy_cpu_timing.cpu_ms * inv, vfy_cpu_timing.wr_ms * inv);
             }
             std::printf("  Expert cache (GDDR6 %u fixed + %u LRU): hits=%llu cpu_misses=%llu (%.1f%% GDDR6 hit rate) | "
-                        "promoted=%llu (%.1f ms overlapped with attn)\n",
+                        "promoted=%llu (%.1f ms idle-chip flush)\n",
                         store.fixed_count(), store.card_slots() - store.fixed_count(),
                         static_cast<unsigned long long>(dhits), static_cast<unsigned long long>(cpu_miss_count), hit_pct,
                         static_cast<unsigned long long>(cpu_miss_timing.promoted_count), cpu_miss_timing.promote_ms);
@@ -1647,7 +1776,7 @@ int main(int argc, char **argv) {
                 }
                 pf256.push_back(128804u);
                 pf256.push_back(128822u);
-                promote_queue.clear();
+                prepacker.clear();
                 uint64_t pf_hits = 0u, pf_misses = 0u;
                 CpuMissTiming pf_cpu_t{};
                 StepProfMs pf_prof{};
@@ -1656,7 +1785,7 @@ int main(int argc, char **argv) {
                 const double pf_hit_pct =
                     (pf_hits + pf_misses > 0u) ? (100.0 * double(pf_hits) / double(pf_hits + pf_misses)) : 100.0;
                 std::printf("  [prefill-256] first_tok=%u | hits=%llu cpu_misses=%llu (%.1f%% GDDR6 hit rate) | "
-                            "promoted=%llu (%.1f ms overlapped with attn) | "
+                            "promoted=%llu (%.1f ms idle-chip flush) | "
                             "cpu_miss=%.1f ms (rd=%.1f cpu=%.1f wr=%.1f)\n",
                             next_tok, static_cast<unsigned long long>(pf_hits),
                             static_cast<unsigned long long>(pf_misses), pf_hit_pct,
@@ -1666,6 +1795,7 @@ int main(int argc, char **argv) {
         }
 
         // Clean shutdown
+        prepacker.shutdown();
         ++step_seq;
         DsStepMailbox stop_cmd{};
         stop_cmd.op = DS_OP_STOP;
