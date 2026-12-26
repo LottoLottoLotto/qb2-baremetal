@@ -333,3 +333,14 @@ def rules(ctx):
              cmd=['/bin/sh', '-c', '_out/test-serve && touch _out/serve-test.stamp'], allow_output=True)
     ctx.rule(':test', ['_out/core-test.stamp', '_out/sfpu-test.stamp', '_out/ab-test.stamp',
                        '_out/collectives-test.stamp', '_out/host-dispatch-test.stamp', '_out/serve-test.stamp'])
+
+    # --- DEEPSEEK_V41_STORE ---
+    for ds_file in ('ds_safetensors.cpp', 'ds_expert_store.cpp', 'test_ds_store.cpp'):
+        ds_obj = f'_out/{ds_file.replace(".cpp", ".o")}'
+        ctx.rule(ds_obj, f'src/{ds_file}',
+                 cmd=['g++', *compile_opts, '-MMD', '-c', f'src/{ds_file}', '-o', ds_obj],
+                 depfile=ds_obj.replace('.o', '.d'))
+    ds_store_test_objs = ['_out/test_ds_store.o', '_out/ds_safetensors.o', '_out/ds_expert_store.o', '_out/yyjson.o']
+    ctx.rule('_out/test-ds-store', ds_store_test_objs,
+             cmd=['g++', *compile_opts, *ds_store_test_objs, '-o', '_out/test-ds-store', '-lpthread'])
+    # --- /DEEPSEEK_V41_STORE ---
