@@ -1364,6 +1364,10 @@ int main(int argc, char **argv) {
             double wr_ms = 0.0;
             uint64_t promoted_count = 0u;
             double promote_ms = 0.0;
+            uint64_t streamed_experts = 0u;
+            double stream_ms = 0.0;
+            double stream_pack_ms = 0.0;
+            double stream_upload_ms = 0.0;
             void add(const CpuMissTiming &o) {
                 total_ms += o.total_ms;
                 rd_ms += o.rd_ms;
@@ -1371,6 +1375,10 @@ int main(int argc, char **argv) {
                 wr_ms += o.wr_ms;
                 promoted_count += o.promoted_count;
                 promote_ms += o.promote_ms;
+                streamed_experts += o.streamed_experts;
+                stream_ms += o.stream_ms;
+                stream_pack_ms += o.stream_pack_ms;
+                stream_upload_ms += o.stream_upload_ms;
             }
         };
 
@@ -1574,6 +1582,231 @@ int main(int argc, char **argv) {
         }
         std::printf("[PASS] Stage-9B background CPU pre-packer started (64-slot ready ring = %.2f GiB)\n",
                     double(kBgReadyCap * kBgSlotStride) / double(1ull << 30));
+
+        // Stage-13A: Pipelined 8-thread CPU pre-packer + 4-chip parallel PCIe streamer for large prefill (>= 512 rows).
+        // Streams cold experts directly into dynamic GDDR6 LRU slots while all 4 chips wait on slots_ready_seq,
+        // eliminating Zen-5 AVX-512 cold-miss compute so 100% of routed experts run on Blackhole Tensix FPU!
+        constexpr size_t kStreamWorkers = 8u;
+        constexpr size_t kStreamSlots = 16u;
+        constexpr size_t kStreamSlotBytes = size_t(ds::DS_NUM_CHIPS) * ds::DS_EXPERT_CHIP_STAGING_BYTES;
+        constexpr size_t kStreamSlotStride = ((kStreamSlotBytes + 4095u) / 4096u) * 4096u;
+        constexpr size_t kStreamRawBytes = size_t(ds::DS_NUM_CHIPS) * ds::DS_EXPERT_STEP;
+        constexpr size_t kStreamRawStride = ((kStreamRawBytes + 4095u) / 4096u) * 4096u;
+        struct ColdExpertStreamer {
+            struct MissItem {
+                uint16_t u_idx = 0u;
+                uint16_t expert_id = 0u;
+            };
+            struct ReadyEntry {
+                size_t slot = 0u;
+                MissItem item{};
+            };
+
+            const ds::DsCpuExperts *cpu = nullptr;
+            ds::DsHugeBuffer bank_slots;
+            ds::DsHugeBuffer raw_scratch;
+            bool initialized = false;
+
+            std::mutex mu;
+            std::condition_variable cv_worker;
+            std::condition_variable cv_main;
+            bool stop = false;
+
+            uint16_t cur_layer = 0u;
+            const MissItem *cur_items = nullptr;
+            size_t cur_count = 0u;
+            size_t next_item_idx = 0u;
+            bool batch_active = false;
+            bool batch_error = false;
+            std::string batch_err_msg;
+
+            std::array<size_t, kStreamSlots> free_stack{};
+            size_t free_top = 0u;
+
+            std::array<ReadyEntry, kStreamSlots> ready_q{};
+            size_t ready_head = 0u;
+            size_t ready_tail = 0u;
+            size_t ready_count = 0u;
+
+            size_t active_workers = 0u;
+            std::vector<std::thread> workers;
+
+            explicit ColdExpertStreamer(const ds::DsCpuExperts *cpu_ptr) : cpu(cpu_ptr) {}
+            ~ColdExpertStreamer() { shutdown(); }
+            ColdExpertStreamer(const ColdExpertStreamer &) = delete;
+            ColdExpertStreamer &operator=(const ColdExpertStreamer &) = delete;
+
+            bool ensure_init(std::string *err_out) {
+                if (initialized) return true;
+                if (!bank_slots.allocate(kStreamSlots * kStreamSlotStride, false, err_out)) return false;
+                if (!raw_scratch.allocate(kStreamWorkers * kStreamRawStride, false, err_out)) return false;
+                free_top = kStreamSlots;
+                for (size_t s = 0u; s < kStreamSlots; ++s) {
+                    free_stack[s] = kStreamSlots - 1u - s;
+                }
+                stop = false;
+                workers.reserve(kStreamWorkers);
+                for (size_t wid = 0u; wid < kStreamWorkers; ++wid) {
+                    workers.emplace_back([this, wid]() { worker_loop(wid); });
+                }
+                initialized = true;
+                return true;
+            }
+
+            void shutdown() {
+                if (!initialized) return;
+                {
+                    std::lock_guard<std::mutex> lk(mu);
+                    stop = true;
+                    batch_active = false;
+                }
+                cv_worker.notify_all();
+                for (auto &t : workers) {
+                    if (t.joinable()) t.join();
+                }
+                workers.clear();
+                initialized = false;
+            }
+
+            void worker_loop(size_t worker_id) {
+                for (;;) {
+                    size_t slot = 0u;
+                    MissItem item{};
+                    uint16_t layer = 0u;
+                    {
+                        std::unique_lock<std::mutex> lk(mu);
+                        cv_worker.wait(lk, [&]() {
+                            return stop || (batch_active && !batch_error && next_item_idx < cur_count && free_top > 0u);
+                        });
+                        if (stop) return;
+                        slot = free_stack[--free_top];
+                        item = cur_items[next_item_idx++];
+                        layer = cur_layer;
+                        ++active_workers;
+                    }
+
+                    bool ok = false;
+                    ds::DsCpuExpertRawPtrs raw{};
+                    if (cpu != nullptr && cpu->get_expert_raw_ptrs(layer, item.expert_id, raw)) {
+                        uint8_t *raw_buf = raw_scratch.data() + worker_id * kStreamRawStride;
+                        uint8_t *banks_out = bank_slots.data() + slot * kStreamSlotStride;
+                        ok = ds::ds_prepack_expert_all_chips_banks(raw.w1_nib, raw.w1_sc, raw.w3_nib, raw.w3_sc,
+                                                                   raw.w2_nib, raw.w2_sc, raw_buf, banks_out);
+                    }
+
+                    {
+                        std::lock_guard<std::mutex> lk(mu);
+                        --active_workers;
+                        if (!ok) {
+                            free_stack[free_top++] = slot;
+                            if (!batch_error) {
+                                batch_error = true;
+                                batch_err_msg = "ColdExpertStreamer: failed to prepack layer=" +
+                                                std::to_string(layer) + " expert=" + std::to_string(item.expert_id);
+                            }
+                        } else {
+                            ready_q[ready_tail] = ReadyEntry{slot, item};
+                            ready_tail = (ready_tail + 1u) % kStreamSlots;
+                            ++ready_count;
+                        }
+                    }
+                    cv_main.notify_one();
+                }
+            }
+
+            bool stream_layer(uint16_t layer, const std::vector<MissItem> &items, ds::DsExpertStore &store_ref,
+                              DsPf256SlotsIn &sin, uint32_t &last_slot_dram_addr_out, double &pack_wait_ms_out,
+                              double &upload_ms_out, double &total_ms_out, std::string *err_out) {
+                pack_wait_ms_out = 0.0;
+                upload_ms_out = 0.0;
+                total_ms_out = 0.0;
+                last_slot_dram_addr_out = 0u;
+                if (items.empty()) return true;
+                if (!ensure_init(err_out)) return false;
+
+                const auto t_all0 = std::chrono::steady_clock::now();
+                {
+                    std::lock_guard<std::mutex> lk(mu);
+                    cur_layer = layer;
+                    cur_items = items.data();
+                    cur_count = items.size();
+                    next_item_idx = 0u;
+                    batch_error = false;
+                    batch_err_msg.clear();
+                    batch_active = true;
+                }
+                cv_worker.notify_all();
+
+                size_t uploaded = 0u;
+                while (uploaded < items.size()) {
+                    ReadyEntry ent{};
+                    bool err_hit = false;
+                    const auto t_w0 = std::chrono::steady_clock::now();
+                    {
+                        std::unique_lock<std::mutex> lk(mu);
+                        cv_main.wait(lk, [&]() { return ready_count > 0u || batch_error; });
+                        if (batch_error && ready_count == 0u) {
+                            err_hit = true;
+                        } else {
+                            ent = ready_q[ready_head];
+                            ready_head = (ready_head + 1u) % kStreamSlots;
+                            --ready_count;
+                        }
+                    }
+                    const auto t_w1 = std::chrono::steady_clock::now();
+                    pack_wait_ms_out += std::chrono::duration<double, std::milli>(t_w1 - t_w0).count();
+                    if (err_hit) break;
+
+                    const uint8_t *banks = bank_slots.data() + ent.slot * kStreamSlotStride;
+                    const auto t_u0 = std::chrono::steady_clock::now();
+                    const bool uok = store_ref.upload_prepacked_banks(layer, ent.item.expert_id, banks, err_out);
+                    const auto t_u1 = std::chrono::steady_clock::now();
+                    upload_ms_out += std::chrono::duration<double, std::milli>(t_u1 - t_u0).count();
+
+                    {
+                        std::lock_guard<std::mutex> lk(mu);
+                        free_stack[free_top++] = ent.slot;
+                        if (!uok && !batch_error) {
+                            batch_error = true;
+                            batch_err_msg = err_out ? *err_out : "upload_prepacked_banks failed";
+                        }
+                    }
+                    cv_worker.notify_one();
+                    if (!uok) break;
+
+                    const uint32_t dram_addr = store_ref.slot_table()[layer][ent.item.expert_id];
+                    if (dram_addr == 0u) {
+                        std::lock_guard<std::mutex> lk(mu);
+                        batch_error = true;
+                        batch_err_msg = "ColdExpertStreamer: uploaded expert has slot_addr == 0";
+                        break;
+                    }
+                    sin.slot_addrs[ent.item.u_idx] = dram_addr;
+                    last_slot_dram_addr_out = dram_addr;
+                    ++uploaded;
+                }
+
+                {
+                    std::unique_lock<std::mutex> lk(mu);
+                    batch_active = false;
+                    cv_main.wait(lk, [&]() { return active_workers == 0u; });
+                    while (ready_count > 0u) {
+                        free_stack[free_top++] = ready_q[ready_head].slot;
+                        ready_head = (ready_head + 1u) % kStreamSlots;
+                        --ready_count;
+                    }
+                    total_ms_out =
+                        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_all0).count();
+                    if (batch_error) {
+                        if (err_out) *err_out = batch_err_msg;
+                        return false;
+                    }
+                }
+                return true;
+            }
+        };
+
+        ColdExpertStreamer cold_streamer(&cpu_experts);
 
         auto service_router_handshakes = [&](uint32_t m_rows, uint32_t pos_dbg, uint32_t &uniq_sum_out,
                                              uint64_t &hits_out, uint64_t &cpu_misses_out,
@@ -2021,6 +2254,12 @@ int main(int argc, char **argv) {
                 uniq_sum_out += n_uniq;
 
                 DsPf256SlotsIn sin{};
+                const uint32_t dyn_slots = store.card_slots() - store.fixed_count();
+                const bool use_pcie_stream = (total_rows >= 512u) && (dyn_slots >= n_uniq);
+                std::vector<ColdExpertStreamer::MissItem> stream_misses;
+                if (use_pcie_stream) {
+                    stream_misses.reserve(n_uniq);
+                }
                 uint32_t num_cold = 0u;
                 for (uint32_t u = 0u; u < n_uniq; ++u) {
                     const uint16_t eid = rout.unique_experts[u];
@@ -2029,6 +2268,8 @@ int main(int argc, char **argv) {
                     if (addr != 0u) {
                         ++hits_out;
                         store.touch_lru(uint16_t(l), eid);
+                    } else if (use_pcie_stream && eid < ds::DS_NUM_ROUTED_EXPERTS) {
+                        stream_misses.push_back(ColdExpertStreamer::MissItem{uint16_t(u), eid});
                     } else {
                         ++cpu_misses_out;
                         ds::DsCpuExpertTask &ct = pf256_cold_tasks[num_cold++];
@@ -2047,6 +2288,32 @@ int main(int argc, char **argv) {
                         }
                         prepacker.record_miss_and_maybe_push(uint16_t(l), eid, act_rows);
                     }
+                }
+
+                // Stage-13A: For large prefill (total_rows >= 512), stream ALL cold experts over PCIe into
+                // dynamic GDDR6 LRU slots (8-thread pipelined pre-pack + 4-chip parallel upload) so 100% of
+                // routed experts execute on Blackhole's 1,320 TFLOPS Tensix FPU with ZERO Zen-5 CPU misses!
+                if (use_pcie_stream && !stream_misses.empty()) {
+                    uint32_t last_slot_addr = 0u;
+                    double pack_wait_ms = 0.0, upload_ms = 0.0, stream_tot_ms = 0.0;
+                    if (!cold_streamer.stream_layer(uint16_t(l), stream_misses, store, sin, last_slot_addr,
+                                                    pack_wait_ms, upload_ms, stream_tot_ms, &err)) {
+                        throw std::runtime_error("Stage-13A ColdExpertStreamer failed at layer=" + std::to_string(l) +
+                                                 ": " + err);
+                    }
+                    // Fence all 8 DRAM channels on all 4 chips before publishing DsPf256SlotsIn + slots_ready_seq!
+                    if (last_slot_addr != 0u) {
+                        ds::ds_chip_upload_pool().run_4chip(parallel, [&](uint32_t chip, uint8_t * /*staging*/) {
+                            for (uint32_t ch = 0u; ch < ds::DS_DRAM_CHANNELS; ++ch) {
+                                uint32_t fence_u32 = 0u;
+                                sess.read_dram(chip, ch, last_slot_addr, &fence_u32, sizeof(fence_u32));
+                            }
+                        });
+                    }
+                    cpu_timing_out.streamed_experts += uint64_t(stream_misses.size());
+                    cpu_timing_out.stream_ms += stream_tot_ms;
+                    cpu_timing_out.stream_pack_ms += pack_wait_ms;
+                    cpu_timing_out.stream_upload_ms += upload_ms;
                 }
 
                 // Write DsPf256SlotsIn to ch0 DRAM on all 4 chips + PCIe read fence before ringing slots_ready_seq!
@@ -2532,13 +2799,20 @@ int main(int argc, char **argv) {
                 StepProfMs pf_prof{};
                 const uint32_t next_tok = run_batched_prefill("prefill-1024", pf1024, pf_hits, pf_misses, pf_cpu_t,
                                                               pf_prof);
+                const uint64_t pf_tot_exp = pf_hits + pf_misses + pf_cpu_t.streamed_experts;
                 const double pf_hit_pct =
-                    (pf_hits + pf_misses > 0u) ? (100.0 * double(pf_hits) / double(pf_hits + pf_misses)) : 100.0;
+                    (pf_tot_exp > 0u) ? (100.0 * double(pf_hits) / double(pf_tot_exp)) : 100.0;
                 std::printf("  [prefill-1024] first_tok=%u | hits=%llu cpu_misses=%llu (%.1f%% GDDR6 hit rate) | "
+                            "streamed=%llu (%.1f ms: pack_wait=%.1f upload=%.1f, %.3f ms/exp) | "
                             "promoted=%llu (%.1f ms idle-chip flush) | "
                             "cpu_miss=%.1f ms (rd=%.1f cpu=%.1f wr=%.1f)\n",
                             next_tok, static_cast<unsigned long long>(pf_hits),
                             static_cast<unsigned long long>(pf_misses), pf_hit_pct,
+                            static_cast<unsigned long long>(pf_cpu_t.streamed_experts), pf_cpu_t.stream_ms,
+                            pf_cpu_t.stream_pack_ms, pf_cpu_t.stream_upload_ms,
+                            (pf_cpu_t.streamed_experts > 0u)
+                                ? (pf_cpu_t.stream_ms / double(pf_cpu_t.streamed_experts))
+                                : 0.0,
                             static_cast<unsigned long long>(pf_cpu_t.promoted_count), pf_cpu_t.promote_ms,
                             pf_cpu_t.total_ms, pf_cpu_t.rd_ms, pf_cpu_t.cpu_ms, pf_cpu_t.wr_ms);
             }
@@ -2562,19 +2836,27 @@ int main(int argc, char **argv) {
                 StepProfMs pf_prof{};
                 const uint32_t next_tok = run_batched_prefill("prefill-2048", pf2048, pf_hits, pf_misses, pf_cpu_t,
                                                               pf_prof);
+                const uint64_t pf_tot_exp = pf_hits + pf_misses + pf_cpu_t.streamed_experts;
                 const double pf_hit_pct =
-                    (pf_hits + pf_misses > 0u) ? (100.0 * double(pf_hits) / double(pf_hits + pf_misses)) : 100.0;
+                    (pf_tot_exp > 0u) ? (100.0 * double(pf_hits) / double(pf_tot_exp)) : 100.0;
                 std::printf("  [prefill-2048] first_tok=%u | hits=%llu cpu_misses=%llu (%.1f%% GDDR6 hit rate) | "
+                            "streamed=%llu (%.1f ms: pack_wait=%.1f upload=%.1f, %.3f ms/exp) | "
                             "promoted=%llu (%.1f ms idle-chip flush) | "
                             "cpu_miss=%.1f ms (rd=%.1f cpu=%.1f wr=%.1f)\n",
                             next_tok, static_cast<unsigned long long>(pf_hits),
                             static_cast<unsigned long long>(pf_misses), pf_hit_pct,
+                            static_cast<unsigned long long>(pf_cpu_t.streamed_experts), pf_cpu_t.stream_ms,
+                            pf_cpu_t.stream_pack_ms, pf_cpu_t.stream_upload_ms,
+                            (pf_cpu_t.streamed_experts > 0u)
+                                ? (pf_cpu_t.stream_ms / double(pf_cpu_t.streamed_experts))
+                                : 0.0,
                             static_cast<unsigned long long>(pf_cpu_t.promoted_count), pf_cpu_t.promote_ms,
                             pf_cpu_t.total_ms, pf_cpu_t.rd_ms, pf_cpu_t.cpu_ms, pf_cpu_t.wr_ms);
             }
         }
 
         // Clean shutdown
+        cold_streamer.shutdown();
         prepacker.shutdown();
         ++step_seq;
         DsStepMailbox stop_cmd{};
