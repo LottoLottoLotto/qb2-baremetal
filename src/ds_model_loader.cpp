@@ -951,11 +951,43 @@ bool ds_pack_hc_and_norm_decode_4chip(const DsSafetensors &st, std::string_view 
         ch_bufs[ch].assign(sz, 0u);
     }
 
-    // 24 rows of fn[24, 20480] FP32 -> row r on channel (r & 7) at offset (r >> 3) * 81920
-    for (uint32_t r = 0u; r < DS_HC_FN_ROWS; ++r) {
-        const uint32_t ch = r & 7u;
-        const size_t off = size_t(r >> 3) * kRowBytes;
-        std::memcpy(ch_bufs[ch].data() + off, fn->data + size_t(r) * kRowBytes, kRowBytes);
+    // Stage-11B: Pack fn[24, 20480] FP32 -> exact BF16 SrcA (wfmt=2, transpose=1, 512 B/tile)
+    // in 40 tasks: s in 0..1 (16-row strip, rows 24..31 zero-padded), p in 0..19 (64 K-tiles = 1,024 cols).
+    // Task id = s * 20 + p -> ch = task & 7, offset = (task >> 3) * 32,768 B (5 * 32 KiB = 163,840 B/ch <= kFnChBytes).
+    constexpr uint32_t kFnStrips = 2u;
+    constexpr uint32_t kFnParts = 20u;
+    constexpr uint32_t kPartKTiles = 64u;
+    constexpr size_t kTaskBytes = size_t(kPartKTiles) * 512u; // 32,768 B
+    const auto *fn_f32 = reinterpret_cast<const float *>(fn->data);
+    auto f32_to_bf16_rne = [](float v) noexcept -> uint16_t {
+        uint32_t u = 0u;
+        std::memcpy(&u, &v, sizeof(u));
+        u += 0x7FFFu + ((u >> 16u) & 1u);
+        return static_cast<uint16_t>(u >> 16u);
+    };
+    for (uint32_t s = 0u; s < kFnStrips; ++s) {
+        for (uint32_t part = 0u; part < kFnParts; ++part) {
+            const uint32_t task = s * kFnParts + part;
+            const uint32_t ch = task & 7u;
+            const size_t off = size_t(task >> 3) * kTaskBytes;
+            auto *dst = reinterpret_cast<uint16_t *>(ch_bufs[ch].data() + off);
+            const uint32_t k_base = part * (kPartKTiles * 16u);
+            for (uint32_t kt = 0u; kt < kPartKTiles; ++kt) {
+                const uint32_t d0 = k_base + (kt << 4);
+                for (uint32_t nn = 0u; nn < 16u; ++nn) {
+                    const uint32_t gr = (s << 4) + nn;
+                    uint16_t *row_d = dst + (size_t(kt) * 16u + nn) * 16u;
+                    if (gr < DS_HC_FN_ROWS) {
+                        const float *src_row = fn_f32 + size_t(gr) * DS_HC_FN_COLS + d0;
+                        for (uint32_t kk = 0u; kk < 16u; ++kk) {
+                            row_d[kk] = f32_to_bf16_rne(src_row[kk]);
+                        }
+                    } else {
+                        std::memset(row_d, 0, 16u * sizeof(uint16_t));
+                    }
+                }
+            }
+        }
     }
 
     // norm[5120] BF16 -> FP32, 640 floats (2,560 B) per channel at offset kFnChBytes

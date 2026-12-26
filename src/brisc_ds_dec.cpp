@@ -1312,48 +1312,66 @@ static inline void noc_drain_all() {
 // ============================================================================
 // Stage-4A: Hot -O2 4x-Unrolled FP32 Inner Loops (Zero fdiv/fsqrt/fcvt.w.s!)
 // ============================================================================
-[[gnu::noinline, gnu::optimize("O2")]] static float dot_fn_slice_o2(const float *fn_s, const uint16_t *x_slice,
-                                                                     float &sq_out, bool do_sq) {
-    const auto *x32 = (const uint32_t *)x_slice;
+// Stage-11B: Hot -O2 Sinkhorn hc_pre (also accumulates total_sq_flat with ZERO extra reads!)
+// and B8 tiling helper for Tensix FPU wfmt=2 hc_fn (64 K-tiles = 1,024 BF16 elements per part).
+[[gnu::noinline, gnu::optimize("O2")]] static float hc_pre_row_o2(const uint16_t *s0, const uint16_t *s1,
+                                                                  const uint16_t *s2, const uint16_t *s3,
+                                                                  float p0, float p1, float p2, float p3,
+                                                                  float *tmp_f32, uint32_t n,
+                                                                  float &sq_flat_out) {
+    const auto *w0 = (const uint32_t *)s0;
+    const auto *w1 = (const uint32_t *)s1;
+    const auto *w2 = (const uint32_t *)s2;
+    const auto *w3 = (const uint32_t *)s3;
     constexpr uint32_t kHiMask = 0xFFFF0000u;
-    float d0 = 0.0f;
-    float d1 = 0.0f;
-    float d2 = 0.0f;
-    float d3 = 0.0f;
-    if (do_sq) {
-        float s0 = 0.0f;
-        float s1 = 0.0f;
-        float s2 = 0.0f;
-        float s3 = 0.0f;
-        for (uint32_t i = 0u; i < 4096u; i += 4u) {
-            const uint32_t p0 = x32[(i >> 1) + 0u];
-            const uint32_t p1 = x32[(i >> 1) + 1u];
-            const float x0 = ds_math::u2f(p0 << 16);
-            const float x1 = ds_math::u2f(p0 & kHiMask);
-            const float x2 = ds_math::u2f(p1 << 16);
-            const float x3 = ds_math::u2f(p1 & kHiMask);
-            d0 += fn_s[i + 0u] * x0;
-            d1 += fn_s[i + 1u] * x1;
-            d2 += fn_s[i + 2u] * x2;
-            d3 += fn_s[i + 3u] * x3;
-            s0 += x0 * x0;
-            s1 += x1 * x1;
-            s2 += x2 * x2;
-            s3 += x3 * x3;
-        }
-        sq_out = (s0 + s1) + (s2 + s3);
-    } else {
-        for (uint32_t i = 0u; i < 4096u; i += 4u) {
-            const uint32_t p0 = x32[(i >> 1) + 0u];
-            const uint32_t p1 = x32[(i >> 1) + 1u];
-            d0 += fn_s[i + 0u] * ds_math::u2f(p0 << 16);
-            d1 += fn_s[i + 1u] * ds_math::u2f(p0 & kHiMask);
-            d2 += fn_s[i + 2u] * ds_math::u2f(p1 << 16);
-            d3 += fn_s[i + 3u] * ds_math::u2f(p1 & kHiMask);
-        }
-        sq_out = 0.0f;
+    float sq = 0.0f;
+    float sq_flat = 0.0f;
+    for (uint32_t i = 0u; i < n; i += 2u) {
+        const uint32_t j = i >> 1;
+        const uint32_t q0 = w0[j], q1 = w1[j], q2 = w2[j], q3 = w3[j];
+        const float a0 = ds_math::u2f(q0 << 16), b0 = ds_math::u2f(q0 & kHiMask);
+        const float a1 = ds_math::u2f(q1 << 16), b1 = ds_math::u2f(q1 & kHiMask);
+        const float a2 = ds_math::u2f(q2 << 16), b2 = ds_math::u2f(q2 & kHiMask);
+        const float a3 = ds_math::u2f(q3 << 16), b3 = ds_math::u2f(q3 & kHiMask);
+        sq_flat += ((a0 * a0 + a1 * a1) + (a2 * a2 + a3 * a3)) + ((b0 * b0 + b1 * b1) + (b2 * b2 + b3 * b3));
+        const float va = p0 * a0 + p1 * a1 + p2 * a2 + p3 * a3;
+        const float vb = p0 * b0 + p1 * b1 + p2 * b2 + p3 * b3;
+        const float ra = ds_math::bf16_to_f32(ds_math::f32_to_bf16(va));
+        const float rb = ds_math::bf16_to_f32(ds_math::f32_to_bf16(vb));
+        tmp_f32[i + 0u] = ra;
+        tmp_f32[i + 1u] = rb;
+        sq += ra * ra + rb * rb;
     }
-    return (d0 + d1) + (d2 + d3);
+    sq_flat_out = sq_flat;
+    return sq;
+}
+
+[[gnu::noinline, gnu::optimize("O2")]] static void hc_tile_x_part_o2(uint32_t x_src_base, uint32_t row_stride_bytes,
+                                                                     uint32_t col_byte_off, uint32_t m_rows,
+                                                                     uint16_t *dst_base) {
+    const uint32_t rg = (m_rows + 7u) >> 3;
+    for (uint32_t g = 0u; g < rg; ++g) {
+        const uint32_t r0 = g * 8u;
+        const uint32_t g_rows = ((m_rows - r0) > 8u) ? 8u : (m_rows - r0);
+        uint16_t *dst_g = dst_base + g * (64u * 8u * 16u);
+        for (uint32_t kt = 0u; kt < 64u; ++kt) {
+            const uint32_t kt_off = col_byte_off + kt * 32u;
+            for (uint32_t rr = 0u; rr < 8u; ++rr) {
+                auto *d32 = (uint32_t *)(dst_g + (kt * 8u + rr) * 16u);
+                if (rr < g_rows) {
+                    const auto *s32 = (const uint32_t *)(x_src_base + (r0 + rr) * row_stride_bytes + kt_off);
+                    for (uint32_t c = 0u; c < 8u; ++c) {
+                        d32[c] = s32[c];
+                    }
+                } else {
+                    for (uint32_t c = 0u; c < 8u; ++c) {
+                        d32[c] = 0u;
+                    }
+                }
+            }
+        }
+    }
+    FENCE();
 }
 
 [[gnu::noinline, gnu::optimize("O2")]] static float dot_bf16_512_o2(const float *qh, const uint16_t *kvk) {
@@ -1432,8 +1450,9 @@ static inline void noc_drain_all() {
     const uint32_t active_hc = (nc >= 80u) ? 80u : nc;
     const uint32_t hc_elems = DS_DIM / active_hc; // 64 on 120-core p300c, 640 on 8-core ttsim
     constexpr uint32_t kRowBytes = 20480u * 4u;     // 81,920 B
-    constexpr uint32_t kSliceBytes = 4096u * 4u;    // 16,384 B (5 slices/row)
     constexpr uint32_t kFnChBytes = 3u * kRowBytes; // 245,760 B
+    constexpr uint32_t kFnTaskBytes = 64u * 512u;   // 32,768 B (64 K-tiles of BF16 SrcA wfmt=2)
+    constexpr uint32_t kSqGatherOff = 0x1000u;      // +4 KiB into DS_L1_SCRATCH_ADDR (after 40*64=2,560 B)
     constexpr uint32_t kBcastBase = DS_L1_SCALAR_ADDR + 0x200u;
 
     // Broadcast 4-stream BF16 residual x[4][5120] (40 KiB) + pre_in[4] (16 B) from Lead Core 0
@@ -1448,20 +1467,14 @@ static inline void noc_drain_all() {
     }
     sync_chip();
 
-    // Parallel Phase 1:
-    //   - Async prefetch first fn[24, 20480] slice (16 KiB) + norm weight slice BEFORE hc_pre loop!
-    //   - All 120 cores: 24 rows x 5 slices = 120 tasks of fn[24, 20480] (4,096 MACs/core in -O2!)
-    //   - Cores 0..active_hc-1: hc_pre[hc_elems] + partial sum_sq overlapped with GDDR6 read!
+    // Stage-11B: Parallel Phase 1:
+    //   - Async prefetch first fn BF16 wfmt=2 chunk (32 KiB, 40 tasks) + norm weight slice BEFORE hc_pre loop!
+    //   - Cores 0..active_hc-1: hc_pre_row_o2 computes BOTH hc_sq AND sq_flat_part with ZERO extra reads!
     const uint32_t vc = rank & 3u;
     uint32_t rd_issued = PHYS_RD32(kNoc0RdResp);
-    uint32_t fn0_rd_target = rd_issued;
-    if (rank < 120u) {
-        const uint32_t r0 = rank / 5u;
-        const uint32_t part0 = rank - r0 * 5u;
-        const uint32_t ch0 = r0 & 7u;
-        const uint32_t dram_off0 = hc_dram_addr + (r0 >> 3) * kRowBytes + part0 * kSliceBytes;
-        noc0_read_chunked(c.dram_noc0[ch0], dram_off0, DS_L1_MXFP4_EXP_ADDR, kSliceBytes, 0u, vc, rd_issued);
-        fn0_rd_target = rd_issued;
+    if (rank < 40u) {
+        noc0_read_chunked(c.dram_noc0[rank & 7u], hc_dram_addr + (rank >> 3) * kFnTaskBytes, DS_L1_MXFP4_EXP_ADDR,
+                          kFnTaskBytes, 0u, vc, rd_issued);
     }
     if (rank < active_hc) {
         const uint32_t nw_bytes = hc_elems * 4u;
@@ -1472,6 +1485,7 @@ static inline void noc_drain_all() {
     }
 
     float hc_sq = 0.0f;
+    float sq_flat_part = 0.0f;
     if (rank < active_hc) {
         const float p0 = ds_math::u2f(*(const volatile uint32_t *)(kBcastBase + 0u));
         const float p1 = ds_math::u2f(*(const volatile uint32_t *)(kBcastBase + 4u));
@@ -1483,43 +1497,63 @@ static inline void noc_drain_all() {
         const auto *s2 = (const uint16_t *)(DS_L1_X_STREAMS_ADDR + 2u * DS_DIM * 2u) + d0;
         const auto *s3 = (const uint16_t *)(DS_L1_X_STREAMS_ADDR + 3u * DS_DIM * 2u) + d0;
         auto *tmp_f32 = (float *)(DS_L1_HC4_STREAMS_ADDR + 0x2000u);
-        for (uint32_t i = 0u; i < hc_elems; ++i) {
-            const float v = p0 * ds_math::bf16_to_f32(s0[i]) + p1 * ds_math::bf16_to_f32(s1[i]) +
-                            p2 * ds_math::bf16_to_f32(s2[i]) + p3 * ds_math::bf16_to_f32(s3[i]);
-            const float vb = ds_math::bf16_to_f32(ds_math::f32_to_bf16(v));
-            tmp_f32[i] = vb;
-            hc_sq += vb * vb;
-        }
+        hc_sq = hc_pre_row_o2(s0, s1, s2, s3, p0, p1, p2, p3, tmp_f32, hc_elems, sq_flat_part);
     }
 
-    const auto *x_flat = (const uint16_t *)DS_L1_X_STREAMS_ADDR;
-    for (uint32_t task = rank; task < 120u; task += nc) {
-        const uint32_t r = task / 5u;
-        const uint32_t part = task - r * 5u;
-        if (task == rank) {
-            while ((int32_t)(PHYS_RD32(kNoc0RdResp) - fn0_rd_target) < 0 || !noc_id_idle(kNoc0, 0u)) {
-            }
-            FENCE();
-        } else {
-            const uint32_t ch = r & 7u;
-            const uint32_t dram_off = hc_dram_addr + (r >> 3) * kRowBytes + part * kSliceBytes;
-            noc0_read_sync(c.dram_noc0[ch], dram_off, DS_L1_MXFP4_EXP_ADDR, kSliceBytes);
+    // Drain both prefetches BEFORE any subsequent noc0_read_sync / noc0_write_sync!
+    if (rank < 40u || rank < active_hc) {
+        while ((int32_t)(PHYS_RD32(kNoc0RdResp) - rd_issued) < 0 || !noc_id_idle(kNoc0, 0u) ||
+               !noc_id_idle(kNoc0, 1u)) {
         }
+        FENCE();
+    }
 
-        const auto *fn_s = (const float *)DS_L1_MXFP4_EXP_ADDR;
-        float sq = 0.0f;
-        const float dot = dot_fn_slice_o2(fn_s, x_flat + part * 4096u, sq, r == 0u);
+    if (rank < active_hc) {
         auto *tmp16 = (volatile uint32_t *)DS_L1_SCALAR_ADDR;
-        tmp16[0] = ds_math::f2u(dot);
-        tmp16[1] = ds_math::f2u(sq);
-        tmp16[2] = (task == rank && rank < active_hc) ? ds_math::f2u(hc_sq) : 0u;
+        tmp16[0] = ds_math::f2u(hc_sq);
+        tmp16[1] = ds_math::f2u(sq_flat_part);
+        tmp16[2] = 0u;
         tmp16[3] = 0u;
         FENCE();
-        const uint32_t dst_lead = DS_L1_SCRATCH_ADDR + task * 16u;
+        const uint32_t dst_lead = DS_L1_SCRATCH_ADDR + kSqGatherOff + rank * 16u;
         if (rank == 0u) {
             memcpy((void *)dst_lead, (const void *)DS_L1_SCALAR_ADDR, 16u);
         } else {
             noc0_write_sync(c.lead_coord, dst_lead, DS_L1_SCALAR_ADDR, 16u);
+        }
+    }
+
+    // Stage-11B: 40-task Tensix FPU wfmt=2 (exact BF16 SrcA, 2-phase HiFi2) hc_fn!
+    for (uint32_t task = rank; task < 40u; task += nc) {
+        if (task != rank) {
+            noc0_read_sync(c.dram_noc0[task & 7u], hc_dram_addr + (task >> 3) * kFnTaskBytes, DS_L1_MXFP4_EXP_ADDR,
+                           kFnTaskBytes);
+        }
+        const uint32_t part = (task >= 20u) ? (task - 20u) : task;
+        setup_mvmul_cfg(2u, 1u);
+        volatile DsBfp8MvmulDesc &md = mm_desc();
+        md.num_strips = 1u;
+        md.k_tiles = 64u;
+        md.chunk_tiles = 64u;
+        md.x_l1_addr = DS_L1_X_STREAMS_ADDR + part * 2048u;
+        md.w_ring_base = DS_L1_MXFP4_EXP_ADDR;
+        md.w_ring_stride = kFnTaskBytes;
+        md.w_ring_mask = 0xFFFFFFFFu;
+        md.out_ring_base = DS_L1_OUT_RING_ADDR;
+        md.out_ring_stride = 64u;
+        md.preloaded_w = 1u;
+        md.m_rows = 1u;
+        md.wfmt = 2u;
+        md.row_groups = 1u;
+        md.x_grp_bytes = 0u;
+        FENCE();
+        run_workers(DS_WCMD_BFP8_MVMUL);
+
+        const uint32_t dst_lead = DS_L1_SCRATCH_ADDR + task * 64u;
+        if (rank == 0u) {
+            memcpy((void *)dst_lead, (const void *)DS_L1_OUT_RING_ADDR, 64u);
+        } else {
+            noc0_write_sync(c.lead_coord, dst_lead, DS_L1_OUT_RING_ADDR, 64u);
         }
     }
     sync_chip();
@@ -1532,16 +1566,18 @@ static inline void noc_drain_all() {
         const float *base = hc_meta + 3u;
 
         float total_sq_flat = 0.0f;
-        for (uint32_t part = 0u; part < 5u; ++part) {
-            total_sq_flat += ds_math::u2f(*(const volatile uint32_t *)(DS_L1_SCRATCH_ADDR + part * 16u + 4u));
+        for (uint32_t i = 0u; i < active_hc; ++i) {
+            total_sq_flat += ds_math::u2f(*(const volatile uint32_t *)(DS_L1_SCRATCH_ADDR + kSqGatherOff + i * 16u + 4u));
         }
         const float rsqrt_flat = ds_math::fast_rsqrt(total_sq_flat * (1.0f / 20480.0f) + 1.0e-20f);
 
         float mixes[24];
         for (uint32_t r = 0u; r < 24u; ++r) {
+            const uint32_t s = r >> 4;
+            const uint32_t c_idx = r & 15u;
             float acc = 0.0f;
-            for (uint32_t part = 0u; part < 5u; ++part) {
-                acc += ds_math::u2f(*(const volatile uint32_t *)(DS_L1_SCRATCH_ADDR + (r * 5u + part) * 16u));
+            for (uint32_t part = 0u; part < 20u; ++part) {
+                acc += ds_math::u2f(*(const volatile uint32_t *)(DS_L1_SCRATCH_ADDR + (s * 20u + part) * 64u + c_idx * 4u));
             }
             mixes[r] = acc * rsqrt_flat;
         }
@@ -1599,7 +1635,7 @@ static inline void noc_drain_all() {
         // Reduce 80-core hc_pre sum_sq and broadcast {inv_rms, pre_out[4], post_out[4], comb_out[16]} (112 B)
         float sum_sq = 0.0f;
         for (uint32_t i = 0u; i < active_hc; ++i) {
-            sum_sq += ds_math::u2f(*(const volatile uint32_t *)(DS_L1_SCRATCH_ADDR + i * 16u + 8u));
+            sum_sq += ds_math::u2f(*(const volatile uint32_t *)(DS_L1_SCRATCH_ADDR + kSqGatherOff + i * 16u));
         }
         const float inv_rms = ds_math::fast_rsqrt(sum_sq * (1.0f / float(DS_DIM)) + 1.0e-20f);
         auto *bc = (volatile uint32_t *)kBcastBase;

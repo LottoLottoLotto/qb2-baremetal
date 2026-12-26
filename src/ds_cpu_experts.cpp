@@ -32,7 +32,7 @@ constexpr uint32_t kMaxRows = DS_CPU_MAX_ROWS;     // 256
 constexpr uint32_t kMaxTasks = DS_NUM_ROUTED_EXPERTS; // 384
 constexpr uint32_t kP1Chunk = 64u;                 // 2304 / 64 = 36 chunks/expert
 constexpr uint32_t kP1ChunksPerExpert = kInner / kP1Chunk;
-constexpr uint32_t kP2Chunk = 64u;                 // 5120 / 64 = 80 chunks
+constexpr uint32_t kP2Chunk = 128u;                // 5120 / 128 = 40 chunks (147 KiB contiguous w2 burst)
 constexpr uint32_t kP2Chunks = kWidth / kP2Chunk;
 
 // Raw safetensors OCP MXFP4 E2M1 + E8M0 (bias 127) -> BF16 lookup table.
@@ -103,6 +103,12 @@ inline void dot_p1_2rows_n(const uint8_t *w1_n0, const uint8_t *w1_s0, const uin
     }
 
     for (uint32_t k = 0u; k < KBlocks; ++k) {
+        if ((k & 3u) == 0u && k + 8u < KBlocks) {
+            _mm_prefetch(reinterpret_cast<const char *>(w1_n0 + (k + 8u) * 16u), _MM_HINT_NTA);
+            _mm_prefetch(reinterpret_cast<const char *>(w1_n1 + (k + 8u) * 16u), _MM_HINT_NTA);
+            _mm_prefetch(reinterpret_cast<const char *>(w3_n0 + (k + 8u) * 16u), _MM_HINT_NTA);
+            _mm_prefetch(reinterpret_cast<const char *>(w3_n1 + (k + 8u) * 16u), _MM_HINT_NTA);
+        }
         const __m512i wg0 = load_mxfp4_32(w1_n0 + k * 16u, w1_s0[k]);
         const __m512i wg1 = load_mxfp4_32(w1_n1 + k * 16u, w1_s1[k]);
         const __m512i wu0 = load_mxfp4_32(w3_n0 + k * 16u, w3_s0[k]);
@@ -135,6 +141,10 @@ inline void dot_p1_1row_n(const uint8_t *w1_n, const uint8_t *w1_s, const uint8_
     }
 
     for (uint32_t k = 0u; k < KBlocks; ++k) {
+        if ((k & 3u) == 0u && k + 8u < KBlocks) {
+            _mm_prefetch(reinterpret_cast<const char *>(w1_n + (k + 8u) * 16u), _MM_HINT_NTA);
+            _mm_prefetch(reinterpret_cast<const char *>(w3_n + (k + 8u) * 16u), _MM_HINT_NTA);
+        }
         const __m512i wg = load_mxfp4_32(w1_n + k * 16u, w1_s[k]);
         const __m512i wu = load_mxfp4_32(w3_n + k * 16u, w3_s[k]);
         for (uint32_t n = 0u; n < N; ++n) {
@@ -201,6 +211,12 @@ inline void dot_row4_n(const uint8_t *nib0, const uint8_t *sc0, uint32_t nib_str
     }
 
     for (uint32_t k = 0u; k < KBlocks; ++k) {
+        if ((k & 3u) == 0u && k + 8u < KBlocks) {
+            _mm_prefetch(reinterpret_cast<const char *>(n0 + (k + 8u) * 16u), _MM_HINT_NTA);
+            _mm_prefetch(reinterpret_cast<const char *>(n1 + (k + 8u) * 16u), _MM_HINT_NTA);
+            _mm_prefetch(reinterpret_cast<const char *>(n2 + (k + 8u) * 16u), _MM_HINT_NTA);
+            _mm_prefetch(reinterpret_cast<const char *>(n3 + (k + 8u) * 16u), _MM_HINT_NTA);
+        }
         const __m512i w0 = load_mxfp4_32(n0 + k * 16u, s0[k]);
         const __m512i w1 = load_mxfp4_32(n1 + k * 16u, s1[k]);
         const __m512i w2 = load_mxfp4_32(n2 + k * 16u, s2[k]);
@@ -238,6 +254,10 @@ inline void dot_row2_n(const uint8_t *nib0, const uint8_t *sc0, uint32_t nib_str
     }
 
     for (uint32_t k = 0u; k < KBlocks; ++k) {
+        if ((k & 3u) == 0u && k + 8u < KBlocks) {
+            _mm_prefetch(reinterpret_cast<const char *>(n0 + (k + 8u) * 16u), _MM_HINT_NTA);
+            _mm_prefetch(reinterpret_cast<const char *>(n1 + (k + 8u) * 16u), _MM_HINT_NTA);
+        }
         const __m512i w0 = load_mxfp4_32(n0 + k * 16u, s0[k]);
         const __m512i w1 = load_mxfp4_32(n1 + k * 16u, s1[k]);
         for (uint32_t n = 0u; n < N; ++n) {

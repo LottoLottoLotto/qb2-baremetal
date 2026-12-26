@@ -305,8 +305,8 @@ struct alignas(16) DsLayerDesc {
     uint32_t far_proj_addr;      // compressor + indexer weights (0 if neither src nor chooser)
 
     // Sinkhorn hc_mult=4 hyper-connections + RMSNorm + Router:
-    uint32_t hc_attn_addr;       // fn[24, 20480] FP32 + scale[3] + base[24] + attn_norm[5120]
-    uint32_t hc_ffn_addr;        // fn[24, 20480] FP32 + scale[3] + base[24] + ffn_norm[5120]
+    uint32_t hc_attn_addr;       // fn[32, 20480] BF16 wfmt=2 (40x32KiB) + attn_norm[5120] + scale[3] + base[24]
+    uint32_t hc_ffn_addr;        // fn[32, 20480] BF16 wfmt=2 (40x32KiB) + ffn_norm[5120] + scale[3] + base[24]
     uint32_t router_gate_addr;   // [768, 5120] BF16 (this layer's 384 + next layer's 384 lookahead!)
     uint32_t router_bias_addr;   // [384] FP32
 

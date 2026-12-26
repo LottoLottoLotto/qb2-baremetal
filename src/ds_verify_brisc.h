@@ -227,28 +227,6 @@ static inline void attn_wait_ncrisc_half(uint32_t seq) {
     FENCE();
 }
 
-static inline uint32_t hc_kick_ncrisc_dot_half(uint32_t fn_l1_addr, uint32_t x_base_addr, uint32_t row_stride_bytes,
-                                               uint32_t part, uint32_t n_rows, bool do_sq, uint32_t dots_out_l1_addr,
-                                               uint32_t sqs_out_l1_addr) {
-    volatile DsHcDotHalfDesc &hd = *(volatile DsHcDotHalfDesc *)DS_L1_HC4_DESC_ADDR;
-    hd.fn_l1_addr = fn_l1_addr;
-    hd.x_base_addr = x_base_addr;
-    hd.row_stride_bytes = row_stride_bytes;
-    hd.part = part;
-    hd.n_rows = n_rows;
-    hd.do_sq = do_sq ? 1u : 0u;
-    hd.dots_out_l1_addr = dots_out_l1_addr;
-    hd.sqs_out_l1_addr = sqs_out_l1_addr;
-    FENCE();
-    volatile DsWorkerMailbox &m = wmb();
-    const uint32_t seq = ++g_worker_seq;
-    m.cmd = DS_WCMD_HC_DOT_HALF;
-    FENCE();
-    m.go = seq;
-    FENCE();
-    return seq;
-}
-
 static inline uint32_t hc_kick_ncrisc_post_half(uint32_t s_base_addr, uint32_t s_row_stride, uint32_t s_stream_stride,
                                                 uint32_t out_base_addr, uint32_t out_row_stride,
                                                 uint32_t out_stream_stride, uint32_t y_base_addr,
@@ -724,80 +702,7 @@ static inline uint32_t hc_kick_ncrisc_post_half(uint32_t s_base_addr, uint32_t s
     }
 }
 
-// Hot -O2 Stage-5F multi-row Sinkhorn helpers:
-//   - dot_fn_slice_multi_o2: loads fn_s[4096] ONCE across all m_rows (<= 6) with paired uint32_t BF16 loads!
-//   - hc_pre_row_o2 / hc_post_row_o2: paired uint32_t BF16 loads/stores compiled at -O2!
-[[gnu::noinline, gnu::optimize("O2")]] static void dot_fn_slice_multi_o2(const float *fn_s, uint32_t y_base_addr,
-                                                                         uint32_t row_stride_bytes, uint32_t part,
-                                                                         uint32_t m_rows, float *dots_out,
-                                                                         float *sqs_out, bool do_sq) {
-    if (do_sq) {
-        for (uint32_t b = 0u; b < m_rows; ++b) {
-            const auto *xb = (const uint16_t *)(y_base_addr + b * row_stride_bytes) + part * 4096u;
-            float sq = 0.0f;
-            dots_out[b] = dot_fn_slice_o2(fn_s, xb, sq, true);
-            sqs_out[b] = sq;
-        }
-        return;
-    }
-    const uint32_t *x0 = (const uint32_t *)((const uint16_t *)(y_base_addr + 0u * row_stride_bytes) + part * 4096u);
-    const uint32_t *x1 = (m_rows > 1u) ? (const uint32_t *)((const uint16_t *)(y_base_addr + 1u * row_stride_bytes) + part * 4096u) : x0;
-    const uint32_t *x2 = (m_rows > 2u) ? (const uint32_t *)((const uint16_t *)(y_base_addr + 2u * row_stride_bytes) + part * 4096u) : x0;
-    const uint32_t *x3 = (m_rows > 3u) ? (const uint32_t *)((const uint16_t *)(y_base_addr + 3u * row_stride_bytes) + part * 4096u) : x0;
-    const uint32_t *x4 = (m_rows > 4u) ? (const uint32_t *)((const uint16_t *)(y_base_addr + 4u * row_stride_bytes) + part * 4096u) : x0;
-    const uint32_t *x5 = (m_rows > 5u) ? (const uint32_t *)((const uint16_t *)(y_base_addr + 5u * row_stride_bytes) + part * 4096u) : x0;
-    constexpr uint32_t kHiMask = 0xFFFF0000u;
-    float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f, d4 = 0.0f, d5 = 0.0f;
-    for (uint32_t i = 0u; i < 4096u; i += 2u) {
-        const uint32_t j = i >> 1;
-        const float f0 = fn_s[i + 0u];
-        const float f1 = fn_s[i + 1u];
-        const uint32_t p0 = x0[j];
-        const uint32_t p1 = x1[j];
-        const uint32_t p2 = x2[j];
-        const uint32_t p3 = x3[j];
-        const uint32_t p4 = x4[j];
-        const uint32_t p5 = x5[j];
-        d0 += f0 * ds_math::u2f(p0 << 16) + f1 * ds_math::u2f(p0 & kHiMask);
-        d1 += f0 * ds_math::u2f(p1 << 16) + f1 * ds_math::u2f(p1 & kHiMask);
-        d2 += f0 * ds_math::u2f(p2 << 16) + f1 * ds_math::u2f(p2 & kHiMask);
-        d3 += f0 * ds_math::u2f(p3 << 16) + f1 * ds_math::u2f(p3 & kHiMask);
-        d4 += f0 * ds_math::u2f(p4 << 16) + f1 * ds_math::u2f(p4 & kHiMask);
-        d5 += f0 * ds_math::u2f(p5 << 16) + f1 * ds_math::u2f(p5 & kHiMask);
-    }
-    const float res[6] = {d0, d1, d2, d3, d4, d5};
-    for (uint32_t b = 0u; b < m_rows; ++b) {
-        dots_out[b] = res[b];
-        sqs_out[b] = 0.0f;
-    }
-}
-
-[[gnu::noinline, gnu::optimize("O2")]] static float hc_pre_row_o2(const uint16_t *s0, const uint16_t *s1,
-                                                                  const uint16_t *s2, const uint16_t *s3,
-                                                                  float p0, float p1, float p2, float p3,
-                                                                  float *tmp_f32, uint32_t n) {
-    const auto *w0 = (const uint32_t *)s0;
-    const auto *w1 = (const uint32_t *)s1;
-    const auto *w2 = (const uint32_t *)s2;
-    const auto *w3 = (const uint32_t *)s3;
-    constexpr uint32_t kHiMask = 0xFFFF0000u;
-    float sq = 0.0f;
-    for (uint32_t i = 0u; i < n; i += 2u) {
-        const uint32_t j = i >> 1;
-        const uint32_t q0 = w0[j], q1 = w1[j], q2 = w2[j], q3 = w3[j];
-        const float va = p0 * ds_math::u2f(q0 << 16) + p1 * ds_math::u2f(q1 << 16) +
-                         p2 * ds_math::u2f(q2 << 16) + p3 * ds_math::u2f(q3 << 16);
-        const float vb = p0 * ds_math::u2f(q0 & kHiMask) + p1 * ds_math::u2f(q1 & kHiMask) +
-                         p2 * ds_math::u2f(q2 & kHiMask) + p3 * ds_math::u2f(q3 & kHiMask);
-        const float ra = ds_math::bf16_to_f32(ds_math::f32_to_bf16(va));
-        const float rb = ds_math::bf16_to_f32(ds_math::f32_to_bf16(vb));
-        tmp_f32[i + 0u] = ra;
-        tmp_f32[i + 1u] = rb;
-        sq += ra * ra + rb * rb;
-    }
-    return sq;
-}
-
+// Hot -O2 Stage-5F multi-row Sinkhorn post helper (hc_pre_row_o2 & hc_tile_x_part_o2 live in brisc_ds_dec.cpp)
 [[gnu::noinline, gnu::optimize("O2")]] static void hc_post_row_o2(const uint16_t *s0, const uint16_t *s1,
                                                                   const uint16_t *s2, const uint16_t *s3,
                                                                   const float *y_base, uint32_t b, uint32_t m_rows,
@@ -1109,12 +1014,15 @@ static inline uint32_t hc_kick_ncrisc_post_half(uint32_t s_base_addr, uint32_t s
     const uint32_t active_hc = (nc >= 80u) ? 80u : nc;
     const uint32_t hc_elems = DS_DIM / active_hc; // 64 on 120c, 640 on 8c ttsim
     constexpr uint32_t kRowBytes = 20480u * 4u;
-    constexpr uint32_t kSliceBytes = 4096u * 4u;
     constexpr uint32_t kFnChBytes = 3u * kRowBytes; // 245,760 B
+    constexpr uint32_t kFnTaskBytes = 64u * 512u;   // 32,768 B (64 K-tiles of BF16 SrcA wfmt=2)
     constexpr uint32_t kStreamRowBytes = 4u * DS_DIM * 2u; // 40,960 B
     constexpr uint32_t kPreInBcast = DS_L1_SCALAR_ADDR + 0x200u; // 128 B
-    constexpr uint32_t kTaskPackBytes = 96u; // dot[8] + sq[8] + hc_sq[8] = 24 floats = 96 B
-    constexpr uint32_t kBcastOutAddr = DS_L1_SCRATCH_ADDR + 0x4000u; // 800 B
+    constexpr uint32_t kXPartTiled = DS_L1_X_ACT_ADDR + 0x4000u; // 16 KiB (disjoint from tmp_f32 <= 15,360 B)
+    constexpr uint32_t kSqGatherOff = 0x6000u; // +24 KiB into DS_L1_SCRATCH_ADDR (after 40*512 = 20 KiB)
+    constexpr uint32_t kSqPackBytes = 2u * DS_MAX_ROWS * 4u; // 64 B: hc_sq[8] + sq_flat[8]
+    constexpr uint32_t kBcastOutAddr = DS_L1_SCRATCH_ADDR + 0x8000u; // 672 B
+    const uint32_t out_task_bytes = (m_rows <= 1u) ? 64u : 512u;
     // Stage-5H: Zero-spill h_norm! Gather directly into Lead Core 0's kDspXUntiledL1 (0x0A8000..0x0B7000,
     // strictly disjoint from DS_L1_Y_ADDR x_streams 0x068000..0x0A4000!) and skip DRAM round-trip completely!
     constexpr uint32_t kHNormGatherAddr = kDspXUntiledL1;
@@ -1135,15 +1043,12 @@ static inline uint32_t hc_kick_ncrisc_post_half(uint32_t s_base_addr, uint32_t s
     }
     sync_chip();
 
-    // 2. Async prefetch first fn slice (16 KiB) + norm weight slice BEFORE hc_pre loop!
+    // 2. Async prefetch first fn BF16 wfmt=2 chunk (32 KiB) + norm weight slice BEFORE hc_pre loop!
     const uint32_t vc = rank & 3u;
     uint32_t rd_issued = PHYS_RD32(kNoc0RdResp);
-    if (rank < 120u) {
-        const uint32_t r0 = rank / 5u;
-        const uint32_t part0 = rank - r0 * 5u;
-        const uint32_t ch0 = r0 & 7u;
-        const uint32_t dram_off0 = hc_dram_addr + (r0 >> 3) * kRowBytes + part0 * kSliceBytes;
-        noc0_read_chunked(c.dram_noc0[ch0], dram_off0, DS_L1_MXFP4_EXP_ADDR, kSliceBytes, 0u, vc, rd_issued);
+    if (rank < 40u) {
+        noc0_read_chunked(c.dram_noc0[rank & 7u], hc_dram_addr + (rank >> 3) * kFnTaskBytes, DS_L1_MXFP4_EXP_ADDR,
+                          kFnTaskBytes, 0u, vc, rd_issued);
     }
     if (rank < active_hc) {
         const uint32_t nw_bytes = hc_elems * 4u;
@@ -1153,8 +1058,9 @@ static inline uint32_t hc_kick_ncrisc_post_half(uint32_t s_base_addr, uint32_t s
                           vc, rd_issued);
     }
 
-    // Overlapped hc_pre + partial sum_sq for ALL m_rows rows!
+    // Overlapped hc_pre + partial sum_sq + sq_flat for ALL m_rows rows (ZERO extra memory reads!)
     float hc_sq[DS_MAX_ROWS]{};
+    float sq_flat_part[DS_MAX_ROWS]{};
     if (rank < active_hc) {
         const uint32_t d0 = rank * hc_elems;
         for (uint32_t b = 0u; b < m_rows; ++b) {
@@ -1168,60 +1074,71 @@ static inline uint32_t hc_kick_ncrisc_post_half(uint32_t s_base_addr, uint32_t s
             const auto *s2 = (const uint16_t *)(xbase + 2u * DS_DIM * 2u) + d0;
             const auto *s3 = (const uint16_t *)(xbase + 3u * DS_DIM * 2u) + d0;
             auto *tmp_f32 = (float *)(DS_L1_X_ACT_ADDR + b * hc_elems * 4u);
-            hc_sq[b] = hc_pre_row_o2(s0, s1, s2, s3, p0, p1, p2, p3, tmp_f32, hc_elems);
+            hc_sq[b] = hc_pre_row_o2(s0, s1, s2, s3, p0, p1, p2, p3, tmp_f32, hc_elems, sq_flat_part[b]);
         }
     }
 
-    // Drain both prefetches BEFORE any subsequent noc0_read_sync (Blackhole NOC0 Law!)
-    if (rank < 120u || rank < active_hc) {
+    // Drain both prefetches BEFORE any subsequent noc0_read_sync / noc0_write_sync (Blackhole NOC0 Law!)
+    if (rank < 40u || rank < active_hc) {
         while ((int32_t)(PHYS_RD32(kNoc0RdResp) - rd_issued) < 0 || !noc_id_idle(kNoc0, 0u) ||
                !noc_id_idle(kNoc0, 1u)) {
         }
         FENCE();
     }
 
-    // 3. Each task reads its 16 KiB fn_s[4096] ONCE and dots against ALL m_rows rows in L1!
-    for (uint32_t task = rank; task < 120u; task += nc) {
-        const uint32_t r = task / 5u;
-        const uint32_t part = task - r * 5u;
-        if (task != rank) {
-            const uint32_t ch = r & 7u;
-            const uint32_t dram_off = hc_dram_addr + (r >> 3) * kRowBytes + part * kSliceBytes;
-            noc0_read_sync(c.dram_noc0[ch], dram_off, DS_L1_MXFP4_EXP_ADDR, kSliceBytes);
-        }
-        const auto *fn_s = (const float *)DS_L1_MXFP4_EXP_ADDR;
-        float dots[DS_MAX_ROWS]{};
-        float sqs[DS_MAX_ROWS]{};
+    if (rank < active_hc) {
         auto *pack = (volatile uint32_t *)DS_L1_SCALAR_ADDR;
-        if (m_rows >= 2u) {
-            // Stage-10C: Dual-RISC parallel fn dot! BRISC computes [0, mid), NCRISC computes [mid, m_rows).
-            const uint32_t mid = m_rows >> 1;
-            const uint32_t seq = hc_kick_ncrisc_dot_half(
-                DS_L1_MXFP4_EXP_ADDR, DS_L1_Y_ADDR + mid * kStreamRowBytes, kStreamRowBytes, part, m_rows - mid,
-                r == 0u, DS_L1_SCALAR_ADDR + mid * 4u, DS_L1_SCALAR_ADDR + (8u + mid) * 4u);
-            dot_fn_slice_multi_o2(fn_s, DS_L1_Y_ADDR, kStreamRowBytes, part, mid, dots, sqs, r == 0u);
-            for (uint32_t b = 0u; b < mid; ++b) {
-                pack[b] = ds_math::f2u(dots[b]);
-                pack[8u + b] = ds_math::f2u(sqs[b]);
-            }
-            for (uint32_t b = 0u; b < m_rows; ++b) {
-                pack[16u + b] = (task == rank && rank < active_hc) ? ds_math::f2u(hc_sq[b]) : 0u;
-            }
-            attn_wait_ncrisc_half(seq);
-        } else {
-            dot_fn_slice_multi_o2(fn_s, DS_L1_Y_ADDR, kStreamRowBytes, part, m_rows, dots, sqs, r == 0u);
-            for (uint32_t b = 0u; b < m_rows; ++b) {
-                pack[b] = ds_math::f2u(dots[b]);
-                pack[8u + b] = ds_math::f2u(sqs[b]);
-                pack[16u + b] = (task == rank && rank < active_hc) ? ds_math::f2u(hc_sq[b]) : 0u;
-            }
+        for (uint32_t b = 0u; b < m_rows; ++b) {
+            pack[b] = ds_math::f2u(hc_sq[b]);
+            pack[DS_MAX_ROWS + b] = ds_math::f2u(sq_flat_part[b]);
         }
         FENCE();
-        const uint32_t dst_lead = DS_L1_SCRATCH_ADDR + task * kTaskPackBytes;
+        const uint32_t dst_lead = DS_L1_SCRATCH_ADDR + kSqGatherOff + rank * kSqPackBytes;
         if (rank == 0u) {
-            memcpy((void *)dst_lead, (const void *)DS_L1_SCALAR_ADDR, kTaskPackBytes);
+            memcpy((void *)dst_lead, (const void *)DS_L1_SCALAR_ADDR, kSqPackBytes);
         } else {
-            noc0_write_sync(c.lead_coord, dst_lead, DS_L1_SCALAR_ADDR, kTaskPackBytes);
+            noc0_write_sync(c.lead_coord, dst_lead, DS_L1_SCALAR_ADDR, kSqPackBytes);
+        }
+    }
+
+    // 3. Stage-11B: 40-task Tensix FPU wfmt=2 (exact BF16 SrcA, 2-phase HiFi2) hc_fn!
+    for (uint32_t task = rank; task < 40u; task += nc) {
+        if (task != rank) {
+            noc0_read_sync(c.dram_noc0[task & 7u], hc_dram_addr + (task >> 3) * kFnTaskBytes, DS_L1_MXFP4_EXP_ADDR,
+                           kFnTaskBytes);
+        }
+        const uint32_t part = (task >= 20u) ? (task - 20u) : task;
+        uint32_t x_addr;
+        if (m_rows <= 1u) {
+            x_addr = DS_L1_Y_ADDR + part * 2048u;
+        } else {
+            hc_tile_x_part_o2(DS_L1_Y_ADDR, kStreamRowBytes, part * 2048u, m_rows, (uint16_t *)kXPartTiled);
+            x_addr = kXPartTiled;
+        }
+        setup_mvmul_cfg(2u, m_rows);
+        volatile DsBfp8MvmulDesc &md = mm_desc();
+        md.num_strips = 1u;
+        md.k_tiles = 64u;
+        md.chunk_tiles = 64u;
+        md.x_l1_addr = x_addr;
+        md.w_ring_base = DS_L1_MXFP4_EXP_ADDR;
+        md.w_ring_stride = kFnTaskBytes;
+        md.w_ring_mask = 0xFFFFFFFFu;
+        md.out_ring_base = DS_L1_OUT_RING_ADDR;
+        md.out_ring_stride = out_task_bytes;
+        md.preloaded_w = 1u;
+        md.m_rows = m_rows;
+        md.wfmt = 2u;
+        md.row_groups = 1u;
+        md.x_grp_bytes = 0u;
+        FENCE();
+        run_workers(DS_WCMD_BFP8_MVMUL);
+
+        const uint32_t dst_lead = DS_L1_SCRATCH_ADDR + task * out_task_bytes;
+        if (rank == 0u) {
+            memcpy((void *)dst_lead, (const void *)DS_L1_OUT_RING_ADDR, out_task_bytes);
+        } else {
+            noc0_write_sync(c.lead_coord, dst_lead, DS_L1_OUT_RING_ADDR, out_task_bytes);
         }
     }
     sync_chip();
@@ -1237,18 +1154,22 @@ static inline uint32_t hc_kick_ncrisc_post_half(uint32_t s_base_addr, uint32_t s
         constexpr float kHcEps = 1.0e-6f;
         for (uint32_t b = 0u; b < m_rows; ++b) {
             float total_sq_flat = 0.0f;
-            for (uint32_t part = 0u; part < 5u; ++part) {
-                total_sq_flat +=
-                    ds_math::u2f(*(const volatile uint32_t *)(DS_L1_SCRATCH_ADDR + part * kTaskPackBytes + (8u + b) * 4u));
+            for (uint32_t i = 0u; i < active_hc; ++i) {
+                total_sq_flat += ds_math::u2f(
+                    *(const volatile uint32_t *)(DS_L1_SCRATCH_ADDR + kSqGatherOff + i * kSqPackBytes +
+                                                 (DS_MAX_ROWS + b) * 4u));
             }
             const float rsqrt_flat = ds_math::fast_rsqrt(total_sq_flat * (1.0f / 20480.0f) + 1.0e-20f);
 
             float mixes[24];
             for (uint32_t r = 0u; r < 24u; ++r) {
+                const uint32_t s = r >> 4;
+                const uint32_t c_idx = r & 15u;
                 float acc = 0.0f;
-                for (uint32_t part = 0u; part < 5u; ++part) {
-                    acc += ds_math::u2f(
-                        *(const volatile uint32_t *)(DS_L1_SCRATCH_ADDR + (r * 5u + part) * kTaskPackBytes + b * 4u));
+                for (uint32_t part = 0u; part < 20u; ++part) {
+                    acc += ds_math::u2f(*(const volatile uint32_t *)(DS_L1_SCRATCH_ADDR +
+                                                                     (s * 20u + part) * out_task_bytes +
+                                                                     (b * 16u + c_idx) * 4u));
                 }
                 mixes[r] = acc * rsqrt_flat;
             }
@@ -1296,8 +1217,8 @@ static inline uint32_t hc_kick_ncrisc_post_half(uint32_t s_base_addr, uint32_t s
 
             float sum_sq = 0.0f;
             for (uint32_t i = 0u; i < active_hc; ++i) {
-                sum_sq +=
-                    ds_math::u2f(*(const volatile uint32_t *)(DS_L1_SCRATCH_ADDR + i * kTaskPackBytes + (16u + b) * 4u));
+                sum_sq += ds_math::u2f(
+                    *(const volatile uint32_t *)(DS_L1_SCRATCH_ADDR + kSqGatherOff + i * kSqPackBytes + b * 4u));
             }
             const float inv_rms = ds_math::fast_rsqrt(sum_sq * (1.0f / float(DS_DIM)) + 1.0e-20f);
             auto *row_bc = bc + b * 28u;

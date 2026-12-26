@@ -726,12 +726,49 @@ int main(int argc, char **argv) {
                 // Seed non-zero Layer-0 attention weights & prior SWA KV ring [0..28] so Q, K, V, sinks, and O are non-trivial!
                 const DsLayerDesc &ld0 = plan.layers[0];
                 {
-                    // 1. hc_attn norm weights = 1.0f across all 8 DRAM channels (640 FP32/ch at offset 3*20480*4)
+                    // 1. hc_attn: non-zero fn[24, 20480] BF16 wfmt=2 (40x32 KiB) + norm_w=1.0 + scale/base!
                     std::vector<float> norm_w(640u, 1.0f);
                     constexpr uint32_t kFnChBytes = 3u * 20480u * 4u;
                     for (uint32_t ch = 0u; ch < 8u; ++ch) {
                         sess.write_dram(0u, ch, ld0.hc_attn_addr + kFnChBytes, norm_w.data(),
                                         norm_w.size() * sizeof(float));
+                        sess.write_dram(0u, ch, ld0.hc_ffn_addr + kFnChBytes, norm_w.data(),
+                                        norm_w.size() * sizeof(float));
+                    }
+                    {
+                        constexpr uint32_t kFnTaskBytes = 64u * 512u;
+                        std::vector<uint16_t> task_buf(64u * 256u);
+                        for (uint32_t s = 0u; s < 2u; ++s) {
+                            for (uint32_t p = 0u; p < 20u; ++p) {
+                                const uint32_t task = s * 20u + p;
+                                const uint32_t k_base = p * 1024u;
+                                for (uint32_t kt = 0u; kt < 64u; ++kt) {
+                                    const uint32_t d0 = k_base + (kt << 4);
+                                    for (uint32_t nn = 0u; nn < 16u; ++nn) {
+                                        const uint32_t gr = (s << 4) + nn;
+                                        uint16_t *row_d = task_buf.data() + (kt * 16u + nn) * 16u;
+                                        if (gr < 24u) {
+                                            for (uint32_t kk = 0u; kk < 16u; ++kk) {
+                                                const float v = 0.05f * std::sin(float((gr + 1u) * 29u + (d0 + kk + 1u) * 7u) * 0.011f);
+                                                row_d[kk] = ds_math::f32_to_bf16(v);
+                                            }
+                                        } else {
+                                            std::memset(row_d, 0, 16u * sizeof(uint16_t));
+                                        }
+                                    }
+                                }
+                                sess.write_dram(0u, task & 7u, ld0.hc_attn_addr + (task >> 3) * kFnTaskBytes,
+                                                task_buf.data(), kFnTaskBytes);
+                            }
+                        }
+                        float hc_meta[32]{};
+                        hc_meta[0] = 0.5f;
+                        hc_meta[1] = 0.5f;
+                        hc_meta[2] = 0.5f;
+                        for (uint32_t i = 0u; i < 24u; ++i) {
+                            hc_meta[3u + i] = 0.1f * std::cos(float(i + 1u));
+                        }
+                        sess.write_dram(0u, 0u, ld0.hc_attn_addr + kFnChBytes + 2560u, hc_meta, sizeof(hc_meta));
                     }
                     // 2. attn_meta: q_norm[1280]=1.0, kv_norm[512]=1.0, sinks[64]=non-zero
                     std::vector<float> attn_meta(1280u + 512u + 64u, 1.0f);
@@ -858,13 +895,128 @@ int main(int argc, char **argv) {
                                               : 0.0;
                 std::printf(
                     "[PASS:SIM] DS_OP_STEP_PREFILL_32 (m_rows=%u, NON-ZERO) FPU vs Scalar attn_core: "
-                    "O_all(%zu) pcc=%.6f max_diff=%.5f var=%.3e tok=%u/%u attn_core_cyc=%llu/%llu (%.2fx) total_cyc=%u/%u\n",
+                    "O_all(%zu) pcc=%.6f max_diff=%.5f var=%.3e tok=%u/%u hc_cyc=%llu attn_core_cyc=%llu/%llu (%.2fx) total_cyc=%u/%u\n",
                     kPfRows, fpu_o.size(), pcc, max_abs_diff, var_b / (n_el * n_el),
                     fpu_mb.argmax_token_id, sc_mb.argmax_token_id,
+                    (unsigned long long)fpu_prof.hc_cycles,
                     (unsigned long long)fpu_prof.attn_core_cycles, (unsigned long long)sc_prof.attn_core_cycles,
                     ac_speedup, fpu_mb.total_cycles, sc_mb.total_cycles);
                 if (var_b <= 1.0 || fpu_mb.argmax_token_id != sc_mb.argmax_token_id || pcc < 0.9995) {
                     throw std::runtime_error("SIM PREFILL_32 NON-ZERO FPU vs Scalar attn_core parity FAILED!");
+                }
+
+                // Stage-11B: Verify FPU wfmt=2 hc_fn + Sinkhorn against exact host FP32 reference!
+                {
+                    constexpr float kHcEps = 1.0e-6f;
+                    std::vector<float> fn_host(24u * 20480u);
+                    for (uint32_t gr = 0u; gr < 24u; ++gr) {
+                        for (uint32_t d = 0u; d < 20480u; ++d) {
+                            const float v = 0.05f * std::sin(float((gr + 1u) * 29u + (d + 1u) * 7u) * 0.011f);
+                            fn_host[size_t(gr) * 20480u + d] = ds_math::bf16_to_f32(ds_math::f32_to_bf16(v));
+                        }
+                    }
+                    float scale[3] = {0.5f, 0.5f, 0.5f};
+                    float base[24];
+                    for (uint32_t i = 0u; i < 24u; ++i) base[i] = 0.1f * std::cos(float(i + 1u));
+
+                    std::vector<uint16_t> dev_hnorm(size_t(kPfRows) * DS_DIM);
+                    for (uint32_t r = 0u; r < kPfRows; ++r) {
+                        sess.read_dram(0u, r & 7u,
+                                       plan.scratch_dram_addr + DS_PF32_HNORM_OFF + (r >> 3) * (DS_DIM * 2u),
+                                       dev_hnorm.data() + size_t(r) * DS_DIM, DS_DIM * sizeof(uint16_t));
+                    }
+                    double ha = 0.0, hb = 0.0, hab = 0.0, ha2 = 0.0, hb2 = 0.0;
+                    double hmax = 0.0;
+                    for (uint32_t r = 0u; r < kPfRows; ++r) {
+                        std::vector<float> x0(DS_DIM);
+                        double sq_flat = 0.0;
+                        for (uint32_t d = 0u; d < DS_DIM; ++d) {
+                            const float v = ds_math::bf16_to_f32(
+                                ds_math::f32_to_bf16(0.4f * std::sin(float((r + 1u) * 97u + d * 11u) * 0.013f)));
+                            x0[d] = v;
+                            sq_flat += 4.0 * double(v) * double(v);
+                        }
+                        const float rsqrt_flat = 1.0f / std::sqrt(float(sq_flat / 20480.0 + 1.0e-20));
+                        float mixes[24]{};
+                        for (uint32_t gr = 0u; gr < 24u; ++gr) {
+                            double acc = 0.0;
+                            for (uint32_t s = 0u; s < 4u; ++s) {
+                                const float *fn_s = fn_host.data() + size_t(gr) * 20480u + size_t(s) * DS_DIM;
+                                for (uint32_t d = 0u; d < DS_DIM; ++d) acc += double(fn_s[d]) * double(x0[d]);
+                            }
+                            mixes[gr] = float(acc) * rsqrt_flat;
+                        }
+                        float pre_a[4], comb[16];
+                        for (uint32_t i = 0u; i < 4u; ++i) {
+                            pre_a[i] = 1.0f / (1.0f + std::exp(-(mixes[i] * scale[0] + base[i]))) + kHcEps;
+                        }
+                        for (uint32_t i = 0u; i < 4u; ++i) {
+                            float mv[4], mx = -1.0e30f;
+                            for (uint32_t j = 0u; j < 4u; ++j) {
+                                mv[j] = mixes[8u + i * 4u + j] * scale[2] + base[8u + i * 4u + j];
+                                if (mv[j] > mx) mx = mv[j];
+                            }
+                            float esum = 0.0f;
+                            for (uint32_t j = 0u; j < 4u; ++j) {
+                                mv[j] = std::exp(mv[j] - mx);
+                                esum += mv[j];
+                            }
+                            for (uint32_t j = 0u; j < 4u; ++j) comb[i * 4u + j] = mv[j] / esum + kHcEps;
+                        }
+                        for (uint32_t j = 0u; j < 4u; ++j) {
+                            const float cs = comb[j] + comb[4u + j] + comb[8u + j] + comb[12u + j] + kHcEps;
+                            for (uint32_t i = 0u; i < 4u; ++i) comb[i * 4u + j] /= cs;
+                        }
+                        for (uint32_t it = 0u; it < 19u; ++it) {
+                            for (uint32_t i = 0u; i < 4u; ++i) {
+                                const float rs = comb[i * 4u] + comb[i * 4u + 1u] + comb[i * 4u + 2u] + comb[i * 4u + 3u] + kHcEps;
+                                for (uint32_t j = 0u; j < 4u; ++j) comb[i * 4u + j] /= rs;
+                            }
+                            for (uint32_t j = 0u; j < 4u; ++j) {
+                                const float cs = comb[j] + comb[4u + j] + comb[8u + j] + comb[12u + j] + kHcEps;
+                                for (uint32_t i = 0u; i < 4u; ++i) comb[i * 4u + j] /= cs;
+                            }
+                        }
+                        // After attn (wo_b=0 -> y_attn=0), stream s_out = sum_k comb[s_out*4 + k] * x0[d]
+                        float col_w[4]{};
+                        for (uint32_t s = 0u; s < 4u; ++s) {
+                            for (uint32_t k = 0u; k < 4u; ++k) col_w[s] += comb[s * 4u + k];
+                        }
+                        std::vector<float> hc_pre_ffn(DS_DIM);
+                        double sq_h = 0.0;
+                        for (uint32_t d = 0u; d < DS_DIM; ++d) {
+                            float v = 0.0f;
+                            for (uint32_t s = 0u; s < 4u; ++s) {
+                                const float xs = ds_math::bf16_to_f32(ds_math::f32_to_bf16(col_w[s] * x0[d]));
+                                v += pre_a[s] * xs;
+                            }
+                            const float vb = ds_math::bf16_to_f32(ds_math::f32_to_bf16(v));
+                            hc_pre_ffn[d] = vb;
+                            sq_h += double(vb) * double(vb);
+                        }
+                        const float inv_rms = 1.0f / std::sqrt(float(sq_h / double(DS_DIM) + 1.0e-20));
+                        for (uint32_t d = 0u; d < DS_DIM; ++d) {
+                            const double a = double(ds_math::bf16_to_f32(dev_hnorm[size_t(r) * DS_DIM + d]));
+                            const double b = double(hc_pre_ffn[d] * inv_rms);
+                            const double ad = std::abs(a - b);
+                            if (ad > hmax) hmax = ad;
+                            ha += a;
+                            hb += b;
+                            hab += a * b;
+                            ha2 += a * a;
+                            hb2 += b * b;
+                        }
+                    }
+                    const double nh = double(dev_hnorm.size());
+                    const double va = nh * ha2 - ha * ha;
+                    const double vb = nh * hb2 - hb * hb;
+                    const double hpcc = (va > 0.0 && vb > 0.0) ? ((nh * hab - ha * hb) / std::sqrt(va * vb)) : 0.0;
+                    std::printf("[PASS:SIM] Stage-11B Tensix FPU wfmt=2 hc_fn vs Host FP32 ref: "
+                                "h_norm(%zu) pcc=%.6f max_diff=%.5f\n",
+                                dev_hnorm.size(), hpcc, hmax);
+                    if (hpcc < 0.9995) {
+                        throw std::runtime_error("SIM Stage-11B FPU wfmt=2 hc_fn parity FAILED!");
+                    }
                 }
             }
 
@@ -1184,6 +1336,7 @@ int main(int argc, char **argv) {
             std::mutex mu;
             std::condition_variable cv;
             std::atomic<bool> cpu_busy{false};
+            std::atomic<bool> prefill_active{false};
             std::atomic<bool> stop{false};
             bool packing = false;
             uint64_t clear_gen = 0u;
@@ -1226,6 +1379,16 @@ int main(int argc, char **argv) {
             void set_cpu_busy(bool busy) noexcept {
                 cpu_busy.store(busy, std::memory_order_release);
                 if (!busy) {
+                    cv.notify_one();
+                }
+            }
+
+            void set_prefill_active(bool active) {
+                prefill_active.store(active, std::memory_order_release);
+                if (active) {
+                    std::unique_lock<std::mutex> lk(mu);
+                    cv.wait(lk, [&]() { return !packing; });
+                } else {
                     cv.notify_one();
                 }
             }
@@ -1307,11 +1470,14 @@ int main(int argc, char **argv) {
                         std::unique_lock<std::mutex> lk(mu);
                         cv.wait(lk, [&]() {
                             return stop.load(std::memory_order_acquire) ||
-                                   (!cpu_busy.load(std::memory_order_acquire) && req_count > 0u &&
+                                   (!cpu_busy.load(std::memory_order_acquire) &&
+                                    !prefill_active.load(std::memory_order_acquire) && req_count > 0u &&
                                     ready_count < kBgReadyCap);
                         });
                         if (stop.load(std::memory_order_acquire)) return;
-                        if (cpu_busy.load(std::memory_order_acquire) || req_count == 0u || ready_count >= kBgReadyCap) {
+                        if (cpu_busy.load(std::memory_order_acquire) ||
+                            prefill_active.load(std::memory_order_acquire) || req_count == 0u ||
+                            ready_count >= kBgReadyCap) {
                             continue;
                         }
                         key = req_ring[req_head];
@@ -1715,6 +1881,11 @@ int main(int argc, char **argv) {
         auto run_prefill_32_chunk = [&](const std::vector<uint32_t> &all_ids, uint32_t pos_base, uint32_t m_rows,
                                         bool do_lm, StepProfMs &pm, uint32_t &uniq_sum_out, uint64_t &hits_out,
                                         uint64_t &cpu_misses_out, CpuMissTiming &cpu_timing_out) -> uint32_t {
+            struct PrefillGuard {
+                BgPrepacker &p;
+                explicit PrefillGuard(BgPrepacker &pp) : p(pp) { p.set_prefill_active(true); }
+                ~PrefillGuard() { p.set_prefill_active(false); }
+            } pf_guard(prepacker);
             stage_engram_rows_pf32(sess, st, tables, plan, all_ids, pos_base, m_rows);
             const bool parallel = ds::ds_session_parallel_dram_safe(sess);
             for (uint32_t r = 0u; r < m_rows; ++r) {
@@ -1881,6 +2052,11 @@ int main(int argc, char **argv) {
         auto run_prefill_256_chunk = [&](const std::vector<uint32_t> &all_ids, uint32_t pos_base, uint32_t total_rows,
                                          bool do_lm, StepProfMs &pm, uint32_t &uniq_sum_out, uint64_t &hits_out,
                                          uint64_t &cpu_misses_out, CpuMissTiming &cpu_timing_out) -> uint32_t {
+            struct PrefillGuard {
+                BgPrepacker &p;
+                explicit PrefillGuard(BgPrepacker &pp) : p(pp) { p.set_prefill_active(true); }
+                ~PrefillGuard() { p.set_prefill_active(false); }
+            } pf_guard(prepacker);
             stage_engram_rows_pf256(sess, st, tables, plan, all_ids, pos_base, total_rows);
             const bool parallel = ds::ds_session_parallel_dram_safe(sess);
             std::vector<uint16_t> ch_emb[8];
