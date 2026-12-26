@@ -26,6 +26,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstddef>
@@ -402,6 +403,16 @@ int main(int argc, char **argv) {
         std::vector<std::vector<uint32_t>> core_coords(nchips);
         std::vector<std::vector<uint8_t>> per_chip_cfgs(nchips);
 
+        // Stage-5G: Allocate 256 KiB Host NOC-DMA buffer on Chip 0 (Device-to-Host PCIe push of h_norm + router slice)
+        TtQb2Session::HostDmaBuf host_dma = sess.alloc_host_dma_buf(0u, 262144u);
+        if (host_dma.ptr != nullptr) {
+            std::printf("[ds-stage5-spec] Host NOC-DMA buffer allocated: ptr=%p size=%u B noc_addr=0x%016llx pcie_noc0=0x%x\n",
+                        host_dma.ptr, host_dma.size,
+                        static_cast<unsigned long long>(host_dma.noc_addr), host_dma.pcie_noc0_coord);
+        } else if (sess.is_silicon()) {
+            std::printf("[ds-stage5-spec] WARNING: Host NOC-DMA buffer unavailable; falling back to read_l1\n");
+        }
+
         sess.hold_all_brisc();
         for (size_t r = 0; r < nchips; ++r) {
             const auto &g = sess.grid(r);
@@ -423,6 +434,11 @@ int main(int argc, char **argv) {
                 cfg.lead_coord = lead[r];
                 cfg.lead_noc1_coord = lead[r];
                 cfg.is_silicon = sess.is_silicon() ? 1u : 0u;
+                if (r == 0u && ti == 0u && host_dma.ptr != nullptr) {
+                    cfg.host_dma_pcie_noc0 = host_dma.pcie_noc0_coord;
+                    cfg.host_dma_noc_lo = uint32_t(host_dma.noc_addr & 0xFFFFFFFFull);
+                    cfg.host_dma_noc_hi = uint32_t(host_dma.noc_addr >> 32);
+                }
                 for (uint32_t ch = 0u; ch < 8u; ++ch) {
                     cfg.dram_noc0[ch] = TtQb2Session::dram_noc0_coord(ch, coord >> 6);
                     cfg.dram_noc1[ch] = TtQb2Session::dram_noc1_coord(ch);
@@ -639,7 +655,7 @@ int main(int argc, char **argv) {
         std::printf("[PASS] Preloaded %zu/%u hottest experts permanently pinned in GDDR6 in %.1f s (Stage-5E zero-eviction)\n",
                     n_preloaded, plan.expert_pool_num_slots, pre_sec);
 
-        // 5. Stage-5F: Release 476 GB safetensors page cache & pin top 7,500 cold experts in DDR5 hugepage arena!
+        // 5. Stage-5G: Release 476 GB safetensors page cache & pin ALL 9,622 cold experts in DDR5 hugepage arena!
         st.release_page_cache();
         {
             const auto ranked = ds::ds_rank_experts_by_use(expert_counts);
@@ -652,7 +668,7 @@ int main(int argc, char **argv) {
                 }
             }
             const auto t_pin0 = std::chrono::steady_clock::now();
-            if (!cpu_experts.pin_cold_experts_in_ram(cold_order, 7500u, 12u, &err)) {
+            if (!cpu_experts.pin_cold_experts_in_ram(cold_order, 9622u, 14u, &err)) {
                 throw std::runtime_error("pin_cold_experts_in_ram failed: " + err);
             }
             st.release_page_cache();
@@ -713,7 +729,12 @@ int main(int argc, char **argv) {
                     throw std::runtime_error("Timeout waiting for router_seq at pos=" + std::to_string(pos_dbg) +
                                              " layer=" + std::to_string(l));
                 }
-                sess.read_l1(0u, lead[0], DS_L1_STEP_MB_ADDR + kRtrOff, rtr_buf, sizeof(rtr_buf));
+                if (host_dma.ptr != nullptr) {
+                    std::atomic_thread_fence(std::memory_order_acquire);
+                    std::memcpy(rtr_buf, static_cast<const uint8_t *>(host_dma.ptr) + 0x10000u, sizeof(rtr_buf));
+                } else {
+                    sess.read_l1(0u, lead[0], DS_L1_STEP_MB_ADDR + kRtrOff, rtr_buf, sizeof(rtr_buf));
+                }
                 DsStepMailbox rtr_mb{};
                 std::memcpy(reinterpret_cast<uint8_t *>(&rtr_mb) + kRtrOff, rtr_buf, sizeof(rtr_buf));
                 const uint32_t n_uniq = rtr_mb.num_unique_experts;
@@ -767,8 +788,13 @@ int main(int argc, char **argv) {
                 // Compute cold misses on Zen-5 AVX-512 in parallel while the 4 chips run shared + hit MXFP4!
                 if (num_cold > 0u) {
                     const auto t_c0 = std::chrono::steady_clock::now();
-                    const uint32_t h_l1 = (m_rows > 1u) ? DS_L1_HNORM_UNTILED_SAVE : DS_L1_H_NORM_ADDR;
-                    sess.read_l1(0u, lead[0], h_l1, h_norm_cpu.data(), size_t(m_rows) * DS_DIM * sizeof(uint16_t));
+                    if (host_dma.ptr != nullptr) {
+                        std::atomic_thread_fence(std::memory_order_acquire);
+                        std::memcpy(h_norm_cpu.data(), host_dma.ptr, size_t(m_rows) * DS_DIM * sizeof(uint16_t));
+                    } else {
+                        const uint32_t h_l1 = (m_rows > 1u) ? DS_L1_HNORM_UNTILED_SAVE : DS_L1_H_NORM_ADDR;
+                        sess.read_l1(0u, lead[0], h_l1, h_norm_cpu.data(), size_t(m_rows) * DS_DIM * sizeof(uint16_t));
+                    }
                     const auto t_c1 = std::chrono::steady_clock::now();
                     cpu_experts.compute_layer(l, h_norm_cpu.data(), m_rows, cold_tasks, num_cold, cpu_out_f32.data());
                     const auto t_c2 = std::chrono::steady_clock::now();
@@ -1088,6 +1114,7 @@ int main(int argc, char **argv) {
             sess.write_l1_u32(r, lead[r], DS_L1_STEP_MB_ADDR, step_seq);
         }
         wait_done(sess, lead, 4u, step_seq, 1000);
+        sess.free_host_dma_buf(host_dma);
         sess.stop_erisc1();
         sess.close();
 

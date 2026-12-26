@@ -2044,6 +2044,7 @@ constexpr uint32_t kDspHNormUntiledSave = DS_L1_Y_ADDR + 0x1C000u; // 60 KiB sav
                 mb.num_unique_experts = rp->n_uniq;
                 mb.next_layer_hint_cnt = 0u;
                 FENCE();
+                push_router_host_dma(DS_L1_HNORM_UNTILED_SAVE, m_rows * DS_DIM * 2u);
                 mb.router_seq = rseq;
                 FENCE();
             }

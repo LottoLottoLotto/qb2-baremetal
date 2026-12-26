@@ -89,6 +89,17 @@ class TtQb2Session {
     void write_dram(size_t r, uint32_t ch, uint64_t offset, const void *data, size_t bytes);
     void read_dram(size_t r, uint32_t ch, uint64_t offset, void *data, size_t bytes);
 
+    // Host-side NOC-DMA buffer (Device-to-Host PCIe NOC0 writes directly into Host RAM).
+    // On libttsim.so returns empty HostDmaBuf{} (ptr == nullptr, noc_addr == 0).
+    struct HostDmaBuf {
+        void *ptr = nullptr;
+        uint64_t noc_addr = 0u;
+        uint32_t size = 0u;
+        uint32_t pcie_noc0_coord = 0u;
+    };
+    HostDmaBuf alloc_host_dma_buf(size_t r, uint32_t bytes);
+    void free_host_dma_buf(HostDmaBuf &buf);
+
     // Advance simulator clock (no-op on silicon).
     void sim_clock(uint32_t cycles);
 

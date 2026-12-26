@@ -2806,6 +2806,14 @@ struct TtQb2Session::Impl {
     Qb2EthRing ring{};
     std::vector<TtQb2ChipGrid> grids;
     std::array<uint32_t, 4> scratch_l1_coord{0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu};
+    struct TrackedHostDma {
+        void *ptr = nullptr;
+        uint32_t size = 0u;
+        uint32_t chip = 0u;
+        bool via_pin_pages = false;
+    };
+    std::vector<TrackedHostDma> host_dma_bufs;
+    std::array<uint8_t, 4> next_dma_buf_idx{0u, 0u, 0u, 0u};
 };
 
 TtQb2Session::TtQb2Session() : impl_(std::make_unique<Impl>()) {}
@@ -2907,6 +2915,22 @@ void TtQb2Session::close() {
         hold_all_brisc();
     } catch (...) {
     }
+    for (const auto &d : impl_->host_dma_bufs) {
+        if (d.ptr != nullptr && d.size > 0u) {
+            if (d.via_pin_pages && impl_->is_silicon && d.chip < impl_->runtime.chip_count) {
+                const int fd = impl_->runtime.devices[d.chip].fd;
+                if (fd >= 0) {
+                    tenstorrent_unpin_pages unpin{};
+                    unpin.in.virtual_address = uint64_t(uintptr_t(d.ptr));
+                    unpin.in.size = uint64_t(d.size);
+                    (void)ioctl(fd, TENSTORRENT_IOCTL_UNPIN_PAGES, &unpin);
+                }
+            }
+            munmap(d.ptr, d.size);
+        }
+    }
+    impl_->host_dma_bufs.clear();
+    impl_->next_dma_buf_idx.fill(0u);
     try {
         close_tt_firmware_runtime(impl_->runtime);
     } catch (...) {
@@ -3494,6 +3518,96 @@ void TtQb2Session::sim_clock(uint32_t cycles) {
     if (!impl_->is_silicon) {
         impl_->runtime.api.clock(cycles);
     }
+}
+
+TtQb2Session::HostDmaBuf TtQb2Session::alloc_host_dma_buf(size_t r, uint32_t bytes) {
+    if (!impl_ || !impl_->opened || !impl_->is_silicon || r >= impl_->grids.size() || bytes == 0u) {
+        return HostDmaBuf{};
+    }
+    const uint32_t chip = impl_->grids[r].chip_id;
+    if (chip >= impl_->runtime.chip_count) {
+        return HostDmaBuf{};
+    }
+    const int fd = impl_->runtime.devices[chip].fd;
+    if (fd < 0) {
+        return HostDmaBuf{};
+    }
+    const long ps = sysconf(_SC_PAGESIZE);
+    const uint32_t page_sz = (ps > 0) ? uint32_t(ps) : 4096u;
+    const uint32_t aligned = (bytes + page_sz - 1u) & ~(page_sz - 1u);
+
+    // Path 1: KMD TENSTORRENT_IOCTL_ALLOCATE_DMA_BUF with TENSTORRENT_ALLOCATE_DMA_BUF_NOC_DMA
+    {
+        tenstorrent_allocate_dma_buf req{};
+        req.in.requested_size = aligned;
+        req.in.buf_index = impl_->next_dma_buf_idx[chip];
+        req.in.flags = TENSTORRENT_ALLOCATE_DMA_BUF_NOC_DMA;
+        if (ioctl(fd, TENSTORRENT_IOCTL_ALLOCATE_DMA_BUF, &req) == 0 && req.out.noc_address != 0ull) {
+            const uint32_t map_size = (req.out.size >= aligned) ? req.out.size : aligned;
+            void *ptr = mmap(nullptr, map_size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, off_t(req.out.mapping_offset));
+            if (ptr != MAP_FAILED) {
+                std::memset(ptr, 0, map_size);
+                impl_->next_dma_buf_idx[chip] = uint8_t(impl_->next_dma_buf_idx[chip] + 1u);
+                impl_->host_dma_bufs.push_back({ptr, map_size, chip, false});
+                return HostDmaBuf{ptr, req.out.noc_address, map_size, pcie_tile_coord};
+            }
+        }
+    }
+
+    // Path 2 fallback: anonymous mmap + TENSTORRENT_IOCTL_PIN_PAGES with TENSTORRENT_PIN_PAGES_NOC_DMA
+    {
+        void *ptr = mmap(nullptr, aligned, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_POPULATE, -1, 0);
+        if (ptr == MAP_FAILED) {
+            return HostDmaBuf{};
+        }
+        std::memset(ptr, 0, aligned);
+        struct PinPagesExt {
+            tenstorrent_pin_pages_in in;
+            tenstorrent_pin_pages_out_extended out;
+        };
+        PinPagesExt pin{};
+        pin.in.output_size_bytes = uint32_t(sizeof(tenstorrent_pin_pages_out_extended));
+        pin.in.flags = TENSTORRENT_PIN_PAGES_NOC_DMA;
+        pin.in.virtual_address = uint64_t(uintptr_t(ptr));
+        pin.in.size = uint64_t(aligned);
+        if (ioctl(fd, TENSTORRENT_IOCTL_PIN_PAGES, &pin) == 0 && pin.out.noc_address != 0ull) {
+            impl_->host_dma_bufs.push_back({ptr, aligned, chip, true});
+            return HostDmaBuf{ptr, pin.out.noc_address, aligned, pcie_tile_coord};
+        }
+        munmap(ptr, aligned);
+    }
+
+    return HostDmaBuf{};
+}
+
+void TtQb2Session::free_host_dma_buf(HostDmaBuf &buf) {
+    if (buf.ptr == nullptr) {
+        buf = HostDmaBuf{};
+        return;
+    }
+    if (impl_) {
+        for (auto it = impl_->host_dma_bufs.begin(); it != impl_->host_dma_bufs.end(); ++it) {
+            if (it->ptr == buf.ptr) {
+                if (it->via_pin_pages && impl_->opened && impl_->is_silicon && it->chip < impl_->runtime.chip_count) {
+                    const int fd = impl_->runtime.devices[it->chip].fd;
+                    if (fd >= 0) {
+                        tenstorrent_unpin_pages unpin{};
+                        unpin.in.virtual_address = uint64_t(uintptr_t(it->ptr));
+                        unpin.in.size = uint64_t(it->size);
+                        (void)ioctl(fd, TENSTORRENT_IOCTL_UNPIN_PAGES, &unpin);
+                    }
+                }
+                munmap(it->ptr, it->size);
+                impl_->host_dma_bufs.erase(it);
+                buf = HostDmaBuf{};
+                return;
+            }
+        }
+    }
+    if (buf.size > 0u) {
+        munmap(buf.ptr, buf.size);
+    }
+    buf = HostDmaBuf{};
 }
 
 uint32_t TtQb2Session::dram_noc0_coord(uint32_t ch, uint32_t tile_y) {

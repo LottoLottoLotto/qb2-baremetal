@@ -257,6 +257,57 @@ static inline void noc0_read_chunked(uint32_t src_coord, uint32_t src_addr, uint
     }
 }
 
+// Stage-5G: 64-bit NOC0 Device-to-Host DMA write (non-posted, waits for kNoc0WrAck so Host RAM is visible on return).
+[[gnu::noinline, gnu::optimize("Os")]] static void noc0_write_sync_64(uint32_t dst_coord, uint32_t dst_addr_lo,
+                                                                       uint32_t dst_addr_hi, uint32_t src_l1,
+                                                                       uint32_t bytes) {
+    const uint32_t base = kNoc0 + 1u * NOC_CMD_BUF_OFFSET;
+    constexpr uint32_t kMaxChunk = 16384u;
+    g_noc0_active |= (1u << 9u);
+    uint32_t off = 0u;
+    while (off < bytes) {
+        const uint32_t rem = bytes - off;
+        const uint32_t c = (rem > kMaxChunk) ? kMaxChunk : rem;
+        const uint32_t lo = dst_addr_lo + off;
+        const uint32_t hi = dst_addr_hi + ((lo < dst_addr_lo) ? 1u : 0u);
+        while (PHYS_RD32(base + NOC_CMD_CTRL) != 0u) {
+        }
+        const uint32_t expected = PHYS_RD32(kNoc0WrAck) + 1u;
+        PHYS_WR32(base + NOC_TARG_ADDR_LO, src_l1 + off);
+        PHYS_WR32(base + NOC_TARG_ADDR_MID, 0u);
+        PHYS_WR32(base + NOC_TARG_ADDR_HI, g_my_noc0);
+        PHYS_WR32(base + NOC_RET_ADDR_LO, lo);
+        PHYS_WR32(base + NOC_RET_ADDR_MID, hi);
+        PHYS_WR32(base + NOC_RET_ADDR_HI, dst_coord);
+        PHYS_WR32(base + NOC_PACKET_TAG, 9u << 10);
+        PHYS_WR32(base + NOC_CTRL, 0x02u | 0x10u | 0x80u | (1u << 13));
+        PHYS_WR32(base + NOC_AT_LEN_BE, c);
+        PHYS_WR32(base + NOC_CMD_CTRL, 1u);
+        while (PHYS_RD32(base + NOC_CMD_CTRL) != 0u) {
+        }
+        while (PHYS_RD32(kNoc0WrAck) != expected) {
+        }
+        off += c;
+    }
+    noc_wait_id(kNoc0, 9u);
+    FENCE();
+}
+
+// Push h_norm (+0x00000) and router mailbox slice (+0x10000) to Host RAM on Chip 0 Lead Core 0 before ringing router_seq.
+[[gnu::noinline, gnu::optimize("Os")]] static void push_router_host_dma(uint32_t h_norm_l1, uint32_t h_norm_bytes) {
+    const volatile DsDecodeConfig &c = cfg_ro();
+    if (c.chip_rank != 0u || c.core_rank != 0u || c.host_dma_pcie_noc0 == 0u) {
+        return;
+    }
+    constexpr uint32_t kRtrOff = uint32_t(offsetof(DsStepMailbox, router_seq));
+    constexpr uint32_t kRtrEnd = uint32_t(offsetof(DsStepMailbox, _pad_rtr));
+    constexpr uint32_t kRtrBytes = ((kRtrEnd - kRtrOff) + 63u) & ~63u;
+    const uint32_t rtr_lo = c.host_dma_noc_lo + 0x10000u;
+    const uint32_t rtr_hi = c.host_dma_noc_hi + ((rtr_lo < c.host_dma_noc_lo) ? 1u : 0u);
+    noc0_write_sync_64(c.host_dma_pcie_noc0, c.host_dma_noc_lo, c.host_dma_noc_hi, h_norm_l1, h_norm_bytes);
+    noc0_write_sync_64(c.host_dma_pcie_noc0, rtr_lo, rtr_hi, DS_L1_STEP_MB_ADDR + kRtrOff, kRtrBytes);
+}
+
 static inline void noc0_write_async(uint32_t dst_coord, uint32_t dst_addr, uint32_t src_l1, uint32_t bytes,
                                     uint32_t id = 9u) {
     const uint32_t base = kNoc0 + 1u * NOC_CMD_BUF_OFFSET;
@@ -2368,6 +2419,7 @@ static inline uint32_t far_kv_half_ring_addr(uint32_t scratch_dram_addr, uint32_
                     mb.router_weights[0][k] = top_w[k];
                 }
                 FENCE();
+                push_router_host_dma(DS_L1_H_NORM_ADDR, DS_DIM * 2u);
                 mb.router_seq = rseq;
                 FENCE();
             }

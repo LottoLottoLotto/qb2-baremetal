@@ -228,6 +228,11 @@ struct alignas(16) DsDecodeConfig {
     uint32_t dspark_expert_pool_dram_addr;  // 384 resident DSpark MXFP4 expert slots
     uint32_t dspark_hidden_ring_dram_addr;  // 160-slot ring of [3, 5120] BF16 hidden states (L37..39)
 
+    // Stage-5G: Host NOC-DMA buffer (Chip 0 Lead Core 0 pushes h_norm + router slice over PCIe NOC0)
+    uint32_t host_dma_pcie_noc0;            // PCIe tile NOC0 coord (19 | (24 << 6)), 0 = disabled
+    uint32_t host_dma_noc_lo;               // low 32 bits of KMD host DMA noc_address
+    uint32_t host_dma_noc_hi;               // high 32 bits of KMD host DMA noc_address
+
     uint32_t grid_row;
     uint32_t grid_col;
     uint32_t grid_rows;
