@@ -223,6 +223,8 @@
 #define DS_WCMD_BFP8_MVMUL          4u // Proven 5-RISC lockstep BFP8 MVMUL (B=1, chunk_tiles=128 or 4)
 #define DS_WCMD_MXFP4_EXPAND        5u // 5-RISC 8,704 B MXFP4 page -> 16 x 1,088 B BFP8 4-face chunks
 #define DS_WCMD_ATTN_HALF           6u // Stage-6C: Dual-RISC (NCRISC) second half of MLA attention KV range
+#define DS_WCMD_HC_DOT_HALF         7u // Stage-10C: Dual-RISC (NCRISC) second half of Sinkhorn fn dot
+#define DS_WCMD_HC_POST_HALF        8u // Stage-10C: Dual-RISC (NCRISC) second half of Sinkhorn hc_post
 
 // Layer flags in DsLayerDesc::flags
 #define DS_LAYER_FLAG_HAS_FAR_SRC   (1u << 0) // Source layer (2, 8, 14, 20)
@@ -464,6 +466,41 @@ struct alignas(64) DsAttnHalfDesc {
     uint32_t _pad[7];
 };
 static_assert(sizeof(DsAttnHalfDesc) <= 256u, "DsAttnHalfDesc exceeds 256 B");
+
+// Descriptor for DS_WCMD_HC_DOT_HALF at DS_L1_HC4_DESC_ADDR (256 B, idle during hc dot).
+struct alignas(64) DsHcDotHalfDesc {
+    uint32_t fn_l1_addr;          // L1 address of fn_s[4096] FP32
+    uint32_t x_base_addr;         // L1 base address of x_streams starting at row `mid`
+    uint32_t row_stride_bytes;    // byte stride between consecutive rows (40960 decode, 8192 pf32)
+    uint32_t part;                // slice index 0..4 (decode) or 0 (pf32)
+    uint32_t n_rows;              // number of rows for NCRISC (m_rows - mid)
+    uint32_t do_sq;               // 1 if r == 0 (compute sqs_out too), else 0
+    uint32_t dots_out_l1_addr;    // L1 float* output for dots[0..n_rows-1]
+    uint32_t sqs_out_l1_addr;     // L1 float* output for sqs[0..n_rows-1]
+    uint32_t _pad[8];
+};
+static_assert(sizeof(DsHcDotHalfDesc) <= 256u, "DsHcDotHalfDesc exceeds 256 B");
+
+// Descriptor for DS_WCMD_HC_POST_HALF at DS_L1_HC4_DESC_ADDR (256 B, idle during hc_post).
+struct alignas(64) DsHcPostHalfDesc {
+    uint32_t s_base_addr;         // L1 base address of input stream 0 for NCRISC's first row
+    uint32_t s_row_stride;        // byte stride between consecutive rows in s_base_addr
+    uint32_t s_stream_stride;     // byte stride between consecutive streams (0..3) in s_base_addr
+    uint32_t out_base_addr;       // L1 base address of output stream 0 for NCRISC's first row
+    uint32_t out_row_stride;      // byte stride between consecutive rows in out_base_addr
+    uint32_t out_stream_stride;   // byte stride between consecutive streams (0..3) in out_base_addr
+    uint32_t y_base_addr;         // L1 base address of FP32 y tensor
+    uint32_t y_row_b_start;       // row index b of NCRISC's first row (for y_strip_major)
+    uint32_t y_m_rows;            // total m_rows (for y_strip_major)
+    uint32_t y_d0;                // starting dim d0 (decode) or 0 (pf32)
+    uint32_t y_row_stride_floats; // FP32 row stride when !y_strip_major (DS_DIM decode, hc_elems pf32)
+    uint32_t hc_elems;            // elements per core (64 on 120c, 640 on 8c)
+    uint32_t y_strip_major;       // 1 if y is strip-major, 0 if row-major
+    uint32_t n_rows;              // number of rows for NCRISC
+    uint32_t params_l1_addr;      // L1 float[n_rows][20] packed {post[4], comb[16]} per row
+    uint32_t _pad[1];
+};
+static_assert(sizeof(DsHcPostHalfDesc) <= 256u, "DsHcPostHalfDesc exceeds 256 B");
 
 // Descriptor for DS_WCMD_MXFP4_UNPACK_MATMUL at DS_L1_MXFP4_DESC_ADDR (256 B).
 struct alignas(64) DsMxfp4OpDesc {

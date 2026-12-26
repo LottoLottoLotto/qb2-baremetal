@@ -33,6 +33,14 @@ static inline volatile DsAttnHalfDesc &attn_half_desc() {
     return *(volatile DsAttnHalfDesc *)DS_L1_HC4_DESC_ADDR;
 }
 
+static inline volatile DsHcDotHalfDesc &hc_dot_half_desc() {
+    return *(volatile DsHcDotHalfDesc *)DS_L1_HC4_DESC_ADDR;
+}
+
+static inline volatile DsHcPostHalfDesc &hc_post_half_desc() {
+    return *(volatile DsHcPostHalfDesc *)DS_L1_HC4_DESC_ADDR;
+}
+
 static inline volatile DsMxfp4OpDesc &mx_desc() {
     return *(volatile DsMxfp4OpDesc *)DS_L1_MXFP4_DESC_ADDR;
 }
@@ -383,6 +391,186 @@ static inline void run_mxfp4_expand_ncrisc() {}
     part->lsum = lsum;
     part->valid = (nk > 0u) ? 1u : 0u;
     part->_pad = 0u;
+    FENCE();
+}
+
+// ============================================================================
+// Primitive 7 (NCRISC): Stage-10C Dual-RISC Sinkhorn fn Dot Second Half
+//   Bit-identical to BRISC dot_fn_slice_o2 / dot_fn_slice_multi_o2!
+// ============================================================================
+[[gnu::noinline, gnu::optimize("O2")]] static float dot_fn_slice_sq_nc_o2(const float *fn_s, const uint16_t *x_slice,
+                                                                          float &sq_out) {
+    const auto *x32 = (const uint32_t *)x_slice;
+    constexpr uint32_t kHiMask = 0xFFFF0000u;
+    float d0 = 0.0f;
+    float d1 = 0.0f;
+    float d2 = 0.0f;
+    float d3 = 0.0f;
+    float s0 = 0.0f;
+    float s1 = 0.0f;
+    float s2 = 0.0f;
+    float s3 = 0.0f;
+    for (uint32_t i = 0u; i < 4096u; i += 4u) {
+        const uint32_t p0 = x32[(i >> 1) + 0u];
+        const uint32_t p1 = x32[(i >> 1) + 1u];
+        const float x0 = ds_math::u2f(p0 << 16);
+        const float x1 = ds_math::u2f(p0 & kHiMask);
+        const float x2 = ds_math::u2f(p1 << 16);
+        const float x3 = ds_math::u2f(p1 & kHiMask);
+        d0 += fn_s[i + 0u] * x0;
+        d1 += fn_s[i + 1u] * x1;
+        d2 += fn_s[i + 2u] * x2;
+        d3 += fn_s[i + 3u] * x3;
+        s0 += x0 * x0;
+        s1 += x1 * x1;
+        s2 += x2 * x2;
+        s3 += x3 * x3;
+    }
+    sq_out = (s0 + s1) + (s2 + s3);
+    return (d0 + d1) + (d2 + d3);
+}
+
+[[gnu::noinline, gnu::optimize("O2,no-tree-loop-distribute-patterns")]] static void dot_fn_slice_multi_nc_o2(const float *fn_s, uint32_t x_base_addr,
+                                                                            uint32_t row_stride_bytes, uint32_t part,
+                                                                            uint32_t n_rows, float *dots_out,
+                                                                            float *sqs_out, bool do_sq) {
+    if (do_sq) {
+        for (uint32_t b = 0u; b < n_rows; ++b) {
+            const auto *xb = (const uint16_t *)(x_base_addr + b * row_stride_bytes) + part * 4096u;
+            float sq = 0.0f;
+            dots_out[b] = dot_fn_slice_sq_nc_o2(fn_s, xb, sq);
+            sqs_out[b] = sq;
+        }
+        return;
+    }
+    constexpr uint32_t kHiMask = 0xFFFF0000u;
+    for (uint32_t b0 = 0u; b0 < n_rows; b0 += 6u) {
+        const uint32_t nb = ((n_rows - b0) > 6u) ? 6u : (n_rows - b0);
+        const uint32_t base = x_base_addr + b0 * row_stride_bytes;
+        const uint32_t *x0 = (const uint32_t *)((const uint16_t *)(base + 0u * row_stride_bytes) + part * 4096u);
+        const uint32_t *x1 =
+            (nb > 1u) ? (const uint32_t *)((const uint16_t *)(base + 1u * row_stride_bytes) + part * 4096u) : x0;
+        const uint32_t *x2 =
+            (nb > 2u) ? (const uint32_t *)((const uint16_t *)(base + 2u * row_stride_bytes) + part * 4096u) : x0;
+        const uint32_t *x3 =
+            (nb > 3u) ? (const uint32_t *)((const uint16_t *)(base + 3u * row_stride_bytes) + part * 4096u) : x0;
+        const uint32_t *x4 =
+            (nb > 4u) ? (const uint32_t *)((const uint16_t *)(base + 4u * row_stride_bytes) + part * 4096u) : x0;
+        const uint32_t *x5 =
+            (nb > 5u) ? (const uint32_t *)((const uint16_t *)(base + 5u * row_stride_bytes) + part * 4096u) : x0;
+        float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f, d4 = 0.0f, d5 = 0.0f;
+        for (uint32_t i = 0u; i < 4096u; i += 2u) {
+            const uint32_t j = i >> 1;
+            const float f0 = fn_s[i + 0u];
+            const float f1 = fn_s[i + 1u];
+            const uint32_t p0 = x0[j];
+            const uint32_t p1 = x1[j];
+            const uint32_t p2 = x2[j];
+            const uint32_t p3 = x3[j];
+            const uint32_t p4 = x4[j];
+            const uint32_t p5 = x5[j];
+            d0 += f0 * ds_math::u2f(p0 << 16) + f1 * ds_math::u2f(p0 & kHiMask);
+            d1 += f0 * ds_math::u2f(p1 << 16) + f1 * ds_math::u2f(p1 & kHiMask);
+            d2 += f0 * ds_math::u2f(p2 << 16) + f1 * ds_math::u2f(p2 & kHiMask);
+            d3 += f0 * ds_math::u2f(p3 << 16) + f1 * ds_math::u2f(p3 & kHiMask);
+            d4 += f0 * ds_math::u2f(p4 << 16) + f1 * ds_math::u2f(p4 & kHiMask);
+            d5 += f0 * ds_math::u2f(p5 << 16) + f1 * ds_math::u2f(p5 & kHiMask);
+        }
+        const float res[6] = {d0, d1, d2, d3, d4, d5};
+        for (uint32_t b = 0u; b < nb; ++b) {
+            dots_out[b0 + b] = res[b];
+            sqs_out[b0 + b] = 0.0f;
+        }
+    }
+}
+
+[[gnu::noinline, gnu::optimize("Os")]] static void run_hc_dot_half_ncrisc() {
+    const volatile DsHcDotHalfDesc &hd = hc_dot_half_desc();
+    dot_fn_slice_multi_nc_o2((const float *)hd.fn_l1_addr, hd.x_base_addr, hd.row_stride_bytes, hd.part, hd.n_rows,
+                             (float *)hd.dots_out_l1_addr, (float *)hd.sqs_out_l1_addr, hd.do_sq != 0u);
+    FENCE();
+}
+
+// ============================================================================
+// Primitive 8 (NCRISC): Stage-10C Dual-RISC Sinkhorn hc_post Second Half
+//   Bit-identical to BRISC hc_post_row_o2!
+// ============================================================================
+[[gnu::noinline, gnu::optimize("O2")]] static void hc_post_row_nc_o2(
+    const uint16_t *s0, const uint16_t *s1, const uint16_t *s2, const uint16_t *s3, const float *y_base,
+    uint32_t y_row_b, uint32_t y_m_rows, uint32_t y_d0, uint32_t y_row_stride_floats, uint32_t row_idx,
+    uint32_t hc_elems, bool y_strip_major, const float *params_20, uint16_t *o0, uint16_t *o1, uint16_t *o2,
+    uint16_t *o3) {
+    const auto *w0 = (const uint32_t *)s0;
+    const auto *w1 = (const uint32_t *)s1;
+    const auto *w2 = (const uint32_t *)s2;
+    const auto *w3 = (const uint32_t *)s3;
+    auto *d0_32 = (uint32_t *)o0;
+    auto *d1_32 = (uint32_t *)o1;
+    auto *d2_32 = (uint32_t *)o2;
+    auto *d3_32 = (uint32_t *)o3;
+    constexpr uint32_t kHiMask = 0xFFFF0000u;
+    const float p0 = params_20[0], p1 = params_20[1], p2 = params_20[2], p3 = params_20[3];
+    const float *cb = params_20 + 4u;
+    const float c00 = cb[0], c04 = cb[4], c08 = cb[8], c12 = cb[12];
+    const float c01 = cb[1], c05 = cb[5], c09 = cb[9], c13 = cb[13];
+    const float c02 = cb[2], c06 = cb[6], c10 = cb[10], c14 = cb[14];
+    const float c03 = cb[3], c07 = cb[7], c11 = cb[11], c15 = cb[15];
+    const uint32_t n_strips = hc_elems >> 4;
+    const uint32_t s_base = y_d0 >> 4;
+    for (uint32_t st = 0u; st < n_strips; ++st) {
+        const float *y_st = y_strip_major ? (y_base + ((s_base + st) * y_m_rows + y_row_b) * 16u)
+                                          : (y_base + row_idx * y_row_stride_floats + y_d0 + st * 16u);
+        for (uint32_t k = 0u; k < 16u; k += 2u) {
+            const uint32_t j = (st << 3) + (k >> 1);
+            const uint32_t q0 = w0[j], q1 = w1[j], q2 = w2[j], q3 = w3[j];
+            const float r0a = ds_math::u2f(q0 << 16), r0b = ds_math::u2f(q0 & kHiMask);
+            const float r1a = ds_math::u2f(q1 << 16), r1b = ds_math::u2f(q1 & kHiMask);
+            const float r2a = ds_math::u2f(q2 << 16), r2b = ds_math::u2f(q2 & kHiMask);
+            const float r3a = ds_math::u2f(q3 << 16), r3b = ds_math::u2f(q3 & kHiMask);
+            const float yda = ds_math::bf16_to_f32(ds_math::f32_to_bf16(y_st[k + 0u]));
+            const float ydb = ds_math::bf16_to_f32(ds_math::f32_to_bf16(y_st[k + 1u]));
+            const uint32_t a0 = ds_math::f32_to_bf16(p0 * yda + c00 * r0a + c04 * r1a + c08 * r2a + c12 * r3a);
+            const uint32_t b0 = ds_math::f32_to_bf16(p0 * ydb + c00 * r0b + c04 * r1b + c08 * r2b + c12 * r3b);
+            const uint32_t a1 = ds_math::f32_to_bf16(p1 * yda + c01 * r0a + c05 * r1a + c09 * r2a + c13 * r3a);
+            const uint32_t b1 = ds_math::f32_to_bf16(p1 * ydb + c01 * r0b + c05 * r1b + c09 * r2b + c13 * r3b);
+            const uint32_t a2 = ds_math::f32_to_bf16(p2 * yda + c02 * r0a + c06 * r1a + c10 * r2a + c14 * r3a);
+            const uint32_t b2 = ds_math::f32_to_bf16(p2 * ydb + c02 * r0b + c06 * r1b + c10 * r2b + c14 * r3b);
+            const uint32_t a3 = ds_math::f32_to_bf16(p3 * yda + c03 * r0a + c07 * r1a + c11 * r2a + c15 * r3a);
+            const uint32_t b3 = ds_math::f32_to_bf16(p3 * ydb + c03 * r0b + c07 * r1b + c11 * r2b + c15 * r3b);
+            d0_32[j] = a0 | (b0 << 16);
+            d1_32[j] = a1 | (b1 << 16);
+            d2_32[j] = a2 | (b2 << 16);
+            d3_32[j] = a3 | (b3 << 16);
+        }
+    }
+}
+
+[[gnu::noinline, gnu::optimize("Os")]] static void run_hc_post_half_ncrisc() {
+    const volatile DsHcPostHalfDesc &pd = hc_post_half_desc();
+    const uint32_t s_base = pd.s_base_addr;
+    const uint32_t s_rstr = pd.s_row_stride;
+    const uint32_t s_sstr = pd.s_stream_stride;
+    const uint32_t o_base = pd.out_base_addr;
+    const uint32_t o_rstr = pd.out_row_stride;
+    const uint32_t o_sstr = pd.out_stream_stride;
+    const auto *y_base = (const float *)pd.y_base_addr;
+    const uint32_t y_b0 = pd.y_row_b_start;
+    const uint32_t y_mr = pd.y_m_rows;
+    const uint32_t y_d0 = pd.y_d0;
+    const uint32_t y_rstr = pd.y_row_stride_floats;
+    const uint32_t hc_elems = pd.hc_elems;
+    const bool y_sm = (pd.y_strip_major != 0u);
+    const uint32_t n_rows = pd.n_rows;
+    const auto *params = (const float *)pd.params_l1_addr;
+    for (uint32_t i = 0u; i < n_rows; ++i) {
+        const uint32_t sr = s_base + i * s_rstr;
+        const uint32_t orow = o_base + i * o_rstr;
+        hc_post_row_nc_o2((const uint16_t *)(sr + 0u * s_sstr), (const uint16_t *)(sr + 1u * s_sstr),
+                          (const uint16_t *)(sr + 2u * s_sstr), (const uint16_t *)(sr + 3u * s_sstr), y_base,
+                          y_b0 + i, y_mr, y_d0, y_rstr, i, hc_elems, y_sm, params + i * 20u,
+                          (uint16_t *)(orow + 0u * o_sstr), (uint16_t *)(orow + 1u * o_sstr),
+                          (uint16_t *)(orow + 2u * o_sstr), (uint16_t *)(orow + 3u * o_sstr));
+    }
     FENCE();
 }
 
@@ -1129,6 +1317,14 @@ extern "C" [[gnu::optimize("Os")]] void worker_5r_main() {
         } else if (m.cmd == DS_WCMD_ATTN_HALF) {
 #if DS_WORKER_RISC == DS_RISC_NCRISC
             run_attn_half_ncrisc();
+#endif
+        } else if (m.cmd == DS_WCMD_HC_DOT_HALF) {
+#if DS_WORKER_RISC == DS_RISC_NCRISC
+            run_hc_dot_half_ncrisc();
+#endif
+        } else if (m.cmd == DS_WCMD_HC_POST_HALF) {
+#if DS_WORKER_RISC == DS_RISC_NCRISC
+            run_hc_post_half_ncrisc();
 #endif
         }
         FENCE();

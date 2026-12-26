@@ -227,6 +227,60 @@ static inline void attn_wait_ncrisc_half(uint32_t seq) {
     FENCE();
 }
 
+static inline uint32_t hc_kick_ncrisc_dot_half(uint32_t fn_l1_addr, uint32_t x_base_addr, uint32_t row_stride_bytes,
+                                               uint32_t part, uint32_t n_rows, bool do_sq, uint32_t dots_out_l1_addr,
+                                               uint32_t sqs_out_l1_addr) {
+    volatile DsHcDotHalfDesc &hd = *(volatile DsHcDotHalfDesc *)DS_L1_HC4_DESC_ADDR;
+    hd.fn_l1_addr = fn_l1_addr;
+    hd.x_base_addr = x_base_addr;
+    hd.row_stride_bytes = row_stride_bytes;
+    hd.part = part;
+    hd.n_rows = n_rows;
+    hd.do_sq = do_sq ? 1u : 0u;
+    hd.dots_out_l1_addr = dots_out_l1_addr;
+    hd.sqs_out_l1_addr = sqs_out_l1_addr;
+    FENCE();
+    volatile DsWorkerMailbox &m = wmb();
+    const uint32_t seq = ++g_worker_seq;
+    m.cmd = DS_WCMD_HC_DOT_HALF;
+    FENCE();
+    m.go = seq;
+    FENCE();
+    return seq;
+}
+
+static inline uint32_t hc_kick_ncrisc_post_half(uint32_t s_base_addr, uint32_t s_row_stride, uint32_t s_stream_stride,
+                                                uint32_t out_base_addr, uint32_t out_row_stride,
+                                                uint32_t out_stream_stride, uint32_t y_base_addr,
+                                                uint32_t y_row_b_start, uint32_t y_m_rows, uint32_t y_d0,
+                                                uint32_t y_row_stride_floats, uint32_t hc_elems, bool y_strip_major,
+                                                uint32_t n_rows, uint32_t params_l1_addr) {
+    volatile DsHcPostHalfDesc &pd = *(volatile DsHcPostHalfDesc *)DS_L1_HC4_DESC_ADDR;
+    pd.s_base_addr = s_base_addr;
+    pd.s_row_stride = s_row_stride;
+    pd.s_stream_stride = s_stream_stride;
+    pd.out_base_addr = out_base_addr;
+    pd.out_row_stride = out_row_stride;
+    pd.out_stream_stride = out_stream_stride;
+    pd.y_base_addr = y_base_addr;
+    pd.y_row_b_start = y_row_b_start;
+    pd.y_m_rows = y_m_rows;
+    pd.y_d0 = y_d0;
+    pd.y_row_stride_floats = y_row_stride_floats;
+    pd.hc_elems = hc_elems;
+    pd.y_strip_major = y_strip_major ? 1u : 0u;
+    pd.n_rows = n_rows;
+    pd.params_l1_addr = params_l1_addr;
+    FENCE();
+    volatile DsWorkerMailbox &m = wmb();
+    const uint32_t seq = ++g_worker_seq;
+    m.cmd = DS_WCMD_HC_POST_HALF;
+    FENCE();
+    m.go = seq;
+    FENCE();
+    return seq;
+}
+
 [[gnu::noinline, gnu::optimize("O2")]] static void attn_head_compute_o2(float *qh, const uint8_t *kv_swa_base,
                                                                          uint32_t n_swa, const uint8_t *kv_far_base,
                                                                          uint32_t n_far, float sink, const float *cs64,
@@ -1138,12 +1192,29 @@ static inline void attn_wait_ncrisc_half(uint32_t seq) {
         const auto *fn_s = (const float *)DS_L1_MXFP4_EXP_ADDR;
         float dots[DS_MAX_ROWS]{};
         float sqs[DS_MAX_ROWS]{};
-        dot_fn_slice_multi_o2(fn_s, DS_L1_Y_ADDR, kStreamRowBytes, part, m_rows, dots, sqs, r == 0u);
         auto *pack = (volatile uint32_t *)DS_L1_SCALAR_ADDR;
-        for (uint32_t b = 0u; b < m_rows; ++b) {
-            pack[b] = ds_math::f2u(dots[b]);
-            pack[8u + b] = ds_math::f2u(sqs[b]);
-            pack[16u + b] = (task == rank && rank < active_hc) ? ds_math::f2u(hc_sq[b]) : 0u;
+        if (m_rows >= 2u) {
+            // Stage-10C: Dual-RISC parallel fn dot! BRISC computes [0, mid), NCRISC computes [mid, m_rows).
+            const uint32_t mid = m_rows >> 1;
+            const uint32_t seq = hc_kick_ncrisc_dot_half(
+                DS_L1_MXFP4_EXP_ADDR, DS_L1_Y_ADDR + mid * kStreamRowBytes, kStreamRowBytes, part, m_rows - mid,
+                r == 0u, DS_L1_SCALAR_ADDR + mid * 4u, DS_L1_SCALAR_ADDR + (8u + mid) * 4u);
+            dot_fn_slice_multi_o2(fn_s, DS_L1_Y_ADDR, kStreamRowBytes, part, mid, dots, sqs, r == 0u);
+            for (uint32_t b = 0u; b < mid; ++b) {
+                pack[b] = ds_math::f2u(dots[b]);
+                pack[8u + b] = ds_math::f2u(sqs[b]);
+            }
+            for (uint32_t b = 0u; b < m_rows; ++b) {
+                pack[16u + b] = (task == rank && rank < active_hc) ? ds_math::f2u(hc_sq[b]) : 0u;
+            }
+            attn_wait_ncrisc_half(seq);
+        } else {
+            dot_fn_slice_multi_o2(fn_s, DS_L1_Y_ADDR, kStreamRowBytes, part, m_rows, dots, sqs, r == 0u);
+            for (uint32_t b = 0u; b < m_rows; ++b) {
+                pack[b] = ds_math::f2u(dots[b]);
+                pack[8u + b] = ds_math::f2u(sqs[b]);
+                pack[16u + b] = (task == rank && rank < active_hc) ? ds_math::f2u(hc_sq[b]) : 0u;
+            }
         }
         FENCE();
         const uint32_t dst_lead = DS_L1_SCRATCH_ADDR + task * kTaskPackBytes;
@@ -1315,34 +1386,109 @@ static inline void attn_wait_ncrisc_half(uint32_t seq) {
         const uint32_t d0 = rank * hc_elems;
         const uint32_t slice_bytes = hc_elems * 2u;
         const auto *y_base = (const float *)y_lead_f32_l1;
-        for (uint32_t b = 0u; b < m_rows; ++b) {
-            const uint32_t xbase = DS_L1_Y_ADDR + b * kStreamRowBytes;
-            const auto *s0 = (const uint16_t *)(xbase + 0u * DS_DIM * 2u) + d0;
-            const auto *s1 = (const uint16_t *)(xbase + 1u * DS_DIM * 2u) + d0;
-            const auto *s2 = (const uint16_t *)(xbase + 2u * DS_DIM * 2u) + d0;
-            const auto *s3 = (const uint16_t *)(xbase + 3u * DS_DIM * 2u) + d0;
-            auto *o0_stg = (uint16_t *)(DS_L1_X_ACT_ADDR + 0u * 1280u);
-            auto *o1_stg = (uint16_t *)(DS_L1_X_ACT_ADDR + 1u * 1280u);
-            auto *o2_stg = (uint16_t *)(DS_L1_X_ACT_ADDR + 2u * 1280u);
-            auto *o3_stg = (uint16_t *)(DS_L1_X_ACT_ADDR + 3u * 1280u);
-            hc_post_row_o2(s0, s1, s2, s3, y_base, b, m_rows, d0, hc_elems, y_strip_major, post[b], comb[b], o0_stg,
-                           o1_stg, o2_stg, o3_stg);
-            FENCE();
+        if (m_rows >= 2u) {
+            // Stage-10C: Dual-RISC parallel hc_post! BRISC runs [0, mid) + writeback while NCRISC runs [mid, m_rows).
+            const uint32_t mid = m_rows >> 1;
+            const uint32_t n_nc = m_rows - mid;
+            auto *nc_params = (float *)DS_L1_SCALAR_ADDR;
+            for (uint32_t i = 0u; i < n_nc; ++i) {
+                const uint32_t b = mid + i;
+                for (uint32_t k = 0u; k < 4u; ++k) nc_params[i * 20u + k] = post[b][k];
+                for (uint32_t k = 0u; k < 16u; ++k) nc_params[i * 20u + 4u + k] = comb[b][k];
+            }
+            const uint32_t nc_out_row_stride = 4u * slice_bytes;
+            const uint32_t seq = hc_kick_ncrisc_post_half(
+                DS_L1_Y_ADDR + mid * kStreamRowBytes + d0 * 2u, kStreamRowBytes, DS_DIM * 2u,
+                DS_L1_MXFP4_EXP_ADDR, nc_out_row_stride, slice_bytes,
+                y_strip_major ? y_lead_f32_l1 : (y_lead_f32_l1 + mid * DS_DIM * 4u),
+                mid, m_rows, d0, DS_DIM, hc_elems, y_strip_major, n_nc, DS_L1_SCALAR_ADDR);
+
+            for (uint32_t b = 0u; b < mid; ++b) {
+                const uint32_t xbase = DS_L1_Y_ADDR + b * kStreamRowBytes;
+                const auto *s0 = (const uint16_t *)(xbase + 0u * DS_DIM * 2u) + d0;
+                const auto *s1 = (const uint16_t *)(xbase + 1u * DS_DIM * 2u) + d0;
+                const auto *s2 = (const uint16_t *)(xbase + 2u * DS_DIM * 2u) + d0;
+                const auto *s3 = (const uint16_t *)(xbase + 3u * DS_DIM * 2u) + d0;
+                auto *o0_stg = (uint16_t *)(DS_L1_X_ACT_ADDR + 0u * 1280u);
+                auto *o1_stg = (uint16_t *)(DS_L1_X_ACT_ADDR + 1u * 1280u);
+                auto *o2_stg = (uint16_t *)(DS_L1_X_ACT_ADDR + 2u * 1280u);
+                auto *o3_stg = (uint16_t *)(DS_L1_X_ACT_ADDR + 3u * 1280u);
+                hc_post_row_o2(s0, s1, s2, s3, y_base, b, m_rows, d0, hc_elems, y_strip_major, post[b], comb[b],
+                               o0_stg, o1_stg, o2_stg, o3_stg);
+                FENCE();
+                if (rank == 0u) {
+                    for (uint32_t s = 0u; s < 4u; ++s) {
+                        const uint32_t src_l1 = DS_L1_X_ACT_ADDR + s * 1280u;
+                        const uint32_t dst_lead = DS_L1_Y_ADDR + b * kStreamRowBytes + s * DS_DIM * 2u + d0 * 2u;
+                        memcpy((void *)dst_lead, (const void *)src_l1, slice_bytes);
+                    }
+                } else {
+                    uint32_t wr_issued = PHYS_RD32(kNoc0WrAck);
+                    for (uint32_t s = 0u; s < 4u; ++s) {
+                        const uint32_t src_l1 = DS_L1_X_ACT_ADDR + s * 1280u;
+                        const uint32_t dst_lead = DS_L1_Y_ADDR + b * kStreamRowBytes + s * DS_DIM * 2u + d0 * 2u;
+                        noc0_write_async(c.lead_coord, dst_lead, src_l1, slice_bytes, 9u);
+                        ++wr_issued;
+                    }
+                    noc0_wait_wr_ack(wr_issued, 9u);
+                }
+            }
+
+            attn_wait_ncrisc_half(seq);
             if (rank == 0u) {
-                for (uint32_t s = 0u; s < 4u; ++s) {
-                    const uint32_t src_l1 = DS_L1_X_ACT_ADDR + s * 1280u;
-                    const uint32_t dst_lead = DS_L1_Y_ADDR + b * kStreamRowBytes + s * DS_DIM * 2u + d0 * 2u;
-                    memcpy((void *)dst_lead, (const void *)src_l1, slice_bytes);
+                for (uint32_t i = 0u; i < n_nc; ++i) {
+                    const uint32_t b = mid + i;
+                    for (uint32_t s = 0u; s < 4u; ++s) {
+                        const uint32_t src_l1 = DS_L1_MXFP4_EXP_ADDR + i * nc_out_row_stride + s * slice_bytes;
+                        const uint32_t dst_lead = DS_L1_Y_ADDR + b * kStreamRowBytes + s * DS_DIM * 2u + d0 * 2u;
+                        memcpy((void *)dst_lead, (const void *)src_l1, slice_bytes);
+                    }
                 }
             } else {
                 uint32_t wr_issued = PHYS_RD32(kNoc0WrAck);
-                for (uint32_t s = 0u; s < 4u; ++s) {
-                    const uint32_t src_l1 = DS_L1_X_ACT_ADDR + s * 1280u;
-                    const uint32_t dst_lead = DS_L1_Y_ADDR + b * kStreamRowBytes + s * DS_DIM * 2u + d0 * 2u;
-                    noc0_write_async(c.lead_coord, dst_lead, src_l1, slice_bytes, 9u);
-                    ++wr_issued;
+                for (uint32_t i = 0u; i < n_nc; ++i) {
+                    const uint32_t b = mid + i;
+                    for (uint32_t s = 0u; s < 4u; ++s) {
+                        while ((int32_t)(wr_issued - PHYS_RD32(kNoc0WrAck)) >= 8) {
+                        }
+                        const uint32_t src_l1 = DS_L1_MXFP4_EXP_ADDR + i * nc_out_row_stride + s * slice_bytes;
+                        const uint32_t dst_lead = DS_L1_Y_ADDR + b * kStreamRowBytes + s * DS_DIM * 2u + d0 * 2u;
+                        noc0_write_async(c.lead_coord, dst_lead, src_l1, slice_bytes, 9u);
+                        ++wr_issued;
+                    }
                 }
                 noc0_wait_wr_ack(wr_issued, 9u);
+            }
+        } else {
+            for (uint32_t b = 0u; b < m_rows; ++b) {
+                const uint32_t xbase = DS_L1_Y_ADDR + b * kStreamRowBytes;
+                const auto *s0 = (const uint16_t *)(xbase + 0u * DS_DIM * 2u) + d0;
+                const auto *s1 = (const uint16_t *)(xbase + 1u * DS_DIM * 2u) + d0;
+                const auto *s2 = (const uint16_t *)(xbase + 2u * DS_DIM * 2u) + d0;
+                const auto *s3 = (const uint16_t *)(xbase + 3u * DS_DIM * 2u) + d0;
+                auto *o0_stg = (uint16_t *)(DS_L1_X_ACT_ADDR + 0u * 1280u);
+                auto *o1_stg = (uint16_t *)(DS_L1_X_ACT_ADDR + 1u * 1280u);
+                auto *o2_stg = (uint16_t *)(DS_L1_X_ACT_ADDR + 2u * 1280u);
+                auto *o3_stg = (uint16_t *)(DS_L1_X_ACT_ADDR + 3u * 1280u);
+                hc_post_row_o2(s0, s1, s2, s3, y_base, b, m_rows, d0, hc_elems, y_strip_major, post[b], comb[b],
+                               o0_stg, o1_stg, o2_stg, o3_stg);
+                FENCE();
+                if (rank == 0u) {
+                    for (uint32_t s = 0u; s < 4u; ++s) {
+                        const uint32_t src_l1 = DS_L1_X_ACT_ADDR + s * 1280u;
+                        const uint32_t dst_lead = DS_L1_Y_ADDR + b * kStreamRowBytes + s * DS_DIM * 2u + d0 * 2u;
+                        memcpy((void *)dst_lead, (const void *)src_l1, slice_bytes);
+                    }
+                } else {
+                    uint32_t wr_issued = PHYS_RD32(kNoc0WrAck);
+                    for (uint32_t s = 0u; s < 4u; ++s) {
+                        const uint32_t src_l1 = DS_L1_X_ACT_ADDR + s * 1280u;
+                        const uint32_t dst_lead = DS_L1_Y_ADDR + b * kStreamRowBytes + s * DS_DIM * 2u + d0 * 2u;
+                        noc0_write_async(c.lead_coord, dst_lead, src_l1, slice_bytes, 9u);
+                        ++wr_issued;
+                    }
+                    noc0_wait_wr_ack(wr_issued, 9u);
+                }
             }
         }
     }
