@@ -2255,7 +2255,7 @@ int main(int argc, char **argv) {
 
                 DsPf256SlotsIn sin{};
                 const uint32_t dyn_slots = store.card_slots() - store.fixed_count();
-                const bool use_pcie_stream = (total_rows >= 512u) && (dyn_slots >= n_uniq);
+                const bool use_pcie_stream = (total_rows >= 4096u) && (dyn_slots >= n_uniq);
                 std::vector<ColdExpertStreamer::MissItem> stream_misses;
                 if (use_pcie_stream) {
                     stream_misses.reserve(n_uniq);
