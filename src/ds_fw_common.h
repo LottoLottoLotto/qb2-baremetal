@@ -238,6 +238,9 @@
 #define DS_LAYER_FLAG_HAS_ENGRAM    (1u << 3) // Engram residual injection (layers 1, 14)
 #define DS_LAYER_FLAG_DSPARK        (1u << 4) // DSpark drafter layer (mtp.0..2)
 
+// Step / Prefill flags in DsStepMailbox::flags
+#define DS_PF_FLAG_FAST_TOPK4       (1u << 4) // Cold prefill fast mode: select top-4 routed experts (renormalized)
+
 // ============================================================================
 // Shared Host/Device ABI Structs
 // ============================================================================

@@ -491,6 +491,7 @@ int main(int argc, char **argv) {
     float conf_thresh = 0.50f;
     bool fixed_depth = false;
     bool use_ngram = true;
+    uint32_t default_pf_flags = 0u;
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--sim") == 0 && i + 1 < argc) sim_path = argv[++i];
         else if (std::strcmp(argv[i], "--max-gen") == 0 && i + 1 < argc) max_gen = uint32_t(std::strtoul(argv[++i], nullptr, 10));
@@ -498,6 +499,11 @@ int main(int argc, char **argv) {
         else if (std::strcmp(argv[i], "--conf-thresh") == 0 && i + 1 < argc) conf_thresh = std::strtof(argv[++i], nullptr);
         else if (std::strcmp(argv[i], "--fixed-depth") == 0) fixed_depth = true;
         else if (std::strcmp(argv[i], "--no-ngram") == 0) use_ngram = false;
+        else if (std::strcmp(argv[i], "--prefill-mode") == 0 && i + 1 < argc) {
+            const char *pm = argv[++i];
+            if (std::strcmp(pm, "fast") == 0) default_pf_flags |= DS_PF_FLAG_FAST_TOPK4;
+            else if (std::strcmp(pm, "exact") == 0) default_pf_flags &= ~DS_PF_FLAG_FAST_TOPK4;
+        }
     }
 
     try {
@@ -1238,7 +1244,7 @@ int main(int argc, char **argv) {
                     cmd_da.m_rows = kSubRows;
                     cmd_da.start_pos = 0u;
                     cmd_da.max_layers = 1u;
-                    cmd_da.flags = 1u | 8u; // run_lm_head + force use_dram_acc
+                    cmd_da.flags = 1u | 8u | DS_PF_FLAG_FAST_TOPK4; // run_lm_head + force use_dram_acc + fast top_k=4
                     sess.write_l1(0, lead[0], DS_L1_STEP_MB_ADDR + 8u, reinterpret_cast<const uint8_t *>(&cmd_da) + 8u,
                                   56u);
                     sess.write_l1_u32(0, lead[0], DS_L1_STEP_MB_ADDR, step_seq);
@@ -1249,6 +1255,17 @@ int main(int argc, char **argv) {
                     }
                     DsPf256RouterOut rout_da{};
                     sess.read_dram(0u, 0u, plan.scratch_dram_addr + DS_PF256_EXCHANGE_OFF, &rout_da, sizeof(rout_da));
+                    for (uint32_t r = 0u; r < kSubRows; ++r) {
+                        if (rout_da.router_picks[r][4] != 0xFFFFu || rout_da.router_picks[r][5] != 0xFFFFu ||
+                            rout_da.router_weights[r][4] != 0.0f || rout_da.router_weights[r][5] != 0.0f) {
+                            throw std::runtime_error("SIM DS_PF_FLAG_FAST_TOPK4 did not zero slots 4..5!");
+                        }
+                        const float wsum4 = rout_da.router_weights[r][0] + rout_da.router_weights[r][1] +
+                                            rout_da.router_weights[r][2] + rout_da.router_weights[r][3];
+                        if (std::fabs(wsum4 - 1.5f) > 1.0e-3f) {
+                            throw std::runtime_error("SIM DS_PF_FLAG_FAST_TOPK4 weights did not renormalize to 1.5!");
+                        }
+                    }
                     DsPf256SlotsIn sin_da{};
                     for (uint32_t u = 0u; u < rout_da.num_unique_experts; ++u) {
                         const uint16_t eid = rout_da.unique_experts[u];
@@ -2440,7 +2457,8 @@ int main(int argc, char **argv) {
 
         auto run_prefill_32_chunk = [&](const std::vector<uint32_t> &all_ids, uint32_t pos_base, uint32_t m_rows,
                                         bool do_lm, StepProfMs &pm, uint32_t &uniq_sum_out, uint64_t &hits_out,
-                                        uint64_t &cpu_misses_out, CpuMissTiming &cpu_timing_out) -> uint32_t {
+                                        uint64_t &cpu_misses_out, CpuMissTiming &cpu_timing_out,
+                                        uint32_t extra_pf_flags = 0u) -> uint32_t {
             struct PrefillGuard {
                 BgPrepacker &p;
                 explicit PrefillGuard(BgPrepacker &pp) : p(pp) { p.set_prefill_active(true); }
@@ -2467,7 +2485,7 @@ int main(int argc, char **argv) {
             cmd.m_rows = m_rows;
             cmd.start_pos = pos_base;
             cmd.max_layers = DS_NUM_LAYERS;
-            cmd.flags = do_lm ? 1u : 0u;
+            cmd.flags = (do_lm ? 1u : 0u) | extra_pf_flags;
             for (size_t chp = 0; chp < 4; ++chp) {
                 sess.write_l1(chp, lead[chp], DS_L1_STEP_MB_ADDR + 8u, reinterpret_cast<const uint8_t *>(&cmd) + 8u, 56u);
                 sess.write_l1_u32(chp, lead[chp], DS_L1_STEP_MB_ADDR, step_seq);
@@ -2527,7 +2545,7 @@ int main(int argc, char **argv) {
 
                 DsPf256SlotsIn sin{};
                 const uint32_t dyn_slots = store.card_slots() - store.fixed_count();
-                const bool use_pcie_pull = pcie_pull_ready && (total_rows >= 1024u) && (dyn_slots >= n_uniq);
+                const bool use_pcie_pull = pcie_pull_ready && (total_rows >= 4096u) && (dyn_slots >= n_uniq);
                 const bool use_pcie_stream = use_pcie_pull || ((total_rows >= 4096u) && (dyn_slots >= n_uniq));
                 std::vector<ColdExpertStreamer::MissItem> stream_misses;
                 if (use_pcie_stream) {
@@ -2667,7 +2685,8 @@ int main(int argc, char **argv) {
 
         auto run_prefill_256_chunk = [&](const std::vector<uint32_t> &all_ids, uint32_t pos_base, uint32_t total_rows,
                                          bool do_lm, StepProfMs &pm, uint32_t &uniq_sum_out, uint64_t &hits_out,
-                                         uint64_t &cpu_misses_out, CpuMissTiming &cpu_timing_out) -> uint32_t {
+                                         uint64_t &cpu_misses_out, CpuMissTiming &cpu_timing_out,
+                                         uint32_t extra_pf_flags = 0u) -> uint32_t {
             struct PrefillGuard {
                 BgPrepacker &p;
                 explicit PrefillGuard(BgPrepacker &pp) : p(pp) { p.set_prefill_active(true); }
@@ -2703,7 +2722,7 @@ int main(int argc, char **argv) {
             cmd.m_rows = total_rows;
             cmd.start_pos = pos_base;
             cmd.max_layers = DS_NUM_LAYERS;
-            cmd.flags = do_lm ? 1u : 0u;
+            cmd.flags = (do_lm ? 1u : 0u) | extra_pf_flags;
             for (size_t chp = 0; chp < 4; ++chp) {
                 sess.write_l1(chp, lead[chp], DS_L1_STEP_MB_ADDR + 8u, reinterpret_cast<const uint8_t *>(&cmd) + 8u, 56u);
                 sess.write_l1_u32(chp, lead[chp], DS_L1_STEP_MB_ADDR, step_seq);
@@ -2727,7 +2746,7 @@ int main(int argc, char **argv) {
         // Stage-10A: Batched Prompt Prefill (PREFILL_32 for <=32 tok, layer-by-layer PREFILL_256 for >32 tok!)
         auto run_batched_prefill = [&](const char *tag, const std::vector<uint32_t> &prompt_ids,
                                        uint64_t &hits_acc, uint64_t &miss_acc, CpuMissTiming &cpu_t_acc,
-                                       StepProfMs &prefill_prof_out) -> uint32_t {
+                                       StepProfMs &prefill_prof_out, uint32_t extra_pf_flags = 0u) -> uint32_t {
             const uint32_t start_clk = sess.is_silicon() ? sess.live_aiclk_mhz(0u) : 0u;
             uint32_t min_clk = (start_clk > 0u) ? start_clk : 9999u;
             uint32_t pace_sleeps = 0u;
@@ -2746,10 +2765,10 @@ int main(int argc, char **argv) {
                 uint32_t uniq_sum = 0u;
                 if (use_pf256) {
                     cur_tok = run_prefill_256_chunk(prompt_ids, uint32_t(pos), chunk_m, is_last, pm, uniq_sum,
-                                                    hits_acc, miss_acc, cpu_t_acc);
+                                                    hits_acc, miss_acc, cpu_t_acc, extra_pf_flags);
                 } else {
                     cur_tok = run_prefill_32_chunk(prompt_ids, uint32_t(pos), chunk_m, is_last, pm, uniq_sum, hits_acc,
-                                                   miss_acc, cpu_t_acc);
+                                                   miss_acc, cpu_t_acc, extra_pf_flags);
                 }
                 prefill_prof_out.add(pm);
                 ++n_chunks;
@@ -2802,7 +2821,7 @@ int main(int argc, char **argv) {
             StepProfMs prefill_prof{};
 
             uint32_t cur_tok = run_batched_prefill(tag, prompt_ids, dhits, cpu_miss_count, cpu_miss_timing,
-                                                   prefill_prof);
+                                                   prefill_prof, default_pf_flags);
 
             std::vector<uint32_t> generated;
             generated.push_back(cur_tok);
@@ -3143,6 +3162,66 @@ int main(int argc, char **argv) {
                                 ? (pf_cpu_t.stream_ms / double(pf_cpu_t.streamed_experts))
                                 : 0.0,
                             pf_stream_gbps,
+                            static_cast<unsigned long long>(pf_cpu_t.promoted_count), pf_cpu_t.promote_ms,
+                            pf_cpu_t.total_ms, pf_cpu_t.rd_ms, pf_cpu_t.cpu_ms, pf_cpu_t.wr_ms);
+            }
+
+            // Test 7 (Stage-14A): Optional --prefill-mode fast (top_k=4 renormalized) 256-token & 1024-token benchmarks
+            {
+                std::printf("\n====================================================================\n");
+                std::printf("[ds-stage5-spec:prefill-256-fast] Benchmarking 256-token fast (top_k=4) batched prefill...\n");
+                std::vector<uint32_t> pf256 = {0u, 128803u};
+                while (pf256.size() + 2u < 256u) {
+                    for (uint32_t tid : code_body) {
+                        if (pf256.size() + 2u >= 256u) break;
+                        pf256.push_back(tid);
+                    }
+                }
+                pf256.push_back(128804u);
+                pf256.push_back(128822u);
+                prepacker.clear();
+                uint64_t pf_hits = 0u, pf_misses = 0u;
+                CpuMissTiming pf_cpu_t{};
+                StepProfMs pf_prof{};
+                const uint32_t next_tok = run_batched_prefill("prefill-256-fast", pf256, pf_hits, pf_misses, pf_cpu_t,
+                                                              pf_prof, DS_PF_FLAG_FAST_TOPK4);
+                const double pf_hit_pct =
+                    (pf_hits + pf_misses > 0u) ? (100.0 * double(pf_hits) / double(pf_hits + pf_misses)) : 100.0;
+                std::printf("  [prefill-256-fast] first_tok=%u | hits=%llu cpu_misses=%llu (%.1f%% GDDR6 hit rate) | "
+                            "promoted=%llu (%.1f ms idle-chip flush) | "
+                            "cpu_miss=%.1f ms (rd=%.1f cpu=%.1f wr=%.1f)\n",
+                            next_tok, static_cast<unsigned long long>(pf_hits),
+                            static_cast<unsigned long long>(pf_misses), pf_hit_pct,
+                            static_cast<unsigned long long>(pf_cpu_t.promoted_count), pf_cpu_t.promote_ms,
+                            pf_cpu_t.total_ms, pf_cpu_t.rd_ms, pf_cpu_t.cpu_ms, pf_cpu_t.wr_ms);
+            }
+
+            {
+                std::printf("\n====================================================================\n");
+                std::printf("[ds-stage5-spec:prefill-1024-fast] Benchmarking 1024-token fast (top_k=4) batched prefill...\n");
+                std::vector<uint32_t> pf1024 = {0u, 128803u};
+                while (pf1024.size() + 2u < 1024u) {
+                    for (uint32_t tid : code_body) {
+                        if (pf1024.size() + 2u >= 1024u) break;
+                        pf1024.push_back(tid);
+                    }
+                }
+                pf1024.push_back(128804u);
+                pf1024.push_back(128822u);
+                prepacker.clear();
+                uint64_t pf_hits = 0u, pf_misses = 0u;
+                CpuMissTiming pf_cpu_t{};
+                StepProfMs pf_prof{};
+                const uint32_t next_tok = run_batched_prefill("prefill-1024-fast", pf1024, pf_hits, pf_misses, pf_cpu_t,
+                                                              pf_prof, DS_PF_FLAG_FAST_TOPK4);
+                const uint64_t pf_tot_exp = pf_hits + pf_misses + pf_cpu_t.streamed_experts;
+                const double pf_hit_pct =
+                    (pf_tot_exp > 0u) ? (100.0 * double(pf_hits) / double(pf_tot_exp)) : 100.0;
+                std::printf("  [prefill-1024-fast] first_tok=%u | hits=%llu cpu_misses=%llu (%.1f%% GDDR6 hit rate) | "
+                            "promoted=%llu (%.1f ms idle-chip flush) | "
+                            "cpu_miss=%.1f ms (rd=%.1f cpu=%.1f wr=%.1f)\n",
+                            next_tok, static_cast<unsigned long long>(pf_hits),
+                            static_cast<unsigned long long>(pf_misses), pf_hit_pct,
                             static_cast<unsigned long long>(pf_cpu_t.promoted_count), pf_cpu_t.promote_ms,
                             pf_cpu_t.total_ms, pf_cpu_t.rd_ms, pf_cpu_t.cpu_ms, pf_cpu_t.wr_ms);
             }

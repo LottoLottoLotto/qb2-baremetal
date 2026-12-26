@@ -623,7 +623,8 @@ static inline uint32_t hc_kick_ncrisc_post_half(uint32_t s_base_addr, uint32_t s
                                                                        uint32_t row_idx, uint32_t m_rows,
                                                                        uint32_t n_exp, uint32_t top_k,
                                                                        float *scratch_f32, uint16_t *picks_out,
-                                                                       float *weights_out) {
+                                                                       float *weights_out,
+                                                                       bool fast_topk4 = false) {
     float *scores = scratch_f32;
     float *ranked = scratch_f32 + n_exp;
     const uint32_t n_strips = n_exp >> 4;
@@ -637,8 +638,9 @@ static inline uint32_t hc_kick_ncrisc_post_half(uint32_t s_base_addr, uint32_t s
             ranked[e] = sc + bias[e];
         }
     }
+    const uint32_t k_sel = (fast_topk4 && top_k > 4u) ? 4u : top_k;
     float wsum = 1.0e-20f;
-    for (uint32_t k = 0u; k < top_k; ++k) {
+    for (uint32_t k = 0u; k < k_sel; ++k) {
         uint32_t be = 0u;
         float bv = -1.0e30f;
         for (uint32_t e = 0u; e < n_exp; ++e) {
@@ -652,8 +654,12 @@ static inline uint32_t hc_kick_ncrisc_post_half(uint32_t s_base_addr, uint32_t s
         wsum += scores[be];
     }
     const float wscale = ds_math::fast_rcp(wsum) * 1.5f;
-    for (uint32_t k = 0u; k < top_k; ++k) {
+    for (uint32_t k = 0u; k < k_sel; ++k) {
         weights_out[k] = scores[picks_out[k]] * wscale;
+    }
+    for (uint32_t k = k_sel; k < top_k; ++k) {
+        picks_out[k] = 0xFFFFu;
+        weights_out[k] = 0.0f;
     }
 }
 
@@ -1788,6 +1794,178 @@ static inline uint32_t hc_kick_ncrisc_post_half(uint32_t s_base_addr, uint32_t s
 }
 
 // ============================================================================
+// Stage-11A / Stage-14A: Shared Tensix FPU Flash-MLA Attention Helpers
+//   (BF16 SrcA wfmt=2/3, 2-phase HiFi2 — shared by decode verify & prefill32/256!)
+// ============================================================================
+// Tile one 16-key strip `st` of K_tiled ([32_kt][16_nn][16_kk] BF16 = 16 KiB) for wfmt=2 (transpose=1).
+[[gnu::noinline, gnu::optimize("O2")]] static void pf32_tile_k_strip_o2(const uint16_t *kv_local, uint32_t st,
+                                                                        uint32_t n_kv_all, uint16_t *dst) {
+    const uint32_t k_base = st << 4;
+    for (uint32_t kt = 0u; kt < 32u; ++kt) {
+        const uint32_t d0 = kt << 4;
+        for (uint32_t nn = 0u; nn < 16u; ++nn) {
+            auto *row_d = (uint32_t *)(dst + (kt * 16u + nn) * 16u);
+            const uint32_t k_idx = k_base + nn;
+            if (k_idx < n_kv_all) {
+                const auto *sr = (const uint32_t *)(kv_local + k_idx * DS_HEAD_DIM + d0);
+                for (uint32_t c = 0u; c < 8u; ++c) {
+                    row_d[c] = sr[c];
+                }
+            } else {
+                for (uint32_t c = 0u; c < 8u; ++c) {
+                    row_d[c] = 0u;
+                }
+            }
+        }
+    }
+    FENCE();
+}
+
+// Tile one 16-dim strip `st` of V_tiled ([n_kv_strips][16_kk][16_dd] BF16) for wfmt=3 (transpose=0).
+[[gnu::noinline, gnu::optimize("O2")]] static void pf32_tile_v_strip_o2(const uint16_t *kv_local, uint32_t st,
+                                                                        uint32_t n_kv_all, uint32_t n_kv_strips,
+                                                                        uint16_t *dst) {
+    const uint32_t d0 = st << 4;
+    for (uint32_t kt = 0u; kt < n_kv_strips; ++kt) {
+        const uint32_t k_base = kt << 4;
+        for (uint32_t kk = 0u; kk < 16u; ++kk) {
+            auto *row_d = (uint32_t *)(dst + (kt * 16u + kk) * 16u);
+            const uint32_t k_idx = k_base + kk;
+            if (k_idx < n_kv_all) {
+                const auto *sr = (const uint32_t *)(kv_local + k_idx * DS_HEAD_DIM + d0);
+                for (uint32_t c = 0u; c < 8u; ++c) {
+                    row_d[c] = sr[c];
+                }
+            } else {
+                for (uint32_t c = 0u; c < 8u; ++c) {
+                    row_d[c] = 0u;
+                }
+            }
+        }
+    }
+    FENCE();
+}
+
+// Prepare B8-tiled Q ([32_kt][8_row][16_k] BF16) from strip-major [32_st][g_rows][16] FP32
+// with exact BF16 rounding + RoPE on dims 448..511 (matches attn_head_compute_o2).
+[[gnu::noinline, gnu::optimize("O2")]] static void pf32_prep_q_b8_o2(const float *q_strips_f32, uint32_t g_rows,
+                                                                     const float cs32[][64], uint32_t r0,
+                                                                     float *qh_tmp, uint16_t *q_tiled) {
+    for (uint32_t i = 0u; i < g_rows; ++i) {
+        for (uint32_t st = 0u; st < 32u; ++st) {
+            const float *src = q_strips_f32 + (st * g_rows + i) * 16u;
+            float *dst = qh_tmp + (st << 4);
+            for (uint32_t j = 0u; j < 16u; ++j) {
+                dst[j] = ds_math::bf16_to_f32(ds_math::f32_to_bf16(src[j]));
+            }
+        }
+        const float *cs64 = cs32[r0 + i];
+        apply_rope_64(qh_tmp + 448u, cs64, cs64 + 32u, false);
+        for (uint32_t kt = 0u; kt < 32u; ++kt) {
+            const float *src = qh_tmp + (kt << 4);
+            auto *row_d = (uint32_t *)(q_tiled + (kt * 8u + i) * 16u);
+            for (uint32_t j = 0u; j < 16u; j += 2u) {
+                const uint32_t b0 = ds_math::f32_to_bf16(src[j + 0u]);
+                const uint32_t b1 = ds_math::f32_to_bf16(src[j + 1u]);
+                row_d[j >> 1] = b0 | (b1 << 16);
+            }
+        }
+    }
+    for (uint32_t i = g_rows; i < 8u; ++i) {
+        for (uint32_t kt = 0u; kt < 32u; ++kt) {
+            auto *row_d = (uint32_t *)(q_tiled + (kt * 8u + i) * 16u);
+            for (uint32_t c = 0u; c < 8u; ++c) {
+                row_d[c] = 0u;
+            }
+        }
+    }
+    FENCE();
+}
+
+// Causal SWA + Far masked softmax + sink over FPU Q@K^T output -> B8-tiled P ([n_kv_strips][8][16] BF16).
+[[gnu::noinline, gnu::optimize("O2")]] static void pf32_attn_softmax_p_b8_o2(
+    const float *scores_fpu, uint32_t g_rows, uint32_t r0, uint32_t pos_base, uint32_t layer_idx, uint32_t t_start_0,
+    uint32_t n_swa_all, uint32_t n_kv_strips, float sink, float *pk_row, uint16_t *p_tiled) {
+    constexpr float kAttnScale = 0.04419417382415922f; // 512^-0.5
+    auto *p32 = (uint32_t *)p_tiled;
+    const uint32_t total_u32 = n_kv_strips * 64u; // 128 BF16 = 64 uint32_t per tile
+    for (uint32_t idx = 0u; idx < total_u32; ++idx) {
+        p32[idx] = 0u;
+    }
+
+    for (uint32_t i = 0u; i < g_rows; ++i) {
+        const uint32_t r = r0 + i;
+        const uint32_t p_r = pos_base + r;
+        const uint32_t t_start = (p_r >= (DS_SWA_WINDOW - 1u)) ? (p_r - (DS_SWA_WINDOW - 1u)) : 0u;
+        const uint32_t n_swa = p_r - t_start + 1u;
+        const uint32_t swa_a = t_start - t_start_0;
+        const uint32_t swa_b = swa_a + n_swa;
+        uint32_t n_far = 0u;
+        if (layer_idx >= 2u) {
+            const uint32_t comp_len = (layer_idx < 20u) ? ((p_r + 1u) >> 1) : (p_r + 1u);
+            const uint32_t max_far = (160u > n_swa) ? (160u - n_swa) : 0u;
+            n_far = (comp_len <= max_far) ? comp_len : max_far;
+        }
+        const uint32_t far_a = n_swa_all;
+        const uint32_t far_b = n_swa_all + n_far;
+
+        float lmax = sink;
+        for (uint32_t k = swa_a; k < swa_b; ++k) {
+            const float sc = scores_fpu[((k >> 4) * 8u + i) * 16u + (k & 15u)] * kAttnScale;
+            pk_row[k] = sc;
+            if (sc > lmax) lmax = sc;
+        }
+        for (uint32_t k = far_a; k < far_b; ++k) {
+            const float sc = scores_fpu[((k >> 4) * 8u + i) * 16u + (k & 15u)] * kAttnScale;
+            pk_row[k] = sc;
+            if (sc > lmax) lmax = sc;
+        }
+
+        float lsum = ds_math::fast_exp(sink - lmax);
+        for (uint32_t k = swa_a; k < swa_b; ++k) {
+            const float pk = ds_math::fast_exp(pk_row[k] - lmax);
+            pk_row[k] = pk;
+            lsum += pk;
+        }
+        for (uint32_t k = far_a; k < far_b; ++k) {
+            const float pk = ds_math::fast_exp(pk_row[k] - lmax);
+            pk_row[k] = pk;
+            lsum += pk;
+        }
+
+        const float inv = ds_math::fast_rcp(lsum);
+        for (uint32_t k = swa_a; k < swa_b; ++k) {
+            p_tiled[((k >> 4) * 8u + i) * 16u + (k & 15u)] = ds_math::f32_to_bf16(pk_row[k] * inv);
+        }
+        for (uint32_t k = far_a; k < far_b; ++k) {
+            p_tiled[((k >> 4) * 8u + i) * 16u + (k & 15u)] = ds_math::f32_to_bf16(pk_row[k] * inv);
+        }
+    }
+    FENCE();
+}
+
+// Unpack one row `i` from FPU P@V output ([32_st][8_row][16] FP32) -> inverse RoPE on 448..511 -> BF16[512].
+[[gnu::noinline, gnu::optimize("O2")]] static void pf32_attn_unpack_o_row_o2(const float *o_fpu, uint32_t i,
+                                                                             const float *cs64, float *oh_tmp,
+                                                                             uint16_t *o_stg) {
+    for (uint32_t st = 0u; st < 32u; ++st) {
+        const float *src = o_fpu + (st * 8u + i) * 16u;
+        float *dst = oh_tmp + (st << 4);
+        for (uint32_t j = 0u; j < 16u; ++j) {
+            dst[j] = src[j];
+        }
+    }
+    apply_rope_64(oh_tmp + 448u, cs64, cs64 + 32u, true);
+    auto *o32 = (uint32_t *)o_stg;
+    for (uint32_t d = 0u; d < DS_HEAD_DIM; d += 2u) {
+        const uint32_t b0 = ds_math::f32_to_bf16(oh_tmp[d + 0u]);
+        const uint32_t b1 = ds_math::f32_to_bf16(oh_tmp[d + 1u]);
+        o32[d >> 1] = b0 | (b1 << 16);
+    }
+    FENCE();
+}
+
+// ============================================================================
 // Multi-Row Causal MLA Attention + Far-KV Compressors (m_rows <= 6)
 //   Outputs [m_rows, 5120] FP32 (post-ERISC1 All-Reduce) at DS_L1_SCRATCH_ADDR.
 // ============================================================================
@@ -1987,19 +2165,69 @@ static inline uint32_t hc_kick_ncrisc_post_half(uint32_t s_base_addr, uint32_t s
     }
 
     // 5. wq_b ([8192, 1280]/chip) for all m_rows -> DS_L1_SCRATCH_ADDR (<= 192 KiB), strip-major 1-packet gather!
-    //    Stage-9B: strip_major = true writes 1 packet per strip (6x fewer NoC packets!). Each attention core reads
-    //    its 32 strips directly from Lead Core 0's L1 via pipelined noc0_read_chunked (fallback on <96-core ttsim).
     const uint32_t t_qb0 = wall_clock();
     if (rank == 0u) {
         g_attn_qa_cycles += uint64_t(t_qb0 - t_qa0);
     }
     dspark_mvmul_generic(ld.attn_wq_b_addr, 8192u, 1280u, m_rows, 0u, kDspXUntiledL1, DS_L1_SCRATCH_ADDR, false, true,
                          true);
+
+    const auto &meta = *(const VfyAttnMeta *)DS_L1_HC4_STREAMS_ADDR;
+    const uint32_t t_start_0 =
+        (meta.pos_base >= (DS_SWA_WINDOW - 1u)) ? (meta.pos_base - (DS_SWA_WINDOW - 1u)) : 0u;
+    const uint32_t n_swa_all = (meta.pos_base + meta.m_rows - 1u) - t_start_0 + 1u;
+    uint32_t n_far_all = 0u;
+    if (meta.layer_idx >= 2u) {
+        for (uint32_t r = 0u; r < meta.m_rows; ++r) {
+            const uint32_t p_r = meta.pos_base + r;
+            const uint32_t ts_r = (p_r >= (DS_SWA_WINDOW - 1u)) ? (p_r - (DS_SWA_WINDOW - 1u)) : 0u;
+            const uint32_t ns_r = p_r - ts_r + 1u;
+            const uint32_t comp_len = (meta.layer_idx < 20u) ? ((p_r + 1u) >> 1) : (p_r + 1u);
+            const uint32_t max_far = (160u > ns_r) ? (160u - ns_r) : 0u;
+            const uint32_t nf_r = (comp_len <= max_far) ? comp_len : max_far;
+            if (nf_r > n_far_all) n_far_all = nf_r;
+        }
+    }
+    const uint32_t n_kv_all = n_swa_all + n_far_all;
+    const bool use_fpu_attn = (m_rows >= 2u && n_kv_all >= 16u && n_kv_all <= 192u);
+
+    // Stage-14A FPU Flash-MLA L1 layout inside DS_L1_X_ACT_ADDR (160 KiB, 100% dead during Step 6!):
+    //   +0x00000..+0x08000 (32 KiB): q_tiled[local_h][32][8][16] BF16 (8 KiB/head; 1 head on 120c, 2 on 8c ttsim)
+    //   +0x08000..+0x0E000 (24 KiB): p_tiled[local_h][12][8][16] BF16 (3 KiB/head)
+    //   +0x10000..+0x14000 (16 KiB): q_raw_tmp (<= 12 KiB single contiguous NOC0 read of head h's 32 strips)
+    //   +0x14000..+0x14800 ( 2 KiB): qh_tmp / oh_tmp[512] FP32
+    //   +0x14800..+0x14C00 ( 1 KiB): o_stg[512] BF16
+    //   +0x15000..+0x15400 ( 1 KiB): pk_row[192] FP32
+    constexpr uint32_t kFpuQTiledAddr = DS_L1_X_ACT_ADDR + 0x00000u;
+    constexpr uint32_t kFpuPSavedAddr = DS_L1_X_ACT_ADDR + 0x08000u;
+    constexpr uint32_t kFpuQRawTmpAddr = DS_L1_X_ACT_ADDR + 0x10000u;
+    constexpr uint32_t kFpuQhTmpAddr = DS_L1_X_ACT_ADDR + 0x14000u;
+    constexpr uint32_t kFpuOStgAddr = DS_L1_X_ACT_ADDR + 0x14800u;
+    constexpr uint32_t kFpuPkRowAddr = DS_L1_X_ACT_ADDR + 0x15000u;
+
     const uint32_t total_q_tasks = m_rows * DS_ATTN_HEADS_CHIP;
     const uint32_t cph = (nc >= 96u && m_rows >= 2u && m_rows <= 3u) ? ((m_rows == 2u) ? 3u : 2u) : 1u;
     const uint32_t total_attn_tasks = total_q_tasks * cph;
     const bool direct_q_l1 = (nc >= total_attn_tasks);
-    if (direct_q_l1) {
+
+    if (use_fpu_attn) {
+        // Stage-14A: Head cores read their 32 contiguous strips (<= 12 KiB in ONE NOC0 read!) and prep
+        // B8-tiled Q into DS_L1_X_ACT_ADDR BEFORE Lead Core 0 overwrites DS_L1_SCRATCH_ADDR with kv_local!
+        const uint32_t head_q_bytes = 32u * m_rows * 64u;
+        uint32_t local_h = 0u;
+        for (uint32_t h = rank; h < DS_ATTN_HEADS_CHIP; h += nc, ++local_h) {
+            const float *q_src = nullptr;
+            if (rank == 0u) {
+                q_src = (const float *)(DS_L1_SCRATCH_ADDR + h * head_q_bytes);
+            } else {
+                noc0_read_sync(c.lead_coord, DS_L1_SCRATCH_ADDR + h * head_q_bytes, kFpuQRawTmpAddr, head_q_bytes);
+                q_src = (const float *)kFpuQRawTmpAddr;
+            }
+            pf32_prep_q_b8_o2(q_src, m_rows, meta.cs32, 0u, (float *)kFpuQhTmpAddr,
+                              (uint16_t *)(kFpuQTiledAddr + local_h * 8192u));
+        }
+        sync_chip();
+    } else if (direct_q_l1) {
         if (rank < total_attn_tasks) {
             const uint32_t rh = (cph == 1u) ? rank : (rank / cph);
             const uint32_t r = rh >> 4;
@@ -2045,30 +2273,15 @@ static inline uint32_t hc_kick_ncrisc_post_half(uint32_t s_base_addr, uint32_t s
     }
 
     // 6. Parallel Causal Attention: Lead Core 0 loads shared MLA KV cache ONCE & mcasts (96x less GDDR6 traffic!),
-    //    then m_rows x 16 x cph (96 cores for m_rows=2..3 via Stage-6A Split-KV!) run -O2 attention with ZERO GDDR6 reads!
+    //    then runs Stage-14A Tensix FPU Flash-MLA (wfmt=2/3 BF16 SrcA) when m_rows >= 2 && 16 <= n_kv_all <= 192,
+    //    or falls back to Dual-RISC scalar attention otherwise!
     const uint32_t t_ac0 = wall_clock();
     {
-        const auto &meta = *(const VfyAttnMeta *)DS_L1_HC4_STREAMS_ADDR;
         auto *qh = (float *)DS_L1_Q_F32_ADDR;
         auto *scores = (float *)(DS_L1_SCRATCH_ADDR + 0x0000u);
-        const uint32_t kv_local = DS_L1_SCRATCH_ADDR + 0x1000u; // up to 165 * 1024 = 165 KiB <= 232 KiB!
+        const uint32_t kv_local = DS_L1_SCRATCH_ADDR + 0x1000u; // up to 192 * 1024 = 192 KiB <= 232 KiB!
 
-        const uint32_t t_start_0 =
-            (meta.pos_base >= (DS_SWA_WINDOW - 1u)) ? (meta.pos_base - (DS_SWA_WINDOW - 1u)) : 0u;
-        const uint32_t n_swa_all = (meta.pos_base + meta.m_rows - 1u) - t_start_0 + 1u;
         if (rank == 0u) {
-            uint32_t n_far_all = 0u;
-            if (meta.layer_idx >= 2u) {
-                for (uint32_t r = 0u; r < meta.m_rows; ++r) {
-                    const uint32_t p_r = meta.pos_base + r;
-                    const uint32_t ts_r = (p_r >= (DS_SWA_WINDOW - 1u)) ? (p_r - (DS_SWA_WINDOW - 1u)) : 0u;
-                    const uint32_t ns_r = p_r - ts_r + 1u;
-                    const uint32_t comp_len = (meta.layer_idx < 20u) ? ((p_r + 1u) >> 1) : (p_r + 1u);
-                    const uint32_t max_far = (160u > ns_r) ? (160u - ns_r) : 0u;
-                    const uint32_t nf_r = (comp_len <= max_far) ? comp_len : max_far;
-                    if (nf_r > n_far_all) n_far_all = nf_r;
-                }
-            }
             uint32_t kv_rd_issued = PHYS_RD32(kNoc0RdResp);
             for (uint32_t j = 0u; j < n_swa_all; ++j) {
                 const uint32_t sl = (t_start_0 + j) % DS_SWA_RING;
@@ -2082,11 +2295,107 @@ static inline uint32_t hc_kick_ncrisc_post_half(uint32_t s_base_addr, uint32_t s
             while ((int32_t)(PHYS_RD32(kNoc0RdResp) - kv_rd_issued) < 0 || !noc_id_idle(kNoc0, 0u)) {
             }
             FENCE();
-            noc0_mcast_all(kv_local, kv_local, (n_swa_all + n_far_all) * 1024u, false);
+            noc0_mcast_all(kv_local, kv_local, n_kv_all * 1024u, false);
         }
         sync_chip();
 
-        if (cph == 1u) {
+        if (use_fpu_attn) {
+            const uint32_t n_kv_pad = (n_kv_all + 63u) & ~63u; // 64, 128, or 192
+            const uint32_t n_kv_strips = n_kv_pad >> 4;        // 4, 8, or 12 (multiple of 4)
+
+            // 6a. Parallel tile K_tiled (n_kv_strips <= 12 strips x 16 KiB) -> DS_L1_MXFP4_EXP_ADDR & mcast!
+            for (uint32_t st = rank; st < n_kv_strips; st += nc) {
+                const uint32_t dst_st = DS_L1_MXFP4_EXP_ADDR + st * 16384u;
+                pf32_tile_k_strip_o2((const uint16_t *)kv_local, st, n_kv_all, (uint16_t *)dst_st);
+                if (rank > 0u) {
+                    noc0_write_sync(c.lead_coord, dst_st, dst_st, 16384u);
+                }
+            }
+            sync_chip();
+            if (rank == 0u) {
+                noc0_mcast_all(DS_L1_MXFP4_EXP_ADDR, DS_L1_MXFP4_EXP_ADDR, n_kv_strips * 16384u, false);
+            }
+            sync_chip();
+
+            // 6b. Pass 1: Q @ K^T (Tensix FPU wfmt=2, rg=1) + Masked Softmax -> P_tiled in local L1!
+            uint32_t local_h = 0u;
+            for (uint32_t h = rank; h < DS_ATTN_HEADS_CHIP; h += nc, ++local_h) {
+                setup_mvmul_cfg(2u, 8u);
+                volatile DsBfp8MvmulDesc &md = mm_desc();
+                md.num_strips = n_kv_strips;
+                md.k_tiles = 32u;
+                md.chunk_tiles = 16u;
+                md.x_l1_addr = kFpuQTiledAddr + local_h * 8192u;
+                md.w_ring_base = DS_L1_MXFP4_EXP_ADDR;
+                md.w_ring_stride = 16384u;
+                md.w_ring_mask = 0xFFFFFFFFu;
+                md.out_ring_base = DS_L1_OUT_RING_ADDR;
+                md.out_ring_stride = 512u;
+                md.preloaded_w = 1u;
+                md.m_rows = 8u;
+                md.wfmt = 2u;
+                md.row_groups = 1u;
+                md.x_grp_bytes = 0u;
+                FENCE();
+                run_workers(DS_WCMD_BFP8_MVMUL);
+
+                pf32_attn_softmax_p_b8_o2((const float *)DS_L1_OUT_RING_ADDR, m_rows, 0u, meta.pos_base,
+                                          meta.layer_idx, t_start_0, n_swa_all, n_kv_strips, meta.sinks[h],
+                                          (float *)kFpuPkRowAddr,
+                                          (uint16_t *)(kFpuPSavedAddr + local_h * 3072u));
+            }
+            sync_chip();
+
+            // 6c. Parallel tile V_tiled (32 strips x n_kv_strips * 512 B) -> DS_L1_MXFP4_EXP_ADDR & mcast!
+            const uint32_t v_strip_b = n_kv_strips * 512u;
+            for (uint32_t st = rank; st < 32u; st += nc) {
+                const uint32_t dst_st = DS_L1_MXFP4_EXP_ADDR + st * v_strip_b;
+                pf32_tile_v_strip_o2((const uint16_t *)kv_local, st, n_kv_all, n_kv_strips, (uint16_t *)dst_st);
+                if (rank > 0u) {
+                    noc0_write_sync(c.lead_coord, dst_st, dst_st, v_strip_b);
+                }
+            }
+            sync_chip();
+            if (rank == 0u) {
+                noc0_mcast_all(DS_L1_MXFP4_EXP_ADDR, DS_L1_MXFP4_EXP_ADDR, 32u * v_strip_b, false);
+            }
+            sync_chip();
+
+            // 6d. Pass 2: P @ V (Tensix FPU wfmt=3, rg=1) -> inverse RoPE -> BF16 -> Lead Core 0 DS_L1_Y_ADDR!
+            local_h = 0u;
+            for (uint32_t h = rank; h < DS_ATTN_HEADS_CHIP; h += nc, ++local_h) {
+                setup_mvmul_cfg(3u, 8u);
+                volatile DsBfp8MvmulDesc &md = mm_desc();
+                md.num_strips = 32u;
+                md.k_tiles = n_kv_strips;
+                md.chunk_tiles = n_kv_strips;
+                md.x_l1_addr = kFpuPSavedAddr + local_h * 3072u;
+                md.w_ring_base = DS_L1_MXFP4_EXP_ADDR;
+                md.w_ring_stride = v_strip_b;
+                md.w_ring_mask = 0xFFFFFFFFu;
+                md.out_ring_base = DS_L1_OUT_RING_ADDR;
+                md.out_ring_stride = 512u;
+                md.preloaded_w = 1u;
+                md.m_rows = 8u;
+                md.wfmt = 3u;
+                md.row_groups = 1u;
+                md.x_grp_bytes = 0u;
+                FENCE();
+                run_workers(DS_WCMD_BFP8_MVMUL);
+
+                for (uint32_t r = 0u; r < m_rows; ++r) {
+                    pf32_attn_unpack_o_row_o2((const float *)DS_L1_OUT_RING_ADDR, r, meta.cs32[r],
+                                              (float *)kFpuQhTmpAddr, (uint16_t *)kFpuOStgAddr);
+                    const uint32_t dst_lead = DS_L1_Y_ADDR + r * 16384u + h * 1024u;
+                    if (rank == 0u) {
+                        memcpy((void *)dst_lead, (const void *)kFpuOStgAddr, 1024u);
+                    } else {
+                        noc0_write_sync(c.lead_coord, dst_lead, kFpuOStgAddr, 1024u);
+                    }
+                }
+            }
+            sync_chip();
+        } else if (cph == 1u) {
             for (uint32_t task = rank; task < total_q_tasks; task += nc) {
                 const uint32_t r = task >> 4;
                 const uint32_t h = task & 15u;

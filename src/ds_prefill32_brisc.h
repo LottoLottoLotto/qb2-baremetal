@@ -1018,177 +1018,8 @@ static float g_pf32_engram_gates[DS_PF32_MAX_ROWS][4];
     sync_chip();
 }
 
-// ============================================================================
-// Stage-11A: Tensix FPU Flash-MLA Attention Helpers (BF16 SrcA wfmt=2/3, 2-phase HiFi2)
-// ============================================================================
-// Tile one 16-key strip `st` of K_tiled ([32_kt][16_nn][16_kk] BF16 = 16 KiB) for wfmt=2 (transpose=1).
-[[gnu::noinline, gnu::optimize("O2")]] static void pf32_tile_k_strip_o2(const uint16_t *kv_local, uint32_t st,
-                                                                        uint32_t n_kv_all, uint16_t *dst) {
-    const uint32_t k_base = st << 4;
-    for (uint32_t kt = 0u; kt < 32u; ++kt) {
-        const uint32_t d0 = kt << 4;
-        for (uint32_t nn = 0u; nn < 16u; ++nn) {
-            auto *row_d = (uint32_t *)(dst + (kt * 16u + nn) * 16u);
-            const uint32_t k_idx = k_base + nn;
-            if (k_idx < n_kv_all) {
-                const auto *sr = (const uint32_t *)(kv_local + k_idx * DS_HEAD_DIM + d0);
-                for (uint32_t c = 0u; c < 8u; ++c) {
-                    row_d[c] = sr[c];
-                }
-            } else {
-                for (uint32_t c = 0u; c < 8u; ++c) {
-                    row_d[c] = 0u;
-                }
-            }
-        }
-    }
-    FENCE();
-}
-
-// Tile one 16-dim strip `st` of V_tiled ([n_kv_strips][16_kk][16_dd] BF16) for wfmt=3 (transpose=0).
-[[gnu::noinline, gnu::optimize("O2")]] static void pf32_tile_v_strip_o2(const uint16_t *kv_local, uint32_t st,
-                                                                        uint32_t n_kv_all, uint32_t n_kv_strips,
-                                                                        uint16_t *dst) {
-    const uint32_t d0 = st << 4;
-    for (uint32_t kt = 0u; kt < n_kv_strips; ++kt) {
-        const uint32_t k_base = kt << 4;
-        for (uint32_t kk = 0u; kk < 16u; ++kk) {
-            auto *row_d = (uint32_t *)(dst + (kt * 16u + kk) * 16u);
-            const uint32_t k_idx = k_base + kk;
-            if (k_idx < n_kv_all) {
-                const auto *sr = (const uint32_t *)(kv_local + k_idx * DS_HEAD_DIM + d0);
-                for (uint32_t c = 0u; c < 8u; ++c) {
-                    row_d[c] = sr[c];
-                }
-            } else {
-                for (uint32_t c = 0u; c < 8u; ++c) {
-                    row_d[c] = 0u;
-                }
-            }
-        }
-    }
-    FENCE();
-}
-
-// Prepare B8-tiled Q ([32_kt][8_row][16_k] BF16) from strip-major [32_st][g_rows][16] FP32
-// with exact BF16 rounding + RoPE on dims 448..511 (matches attn_head_compute_o2).
-[[gnu::noinline, gnu::optimize("O2")]] static void pf32_prep_q_b8_o2(const float *q_strips_f32, uint32_t g_rows,
-                                                                     const float cs32[][64], uint32_t r0,
-                                                                     float *qh_tmp, uint16_t *q_tiled) {
-    for (uint32_t i = 0u; i < g_rows; ++i) {
-        for (uint32_t st = 0u; st < 32u; ++st) {
-            const float *src = q_strips_f32 + (st * g_rows + i) * 16u;
-            float *dst = qh_tmp + (st << 4);
-            for (uint32_t j = 0u; j < 16u; ++j) {
-                dst[j] = ds_math::bf16_to_f32(ds_math::f32_to_bf16(src[j]));
-            }
-        }
-        const float *cs64 = cs32[r0 + i];
-        apply_rope_64(qh_tmp + 448u, cs64, cs64 + 32u, false);
-        for (uint32_t kt = 0u; kt < 32u; ++kt) {
-            const float *src = qh_tmp + (kt << 4);
-            auto *row_d = (uint32_t *)(q_tiled + (kt * 8u + i) * 16u);
-            for (uint32_t j = 0u; j < 16u; j += 2u) {
-                const uint32_t b0 = ds_math::f32_to_bf16(src[j + 0u]);
-                const uint32_t b1 = ds_math::f32_to_bf16(src[j + 1u]);
-                row_d[j >> 1] = b0 | (b1 << 16);
-            }
-        }
-    }
-    for (uint32_t i = g_rows; i < 8u; ++i) {
-        for (uint32_t kt = 0u; kt < 32u; ++kt) {
-            auto *row_d = (uint32_t *)(q_tiled + (kt * 8u + i) * 16u);
-            for (uint32_t c = 0u; c < 8u; ++c) {
-                row_d[c] = 0u;
-            }
-        }
-    }
-    FENCE();
-}
-
-// Causal SWA + Far masked softmax + sink over FPU Q@K^T output -> B8-tiled P ([n_kv_strips][8][16] BF16).
-[[gnu::noinline, gnu::optimize("O2")]] static void pf32_attn_softmax_p_b8_o2(
-    const float *scores_fpu, uint32_t g_rows, uint32_t r0, uint32_t pos_base, uint32_t layer_idx, uint32_t t_start_0,
-    uint32_t n_swa_all, uint32_t n_kv_strips, float sink, float *pk_row, uint16_t *p_tiled) {
-    constexpr float kAttnScale = 0.04419417382415922f; // 512^-0.5
-    // Zero entire p_tiled buffer first so masked keys and unused rows (g_rows..7) are exact 0.
-    auto *p32 = (uint32_t *)p_tiled;
-    const uint32_t total_u32 = n_kv_strips * 64u; // 128 BF16 = 64 uint32_t per tile
-    for (uint32_t idx = 0u; idx < total_u32; ++idx) {
-        p32[idx] = 0u;
-    }
-
-    for (uint32_t i = 0u; i < g_rows; ++i) {
-        const uint32_t r = r0 + i;
-        const uint32_t p_r = pos_base + r;
-        const uint32_t t_start = (p_r >= (DS_SWA_WINDOW - 1u)) ? (p_r - (DS_SWA_WINDOW - 1u)) : 0u;
-        const uint32_t n_swa = p_r - t_start + 1u;
-        const uint32_t swa_a = t_start - t_start_0;
-        const uint32_t swa_b = swa_a + n_swa;
-        uint32_t n_far = 0u;
-        if (layer_idx >= 2u) {
-            const uint32_t comp_len = (layer_idx < 20u) ? ((p_r + 1u) >> 1) : (p_r + 1u);
-            const uint32_t max_far = (160u > n_swa) ? (160u - n_swa) : 0u;
-            n_far = (comp_len <= max_far) ? comp_len : max_far;
-        }
-        const uint32_t far_a = n_swa_all;
-        const uint32_t far_b = n_swa_all + n_far;
-
-        float lmax = sink;
-        for (uint32_t k = swa_a; k < swa_b; ++k) {
-            const float sc = scores_fpu[((k >> 4) * 8u + i) * 16u + (k & 15u)] * kAttnScale;
-            pk_row[k] = sc;
-            if (sc > lmax) lmax = sc;
-        }
-        for (uint32_t k = far_a; k < far_b; ++k) {
-            const float sc = scores_fpu[((k >> 4) * 8u + i) * 16u + (k & 15u)] * kAttnScale;
-            pk_row[k] = sc;
-            if (sc > lmax) lmax = sc;
-        }
-
-        float lsum = ds_math::fast_exp(sink - lmax);
-        for (uint32_t k = swa_a; k < swa_b; ++k) {
-            const float pk = ds_math::fast_exp(pk_row[k] - lmax);
-            pk_row[k] = pk;
-            lsum += pk;
-        }
-        for (uint32_t k = far_a; k < far_b; ++k) {
-            const float pk = ds_math::fast_exp(pk_row[k] - lmax);
-            pk_row[k] = pk;
-            lsum += pk;
-        }
-
-        const float inv = ds_math::fast_rcp(lsum);
-        for (uint32_t k = swa_a; k < swa_b; ++k) {
-            p_tiled[((k >> 4) * 8u + i) * 16u + (k & 15u)] = ds_math::f32_to_bf16(pk_row[k] * inv);
-        }
-        for (uint32_t k = far_a; k < far_b; ++k) {
-            p_tiled[((k >> 4) * 8u + i) * 16u + (k & 15u)] = ds_math::f32_to_bf16(pk_row[k] * inv);
-        }
-    }
-    FENCE();
-}
-
-// Unpack one row `i` from FPU P@V output ([32_st][8_row][16] FP32) -> inverse RoPE on 448..511 -> BF16[512].
-[[gnu::noinline, gnu::optimize("O2")]] static void pf32_attn_unpack_o_row_o2(const float *o_fpu, uint32_t i,
-                                                                             const float *cs64, float *oh_tmp,
-                                                                             uint16_t *o_stg) {
-    for (uint32_t st = 0u; st < 32u; ++st) {
-        const float *src = o_fpu + (st * 8u + i) * 16u;
-        float *dst = oh_tmp + (st << 4);
-        for (uint32_t j = 0u; j < 16u; ++j) {
-            dst[j] = src[j];
-        }
-    }
-    apply_rope_64(oh_tmp + 448u, cs64, cs64 + 32u, true);
-    auto *o32 = (uint32_t *)o_stg;
-    for (uint32_t d = 0u; d < DS_HEAD_DIM; d += 2u) {
-        const uint32_t b0 = ds_math::f32_to_bf16(oh_tmp[d + 0u]);
-        const uint32_t b1 = ds_math::f32_to_bf16(oh_tmp[d + 1u]);
-        o32[d >> 1] = b0 | (b1 << 16);
-    }
-    FENCE();
-}
+// Stage-11A / Stage-14A FPU Flash-MLA helpers (pf32_tile_k_strip_o2, pf32_tile_v_strip_o2,
+// pf32_prep_q_b8_o2, pf32_attn_softmax_p_b8_o2, pf32_attn_unpack_o_row_o2) live in ds_verify_brisc.h.
 
 // ============================================================================
 // Multi-Row Causal MLA Attention + Far-KV Compressors (m_rows = 1..32, row_groups = 1..4)
@@ -2084,6 +1915,7 @@ static_assert(sizeof(Pf32BatchPlan) == 1024u, "Pf32BatchPlan must be 1,024 B (64
     const uint32_t m_rows = (cmd.m_rows == 0u) ? 1u : ((cmd.m_rows > DS_PF32_MAX_ROWS) ? DS_PF32_MAX_ROWS : cmd.m_rows);
     const bool bypass_host_dma = (cmd.flags & 2u) != 0u;
     const bool force_scalar_attn = (cmd.flags & 4u) != 0u;
+    const bool fast_topk4 = (cmd.flags & DS_PF_FLAG_FAST_TOPK4) != 0u;
 
     uint32_t t_prev = wall_clock();
     uint64_t total_cyc = 0u;
@@ -2228,7 +2060,7 @@ static_assert(sizeof(Pf32BatchPlan) == 1024u, "Pf32BatchPlan must be 1,024 B (64
                 auto *rr = (Pf32RouterRowRes *)(kRtrResL1 + r * 48u);
                 router_score_row_o2((const float *)DS_L1_SCRATCH_ADDR, (const float *)DS_L1_HC4_STREAMS_ADDR, r,
                                     m_rows, DS_NUM_EXPERTS, DS_TOP_K, (float *)(DS_L1_SCRATCH_ADDR + 0x14000u),
-                                    rr->picks, rr->weights);
+                                    rr->picks, rr->weights, fast_topk4);
                 FENCE();
                 if (rank > 0u) {
                     noc0_write_sync(c.lead_coord, kRtrResL1 + r * 48u, kRtrResL1 + r * 48u, 48u);
@@ -2246,6 +2078,7 @@ static_assert(sizeof(Pf32BatchPlan) == 1024u, "Pf32BatchPlan must be 1,024 B (64
                         const uint16_t eid = rr->picks[k];
                         rout->router_picks[r][k] = eid;
                         rout->router_weights[r][k] = rr->weights[k];
+                        if (eid >= DS_NUM_EXPERTS || rr->weights[k] == 0.0f) continue;
                         bool found = false;
                         for (uint32_t u = 0u; u < n_u; ++u) {
                             if (rout->unique_experts[u] == eid) {
@@ -3386,6 +3219,7 @@ static_assert(64u + kPf256MaxBatchAct * 2u + kPf256MaxBatchAct * 4u <= 16384u,
     const bool bypass_host_dma = (cmd.flags & 2u) != 0u;
     const bool force_scalar_attn = (cmd.flags & 4u) != 0u;
     const bool use_dram_acc = (total_rows > 256u) || ((cmd.flags & 8u) != 0u);
+    const bool fast_topk4 = (cmd.flags & DS_PF_FLAG_FAST_TOPK4) != 0u;
     const bool use_fused_rtr_sh = (nc >= 96u && n_chunks >= 2u);
 
     uint32_t t_prev = wall_clock();
@@ -3558,7 +3392,7 @@ static_assert(64u + kPf256MaxBatchAct * 2u + kPf256MaxBatchAct * 4u <= 16384u,
                     auto *rr = (Pf256RouterRowRes *)(kRtrResL1 + lr * 48u);
                     router_score_row_o2((const float *)DS_L1_SCRATCH_ADDR, (const float *)DS_L1_HC4_STREAMS_ADDR, lr,
                                         cm, DS_NUM_EXPERTS, DS_TOP_K, (float *)(DS_L1_SCRATCH_ADDR + 0x14000u),
-                                        rr->picks, rr->weights);
+                                        rr->picks, rr->weights, fast_topk4);
                     FENCE();
                     if (rank > 0u) {
                         noc0_write_sync(c.lead_coord, kRtrResL1 + lr * 48u, kRtrResL1 + lr * 48u, 48u);
@@ -3673,7 +3507,7 @@ static_assert(64u + kPf256MaxBatchAct * 2u + kPf256MaxBatchAct * 4u <= 16384u,
                     auto *rr = (Pf256RouterRowRes *)(kRtrResL1 + rank * 48u);
                     router_score_row_o2((const float *)DS_L1_SCRATCH_ADDR, (const float *)DS_L1_HC4_STREAMS_ADDR, rank,
                                         cm, DS_NUM_EXPERTS, DS_TOP_K, (float *)(DS_L1_SCRATCH_ADDR + 0x14000u),
-                                        rr->picks, rr->weights);
+                                        rr->picks, rr->weights, fast_topk4);
                     FENCE();
                     if (rank > 0u) {
                         noc0_write_sync(c.lead_coord, kRtrResL1 + rank * 48u, kRtrResL1 + rank * 48u, 48u);
@@ -3711,7 +3545,7 @@ static_assert(64u + kPf256MaxBatchAct * 2u + kPf256MaxBatchAct * 4u <= 16384u,
                             const uint16_t eid = ch_rr[lr].picks[k];
                             rout->router_picks[gr][k] = eid;
                             rout->router_weights[gr][k] = ch_rr[lr].weights[k];
-                            if (eid < DS_NUM_EXPERTS) seen[eid] = 1u;
+                            if (eid < DS_NUM_EXPERTS && ch_rr[lr].weights[k] != 0.0f) seen[eid] = 1u;
                         }
                     }
                 }
