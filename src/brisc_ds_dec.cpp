@@ -253,7 +253,7 @@ static inline void noc0_read_chunked(uint32_t src_coord, uint32_t src_addr, uint
         PHYS_WR32(base + NOC_CMD_CTRL, 1u);
         while (PHYS_RD32(base + NOC_CMD_CTRL) != 0u) {
         }
-        while (PHYS_RD32(kNoc0WrAck) != expected) {
+        while ((int32_t)(PHYS_RD32(kNoc0WrAck) - expected) < 0) {
         }
         off += c;
     }
@@ -287,7 +287,7 @@ static inline void noc0_read_chunked(uint32_t src_coord, uint32_t src_addr, uint
         PHYS_WR32(base + NOC_CMD_CTRL, 1u);
         while (PHYS_RD32(base + NOC_CMD_CTRL) != 0u) {
         }
-        while (PHYS_RD32(kNoc0WrAck) != expected) {
+        while ((int32_t)(PHYS_RD32(kNoc0WrAck) - expected) < 0) {
         }
         off += c;
     }

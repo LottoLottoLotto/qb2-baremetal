@@ -1883,7 +1883,7 @@ static inline void attn_wait_ncrisc_half(uint32_t seq) {
             for (uint32_t r = 0u; r < m_rows; ++r) {
                 for (uint32_t h = 0u; h < DS_ATTN_HEADS_CHIP; ++h) {
                     const uint32_t idx = r * DS_ATTN_HEADS_CHIP + h;
-                    while ((uint32_t)(wr_issued - PHYS_RD32(kNoc0WrAck)) >= 8u) {
+                    while ((int32_t)(wr_issued - PHYS_RD32(kNoc0WrAck)) >= 8) {
                     }
                     noc0_write_async(c.dram_noc0[idx & 7u], scr + kDspScrQAll + (idx >> 3) * 2048u,
                                      DS_L1_SCRATCH_ADDR + idx * 2048u, 2048u, 9u);

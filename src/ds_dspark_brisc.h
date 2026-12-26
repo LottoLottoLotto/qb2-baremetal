@@ -238,7 +238,7 @@ namespace {
             for (uint32_t b = 0u; b < DS_DSPARK_BLOCK_SIZE; ++b) {
                 for (uint32_t h = 0u; h < DS_ATTN_HEADS_CHIP; ++h) {
                     const uint32_t idx = b * DS_ATTN_HEADS_CHIP + h;
-                    while ((uint32_t)(wr_issued - PHYS_RD32(kNoc0WrAck)) >= 8u) {
+                    while ((int32_t)(wr_issued - PHYS_RD32(kNoc0WrAck)) >= 8) {
                     }
                     noc0_write_async(c.dram_noc0[idx & 7u], scr + kDspScrQAll + (idx >> 3) * 2048u,
                                      DS_L1_SCRATCH_ADDR + idx * 2048u, 2048u, 9u);

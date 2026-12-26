@@ -514,7 +514,7 @@ static float g_pf32_engram_gates[DS_PF32_MAX_ROWS][4];
                 out_stg[i] = ds_math::f32_to_bf16(tmp_f32[i] * inv_rms * nw[i]);
             }
             FENCE();
-            while ((uint32_t)(wr_issued - PHYS_RD32(kNoc0WrAck)) >= 8u) {
+            while ((int32_t)(wr_issued - PHYS_RD32(kNoc0WrAck)) >= 8) {
             }
             noc0_write_async(c.dram_noc0[b & 7u], scr + DS_PF32_HNORM_OFF + (b >> 3) * (DS_DIM * 2u) + d0 * 2u,
                              DS_L1_X_ACT_ADDR + b * sl_b, sl_b, 9u);
@@ -1129,7 +1129,7 @@ static float g_pf32_engram_gates[DS_PF32_MAX_ROWS][4];
                     d1[16u + j] = ds_math::f32_to_bf16(g1_b[r * 16u + j]);
                 }
                 FENCE();
-                while ((uint32_t)(wr_issued - PHYS_RD32(kNoc0WrAck)) >= 8u) {
+                while ((int32_t)(wr_issued - PHYS_RD32(kNoc0WrAck)) >= 8) {
                 }
                 const uint32_t ch = r & 7u;
                 const uint32_t row_off = scr + DS_PF32_AUX_OFF + (r >> 3) * 16384u + blk * 64u;
@@ -1909,7 +1909,7 @@ static_assert(sizeof(Pf32BatchPlan) <= 1536u, "Pf32BatchPlan fits in DS_L1_SCALA
             if (rank < 20u) {
                 uint32_t wr_i = PHYS_RD32(kNoc0WrAck);
                 for (uint32_t r = 0u; r < m_rows; ++r) {
-                    while ((uint32_t)(wr_i - PHYS_RD32(kNoc0WrAck)) >= 8u) {
+                    while ((int32_t)(wr_i - PHYS_RD32(kNoc0WrAck)) >= 8) {
                     }
                     noc0_write_async(c.dram_noc0[r & 7u],
                                      scr + DS_PF32_FFN_ACC_OFF + (r >> 3) * (DS_DIM * 4u) + rank * 1024u,
