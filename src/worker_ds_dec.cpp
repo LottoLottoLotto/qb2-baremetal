@@ -41,6 +41,10 @@ static inline volatile DsHcPostHalfDesc &hc_post_half_desc() {
     return *(volatile DsHcPostHalfDesc *)DS_L1_HC4_DESC_ADDR;
 }
 
+static inline volatile DsMxHalfDesc &mx_half_desc() {
+    return *(volatile DsMxHalfDesc *)DS_L1_HC4_DESC_ADDR;
+}
+
 static inline volatile DsMxfp4OpDesc &mx_desc() {
     return *(volatile DsMxfp4OpDesc *)DS_L1_MXFP4_DESC_ADDR;
 }
@@ -570,6 +574,106 @@ static inline void run_mxfp4_expand_ncrisc() {}
                           y_b0 + i, y_mr, y_d0, y_rstr, i, hc_elems, y_sm, params + i * 20u,
                           (uint16_t *)(orow + 0u * o_sstr), (uint16_t *)(orow + 1u * o_sstr),
                           (uint16_t *)(orow + 2u * o_sstr), (uint16_t *)(orow + 3u * o_sstr));
+    }
+    FENCE();
+}
+
+// ============================================================================
+// Primitive 9-11 (NCRISC): Stage-18B Dual-RISC Prefill MXFP4 Scalar Helpers
+//   9  = DS_WCMD_MX_SWIGLU_HALF  (bit-exact second half of pf32_mxfp4_swiglu_active_o2)
+//   10 = DS_WCMD_MX_TILE_HALF    (bit-exact second half of B8 K-tile packing)
+//   11 = DS_WCMD_MX_PACK_W2_HALF (bit-exact second half of pf32_pack_w2_active[_add]_o2)
+// ============================================================================
+[[gnu::noinline, gnu::optimize("O2,no-tree-loop-distribute-patterns")]] static void run_mx_swiglu_half_ncrisc() {
+    const volatile DsMxHalfDesc &d = mx_half_desc();
+    auto *h_stg = (uint16_t *)d.ptr0;
+    const auto *s1_out = (const float *)d.ptr1;
+    const auto *s3_out = (const float *)d.ptr2;
+    const auto *act_w = (const float *)d.ptr3;
+    const uint32_t n_act = d.arg0;
+    const uint32_t rg_stride_f32 = d.arg1;
+    for (uint32_t n = 0u; n < n_act; ++n) {
+        const float wn = act_w[n];
+        uint16_t *hn = h_stg + n * 32u;
+        for (uint32_t st = 0u; st < 2u; ++st) {
+            const float *s1 = s1_out + st * rg_stride_f32 + n * 16u;
+            const float *s3 = s3_out + st * rg_stride_f32 + n * 16u;
+            for (uint32_t r = 0u; r < 16u; ++r) {
+                float gv = s1[r];
+                float uv = s3[r];
+                if (gv > 10.0f) gv = 10.0f;
+                if (uv > 10.0f) uv = 10.0f;
+                else if (uv < -10.0f) uv = -10.0f;
+                hn[st * 16u + r] = ds_math::f32_to_bf16(ds_math::fast_silu(gv) * uv * wn);
+            }
+        }
+    }
+    FENCE();
+}
+
+[[gnu::noinline, gnu::optimize("O2,no-tree-loop-distribute-patterns")]] static void run_mx_tile_half_ncrisc() {
+    const volatile DsMxHalfDesc &d = mx_half_desc();
+    const auto *src_base = (const uint16_t *)d.ptr0;
+    const uint32_t dst_base = d.ptr1;
+    const uint32_t row_stride_bf16 = d.ptr2;
+    const uint32_t dst_grp_stride = d.ptr3;
+    const uint32_t sub_rows = d.arg0;
+    const uint32_t kt_beg = d.arg1;
+    const uint32_t kt_end = d.arg2;
+    const uint32_t rg = (sub_rows + 7u) >> 3;
+    for (uint32_t g = 0u; g < rg; ++g) {
+        const uint32_t g_rows = ((sub_rows - g * 8u) > 8u) ? 8u : (sub_rows - g * 8u);
+        const uint16_t *src_rm = src_base + g * 8u * row_stride_bf16;
+        auto *dst = (uint16_t *)(dst_base + g * dst_grp_stride);
+        for (uint32_t kt = kt_beg; kt < kt_end; ++kt) {
+            const uint32_t k0 = kt << 4;
+            for (uint32_t r = 0u; r < 8u; ++r) {
+                auto *row_d = (uint32_t *)(dst + (kt * 8u + r) * 16u);
+                if (r < g_rows) {
+                    const auto *sr = (const uint32_t *)(src_rm + r * row_stride_bf16 + k0);
+                    for (uint32_t kc = 0u; kc < 8u; ++kc) {
+                        row_d[kc] = sr[kc];
+                    }
+                } else {
+                    for (uint32_t kc = 0u; kc < 8u; ++kc) {
+                        row_d[kc] = 0u;
+                    }
+                }
+            }
+        }
+    }
+    FENCE();
+}
+
+[[gnu::noinline, gnu::optimize("O2,no-tree-loop-distribute-patterns")]] static void run_mx_pack_w2_half_ncrisc() {
+    const volatile DsMxHalfDesc &d = mx_half_desc();
+    auto *dst = (float *)d.ptr0;
+    const auto *out_ring = (const float *)d.ptr1;
+    const bool add_mode = (d.ptr2 != 0u);
+    const uint32_t n_act = d.arg0;
+    const uint32_t rg_stride_f32 = d.arg1;
+    if (add_mode) {
+        for (uint32_t n = 0u; n < n_act; ++n) {
+            float *row_d = dst + n * 256u;
+            for (uint32_t st = 0u; st < 16u; ++st) {
+                const float *src = out_ring + st * rg_stride_f32 + n * 16u;
+                float *dp = row_d + st * 16u;
+                for (uint32_t j = 0u; j < 16u; ++j) {
+                    dp[j] += src[j];
+                }
+            }
+        }
+    } else {
+        for (uint32_t n = 0u; n < n_act; ++n) {
+            float *row_d = dst + n * 256u;
+            for (uint32_t st = 0u; st < 16u; ++st) {
+                const float *src = out_ring + st * rg_stride_f32 + n * 16u;
+                float *dp = row_d + st * 16u;
+                for (uint32_t j = 0u; j < 16u; ++j) {
+                    dp[j] = src[j];
+                }
+            }
+        }
     }
     FENCE();
 }
@@ -1325,6 +1429,18 @@ extern "C" [[gnu::optimize("Os")]] void worker_5r_main() {
         } else if (m.cmd == DS_WCMD_HC_POST_HALF) {
 #if DS_WORKER_RISC == DS_RISC_NCRISC
             run_hc_post_half_ncrisc();
+#endif
+        } else if (m.cmd == DS_WCMD_MX_SWIGLU_HALF) {
+#if DS_WORKER_RISC == DS_RISC_NCRISC
+            run_mx_swiglu_half_ncrisc();
+#endif
+        } else if (m.cmd == DS_WCMD_MX_TILE_HALF) {
+#if DS_WORKER_RISC == DS_RISC_NCRISC
+            run_mx_tile_half_ncrisc();
+#endif
+        } else if (m.cmd == DS_WCMD_MX_PACK_W2_HALF) {
+#if DS_WORKER_RISC == DS_RISC_NCRISC
+            run_mx_pack_w2_half_ncrisc();
 #endif
         }
         FENCE();

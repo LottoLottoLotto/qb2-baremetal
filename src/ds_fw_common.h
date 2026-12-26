@@ -241,6 +241,9 @@
 #define DS_WCMD_ATTN_HALF           6u // Stage-6C: Dual-RISC (NCRISC) second half of MLA attention KV range
 #define DS_WCMD_HC_DOT_HALF         7u // Stage-10C: Dual-RISC (NCRISC) second half of Sinkhorn fn dot
 #define DS_WCMD_HC_POST_HALF        8u // Stage-10C: Dual-RISC (NCRISC) second half of Sinkhorn hc_post
+#define DS_WCMD_MX_SWIGLU_HALF      9u // Stage-18B: Dual-RISC (NCRISC) second half of pf32_mxfp4_swiglu_active_o2
+#define DS_WCMD_MX_TILE_HALF        10u // Stage-18B: Dual-RISC (NCRISC) second half of B8 K-tile packing
+#define DS_WCMD_MX_PACK_W2_HALF     11u // Stage-18B: Dual-RISC (NCRISC) second half of pf32_pack_w2_active[_add]_o2
 
 // Layer flags in DsLayerDesc::flags
 #define DS_LAYER_FLAG_HAS_FAR_SRC   (1u << 0) // Source layer (2, 8, 14, 20)
@@ -533,6 +536,19 @@ struct alignas(64) DsHcPostHalfDesc {
     uint32_t _pad[1];
 };
 static_assert(sizeof(DsHcPostHalfDesc) <= 256u, "DsHcPostHalfDesc exceeds 256 B");
+
+// Stage-18B: Shared descriptor for Dual-RISC MXFP4 scalar helpers (DS_WCMD_MX_*_HALF) at DS_L1_HC4_DESC_ADDR.
+struct alignas(64) DsMxHalfDesc {
+    uint32_t ptr0;   // swiglu: h_stg;    tile: src_rm;          pack_w2: dst
+    uint32_t ptr1;   // swiglu: s1_out;   tile: dst_l1;          pack_w2: out_ring
+    uint32_t ptr2;   // swiglu: s3_out;   tile: row_stride_bf16; pack_w2: add_mode (0=copy, 1=add)
+    uint32_t ptr3;   // swiglu: act_w;    tile: dst_grp_stride;  pack_w2: unused
+    uint32_t arg0;   // swiglu: n_act;    tile: sub_rows;        pack_w2: n_act
+    uint32_t arg1;   // swiglu: rg_str;   tile: kt_beg;          pack_w2: rg_str
+    uint32_t arg2;   // swiglu: unused;   tile: kt_end;          pack_w2: unused
+    uint32_t _pad[9];
+};
+static_assert(sizeof(DsMxHalfDesc) <= 256u, "DsMxHalfDesc exceeds 256 B");
 
 // Descriptor for DS_WCMD_MXFP4_UNPACK_MATMUL at DS_L1_MXFP4_DESC_ADDR (256 B).
 struct alignas(64) DsMxfp4OpDesc {
