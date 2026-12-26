@@ -1207,25 +1207,45 @@ static inline void noc_drain_all() {
 }
 
 [[gnu::noinline, gnu::optimize("O2")]] static float dot_bf16_512_o2(const float *qh, const uint16_t *kvk) {
+    const auto *kv32 = (const uint32_t *)kvk;
+    constexpr uint32_t kHiMask = 0xFFFF0000u;
     float d0 = 0.0f;
     float d1 = 0.0f;
     float d2 = 0.0f;
     float d3 = 0.0f;
-    for (uint32_t d = 0u; d < 512u; d += 4u) {
-        d0 += qh[d + 0u] * ds_math::bf16_to_f32(kvk[d + 0u]);
-        d1 += qh[d + 1u] * ds_math::bf16_to_f32(kvk[d + 1u]);
-        d2 += qh[d + 2u] * ds_math::bf16_to_f32(kvk[d + 2u]);
-        d3 += qh[d + 3u] * ds_math::bf16_to_f32(kvk[d + 3u]);
+    for (uint32_t d = 0u; d < 512u; d += 8u) {
+        const uint32_t p0 = kv32[(d >> 1) + 0u];
+        const uint32_t p1 = kv32[(d >> 1) + 1u];
+        const uint32_t p2 = kv32[(d >> 1) + 2u];
+        const uint32_t p3 = kv32[(d >> 1) + 3u];
+        d0 += qh[d + 0u] * ds_math::u2f(p0 << 16);
+        d1 += qh[d + 1u] * ds_math::u2f(p0 & kHiMask);
+        d2 += qh[d + 2u] * ds_math::u2f(p1 << 16);
+        d3 += qh[d + 3u] * ds_math::u2f(p1 & kHiMask);
+        d0 += qh[d + 4u] * ds_math::u2f(p2 << 16);
+        d1 += qh[d + 5u] * ds_math::u2f(p2 & kHiMask);
+        d2 += qh[d + 6u] * ds_math::u2f(p3 << 16);
+        d3 += qh[d + 7u] * ds_math::u2f(p3 & kHiMask);
     }
     return (d0 + d1) + (d2 + d3);
 }
 
 [[gnu::noinline, gnu::optimize("O2")]] static void axpy_bf16_512_o2(float *o_h, float pk, const uint16_t *kvk) {
-    for (uint32_t d = 0u; d < 512u; d += 4u) {
-        o_h[d + 0u] += pk * ds_math::bf16_to_f32(kvk[d + 0u]);
-        o_h[d + 1u] += pk * ds_math::bf16_to_f32(kvk[d + 1u]);
-        o_h[d + 2u] += pk * ds_math::bf16_to_f32(kvk[d + 2u]);
-        o_h[d + 3u] += pk * ds_math::bf16_to_f32(kvk[d + 3u]);
+    const auto *kv32 = (const uint32_t *)kvk;
+    constexpr uint32_t kHiMask = 0xFFFF0000u;
+    for (uint32_t d = 0u; d < 512u; d += 8u) {
+        const uint32_t p0 = kv32[(d >> 1) + 0u];
+        const uint32_t p1 = kv32[(d >> 1) + 1u];
+        const uint32_t p2 = kv32[(d >> 1) + 2u];
+        const uint32_t p3 = kv32[(d >> 1) + 3u];
+        o_h[d + 0u] += pk * ds_math::u2f(p0 << 16);
+        o_h[d + 1u] += pk * ds_math::u2f(p0 & kHiMask);
+        o_h[d + 2u] += pk * ds_math::u2f(p1 << 16);
+        o_h[d + 3u] += pk * ds_math::u2f(p1 & kHiMask);
+        o_h[d + 4u] += pk * ds_math::u2f(p2 << 16);
+        o_h[d + 5u] += pk * ds_math::u2f(p2 & kHiMask);
+        o_h[d + 6u] += pk * ds_math::u2f(p3 << 16);
+        o_h[d + 7u] += pk * ds_math::u2f(p3 & kHiMask);
     }
 }
 

@@ -604,9 +604,10 @@ int main(int argc, char **argv) {
         const double dsp_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_dsp0).count();
         std::printf("[PASS] All 3 DSpark layers + 384 MXFP4 experts + BFP4_b Draft LM Head loaded in %.1f s\n", dsp_sec);
 
-        // 3. Initialize DsExpertStore with 2,048 host RAM slots (~36.7 GiB demand-paged) & fill 100% of GDDR6 pool!
+        // 3. Initialize DsExpertStore with 6,000 host RAM slots (~110 GiB demand-paged) & fill 100% of GDDR6 pool:
+        //    pin all of experts.bin (3,260 fixed) and pre-populate all remaining 2,478 slots as evictable LRU!
         ds::DsExpertStore store;
-        if (!store.init(2048u, plan.expert_pool_num_slots, plan.expert_pool_dram_addr, plan.expert_slot_stride, false,
+        if (!store.init(6000u, plan.expert_pool_num_slots, plan.expert_pool_dram_addr, plan.expert_slot_stride, false,
                         &err)) {
             throw std::runtime_error("store.init failed: " + err);
         }
@@ -618,13 +619,14 @@ int main(int argc, char **argv) {
         if (!ds::ds_load_expert_use_npy(kExpertUsePath, expert_counts, nullptr, &err)) {
             throw std::runtime_error("ds_load_expert_use_npy failed: " + err);
         }
-        const size_t fixed_hot = (plan.expert_pool_num_slots > 256u) ? (plan.expert_pool_num_slots - 256u)
+        const size_t max_fixed = (plan.expert_pool_num_slots > 256u) ? (plan.expert_pool_num_slots - 256u)
                                                                      : (plan.expert_pool_num_slots / 2u);
+        const size_t fixed_hot = std::min<size_t>(packed.num_experts(), max_fixed);
         const auto t_pre0 = std::chrono::steady_clock::now();
         const size_t n_preloaded =
             store.preload_hot_experts(expert_counts, fixed_hot, true, &err, plan.expert_pool_num_slots);
         const double pre_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_pre0).count();
-        std::printf("[PASS] Preloaded %zu/%u hot experts (%u fixed + %zu LRU) into GDDR6 in %.1f s\n",
+        std::printf("[PASS] Preloaded %zu/%u hot experts (%u fixed + %zu LRU, 6000 host RAM slots) into GDDR6 in %.1f s\n",
                     n_preloaded, plan.expert_pool_num_slots, store.fixed_count(),
                     n_preloaded - size_t(store.fixed_count()), pre_sec);
 
@@ -895,6 +897,9 @@ int main(int argc, char **argv) {
             const auto stats_after = store.stats();
             const uint64_t dhits = stats_after.hits - stats_before.hits;
             const uint64_t dmiss = stats_after.misses - stats_before.misses;
+            const uint64_t dhost_hits = stats_after.host_hits - stats_before.host_hits;
+            const double dpack_ms = double(stats_after.pack_ns - stats_before.pack_ns) * 1.0e-6;
+            const double ddma_ms = double(stats_after.dma_ns - stats_before.dma_ns) * 1.0e-6;
             const double hit_pct = (dhits + dmiss > 0u) ? (100.0 * double(dhits) / double(dhits + dmiss)) : 100.0;
             const double total_ms = sum_draft_ms + sum_vfy.tot;
             const double avg_acc = (spec_steps > 0u) ? (double(total_accepted) / double(spec_steps)) : 0.0;
@@ -915,6 +920,9 @@ int main(int argc, char **argv) {
                             sum_vfy.router * inv, sum_vfy.shared * inv, sum_vfy.mxfp4 * inv,
                             sum_vfy.engram * inv, sum_vfy.lmhead * inv,
                             double(sum_uniq_exp) / double(spec_steps * DS_NUM_LAYERS));
+                std::printf("  Wait breakdown (incl. prefill): pack=%.2f ms (%.2f ms/step) | dma=%.2f ms (%.2f ms/step) | host_ram_hits=%llu\n",
+                            dpack_ms, dpack_ms * inv, ddma_ms, ddma_ms * inv,
+                            static_cast<unsigned long long>(dhost_hits));
             }
             std::printf("  Expert cache: hits=%llu misses=%llu (%.1f%% hit rate)\n",
                         static_cast<unsigned long long>(dhits), static_cast<unsigned long long>(dmiss), hit_pct);

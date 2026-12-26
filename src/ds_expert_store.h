@@ -200,9 +200,12 @@ inline void ds_upload_expert_to_slot(SessionT &session, uint64_t slot_dram_addr,
 struct DsExpertStoreStats {
     uint64_t hits = 0u;
     uint64_t misses = 0u;
+    uint64_t host_hits = 0u;
     uint64_t evictions = 0u;
     uint64_t disk_reads = 0u;
     uint64_t uploads = 0u;
+    uint64_t pack_ns = 0u;
+    uint64_t dma_ns = 0u;
 };
 
 // Host hugepage expert cache + on-card LRU slot manager with ds_slot_table[40][384].

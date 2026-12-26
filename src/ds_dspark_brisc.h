@@ -292,18 +292,25 @@ namespace {
             auto *o_stg = (uint16_t *)DS_L1_H_NORM_ADDR;
             for (uint32_t d = 0u; d < DS_HEAD_DIM; ++d) o_stg[d] = ds_math::f32_to_bf16(oh[d]);
             FENCE();
-            noc0_write_sync(c.dram_noc0[b], scr + kDspScrOAll + h * 1024u, DS_L1_H_NORM_ADDR, 1024u);
+            const uint32_t dst_lead = DS_L1_Y_ADDR + b * 16384u + h * 1024u;
+            if (rank == 0u) {
+                memcpy((void *)dst_lead, (const void *)DS_L1_H_NORM_ADDR, 1024u);
+            } else {
+                noc0_write_sync(c.lead_coord, dst_lead, DS_L1_H_NORM_ADDR, 1024u);
+            }
         }
         sync_chip();
     }
 
-    // 6. Block-diagonal wo_a (2 groups/chip: [1024, 4096] each, m_rows = 5!)
-    constexpr uint32_t kWoAOutL1 = kDspXUntiledL1 + 0xA000u; // 0x05E000..0x063000 (20 KiB, non-overlapping!)
+    // 6. Block-diagonal wo_a (2 groups/chip: [1024, 4096] each, m_rows = 5! Zero o_all DRAM spill!)
+    constexpr uint32_t kWoAOutL1 = kDspXUntiledL1 + 0xA000u; // 0x0B2000..0x0B7000 (20 KiB, non-overlapping!)
     for (uint32_t grp = 0u; grp < 2u; ++grp) {
         if (rank == 0u) {
             for (uint32_t b = 0u; b < DS_DSPARK_BLOCK_SIZE; ++b) {
-                noc0_read_sync(c.dram_noc0[b], scr + kDspScrOAll + grp * 8192u, kDspXUntiledL1 + b * 8192u, 8192u);
+                memcpy((void *)(kDspXUntiledL1 + b * 8192u),
+                       (const void *)(DS_L1_Y_ADDR + b * 16384u + grp * 8192u), 8192u);
             }
+            FENCE();
         }
         dspark_mvmul_generic(ld.attn_wo_a_addr + grp * 8u * (4096u * 17u), 1024u, 4096u, DS_DSPARK_BLOCK_SIZE, 0u,
                              kDspXUntiledL1, DS_L1_SCRATCH_ADDR, false, true);
@@ -430,6 +437,7 @@ namespace {
             dspark_tile_x_to_l1((const uint16_t *)kDspXUntiledL1, DS_DSPARK_BLOCK_SIZE, DS_DIM, DS_L1_X_ACT_ADDR);
             noc0_mcast_all(DS_L1_X_ACT_ADDR, DS_L1_X_ACT_ADDR, DS_DIM * 16u, false);
             noc0_mcast_all(kDspHNormTiledSave, DS_L1_X_ACT_ADDR, DS_DIM * 16u, true);
+            noc0_mcast_all(kDspHNormUntiledSave, kDspXUntiledL1, DS_DSPARK_BLOCK_SIZE * DS_DIM * 2u, true);
         }
         sync_chip();
 

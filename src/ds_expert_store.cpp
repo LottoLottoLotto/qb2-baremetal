@@ -14,6 +14,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
+#include <chrono>
 #include <condition_variable>
 #include <cstring>
 #include <exception>
@@ -1320,12 +1321,19 @@ bool DsExpertStore::require(uint16_t layer, const uint16_t *experts, size_t coun
     for (size_t m = 0u; m < misses.size(); ++m) {
         if (misses[m].need_load) {
             to_load.push_back(m);
-        } else if (misses[m].host_slot >= 0 && upload_fn_) {
-            uint8_t *ptrs[DS_NUM_CHIPS];
-            host_slot_ptrs(static_cast<uint32_t>(misses[m].host_slot), ptrs);
-            const uint8_t *cptrs[DS_NUM_CHIPS] = {ptrs[0], ptrs[1], ptrs[2], ptrs[3]};
-            upload_fn_(misses[m].card_slot, slot_dram_address(misses[m].card_slot), cptrs);
-            stats_.uploads++;
+        } else if (misses[m].host_slot >= 0) {
+            stats_.host_hits++;
+            if (upload_fn_) {
+                uint8_t *ptrs[DS_NUM_CHIPS];
+                host_slot_ptrs(static_cast<uint32_t>(misses[m].host_slot), ptrs);
+                const uint8_t *cptrs[DS_NUM_CHIPS] = {ptrs[0], ptrs[1], ptrs[2], ptrs[3]};
+                const auto t_dma0 = std::chrono::steady_clock::now();
+                upload_fn_(misses[m].card_slot, slot_dram_address(misses[m].card_slot), cptrs);
+                stats_.dma_ns += uint64_t(
+                    std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t_dma0)
+                        .count());
+                stats_.uploads++;
+            }
         }
     }
 
@@ -1352,6 +1360,7 @@ bool DsExpertStore::require(uint16_t layer, const uint16_t *experts, size_t coun
 
             std::vector<bool> ok(cn, true);
             std::vector<std::string> errs(cn);
+            const auto t_pack0 = std::chrono::steady_clock::now();
             ds_pack_thread_pool().parallel_for(cn, 8u, [&](size_t j) {
                 const uint16_t e = misses[to_load[c0 + j]].expert;
                 uint8_t *ptrs[DS_NUM_CHIPS];
@@ -1362,6 +1371,9 @@ bool DsExpertStore::require(uint16_t layer, const uint16_t *experts, size_t coun
                     ok[j] = ds_pack_expert_from_safetensors(*sf_, layer, e, ptrs, &errs[j]);
                 }
             });
+            stats_.pack_ns += uint64_t(
+                std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t_pack0)
+                    .count());
 
             for (size_t j = 0u; j < cn; ++j) {
                 if (!ok[j]) {
@@ -1384,7 +1396,11 @@ bool DsExpertStore::require(uint16_t layer, const uint16_t *experts, size_t coun
                     uint8_t *ptrs[DS_NUM_CHIPS];
                     host_slot_ptrs(hs, ptrs);
                     const uint8_t *cptrs[DS_NUM_CHIPS] = {ptrs[0], ptrs[1], ptrs[2], ptrs[3]};
+                    const auto t_dma0 = std::chrono::steady_clock::now();
                     upload_fn_(misses[mi].card_slot, slot_dram_address(misses[mi].card_slot), cptrs);
+                    stats_.dma_ns += uint64_t(
+                        std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t_dma0)
+                            .count());
                     stats_.uploads++;
                 }
             }
