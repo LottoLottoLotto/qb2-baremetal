@@ -361,7 +361,7 @@ def rules(ctx):
              '-Wl,--no-warn-rwx-segments', '-o', f'_out/{w_name}.elf',
              'src/worker_5r_entry.S', 'src/worker_ds_dec.cpp'],
         )
-    for ds_file in ('ds_safetensors.cpp', 'ds_expert_store.cpp', 'test_ds_store.cpp'):
+    for ds_file in ('ds_safetensors.cpp', 'ds_expert_store.cpp', 'ds_model_loader.cpp', 'test_ds_store.cpp'):
         ds_obj = f'_out/{ds_file.replace(".cpp", ".o")}'
         ctx.rule(ds_obj, f'src/{ds_file}',
                  cmd=['g++', *compile_opts, '-MMD', '-c', f'src/{ds_file}', '-o', ds_obj],
@@ -372,6 +372,9 @@ def rules(ctx):
     ctx.rule('_out/test_ds_stage2_matmul.o', ['src/test_ds_stage2_matmul.cpp', *ds_fw_incs],
              cmd=['g++', *compile_opts, '-MMD', '-c', 'src/test_ds_stage2_matmul.cpp', '-o', '_out/test_ds_stage2_matmul.o'],
              depfile='_out/test_ds_stage2_matmul.d')
+    ctx.rule('_out/test_ds_stage3_layer0.o', ['src/test_ds_stage3_layer0.cpp', *ds_fw_incs],
+             cmd=['g++', *compile_opts, '-MMD', '-c', 'src/test_ds_stage3_layer0.cpp', '-o', '_out/test_ds_stage3_layer0.o'],
+             depfile='_out/test_ds_stage3_layer0.d')
     ds_store_test_objs = ['_out/test_ds_store.o', '_out/ds_safetensors.o', '_out/ds_expert_store.o', '_out/yyjson.o']
     ctx.rule('_out/test-ds-store', ds_store_test_objs,
              cmd=['g++', *compile_opts, *ds_store_test_objs, '-o', '_out/test-ds-store', '-lpthread'])
@@ -385,4 +388,10 @@ def rules(ctx):
                       '_out/ds_safetensors.o', '_out/ds_expert_store.o', '_out/yyjson.o', '_out/json.o']
     ctx.rule('_out/test-ds-stage2-matmul', ds_stage2_objs,
              cmd=['g++', *compile_opts, *ds_stage2_objs, '-o', '_out/test-ds-stage2-matmul', '-ldl', '-lpthread'])
+    ds_stage3_objs = ['_out/test_ds_stage3_layer0.o', '_out/tt_backend.o', '_out/tensor.o', '_out/requant.o',
+                      '_out/unicode.o', '_out/tt_matvec_v3.o', '_out/tt_matvec_v4.o',
+                      '_out/ds_safetensors.o', '_out/ds_expert_store.o', '_out/ds_model_loader.o',
+                      '_out/yyjson.o', '_out/json.o']
+    ctx.rule('_out/test-ds-stage3-layer0', ds_stage3_objs,
+             cmd=['g++', *compile_opts, *ds_stage3_objs, '-o', '_out/test-ds-stage3-layer0', '-ldl', '-lpthread'])
     # --- /DEEPSEEK_V41_STORE ---

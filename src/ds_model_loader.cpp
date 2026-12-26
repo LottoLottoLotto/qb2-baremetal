@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "ds_model_loader.h"
+#include "nc_ttq.h"
 
 #include <algorithm>
 #include <bit>
@@ -34,6 +35,13 @@ inline uint32_t striped_ch_bytes(uint64_t total_chip_bytes) noexcept {
 inline uint32_t bfp8_matrix_chip_bytes(uint32_t rows, uint32_t cols) noexcept {
     const uint64_t tiles = uint64_t(rows / kTileDim) * uint64_t(cols / kTileDim);
     return static_cast<uint32_t>(tiles * DS_BFP8_TILE_BYTES);
+}
+
+inline uint32_t bfp8_strip_ch_bytes(uint32_t rows, uint32_t cols) noexcept {
+    const uint32_t n_strips = rows / kFaceDim;
+    const uint32_t max_per_ch = (n_strips + DS_DRAM_CHANNELS - 1u) / DS_DRAM_CHANNELS;
+    const uint32_t strip_b = (cols / kFaceDim) * 272u;
+    return align_up_u32(max_per_ch * strip_b, kDramAlign);
 }
 
 inline uint64_t fp8_matrix_chip_bytes(uint32_t rows, uint32_t cols) noexcept {
@@ -170,21 +178,22 @@ DsDramPlan compute_dram_plan(const DsDramPlanConfig &cfg) {
         return static_cast<uint32_t>(off);
     };
 
-    // Common per-layer byte sizes (per chip):
-    const uint32_t wq_a_ch = striped_ch_bytes(fp8_matrix_chip_bytes(DS_Q_LORA_RANK, DS_WIDTH));
-    const uint32_t wkv_ch = striped_ch_bytes(fp8_matrix_chip_bytes(DS_HEAD_DIM, DS_WIDTH));
-    const uint32_t wq_b_ch = striped_ch_bytes(fp8_matrix_chip_bytes(DS_WQ_B_OUT / DS_NUM_CHIPS, DS_Q_LORA_RANK));
-    const uint32_t wo_a_ch = striped_ch_bytes(fp8_matrix_chip_bytes(DS_WO_A_OUT / DS_NUM_CHIPS, DS_WO_A_IN));
-    const uint32_t wo_b_ch = striped_ch_bytes(fp8_matrix_chip_bytes(DS_WIDTH, DS_WO_A_OUT / DS_NUM_CHIPS));
+    // Common per-layer byte sizes (per chip, sized for both raw FP8 and 16-row BFP8_STRIP):
+    const uint32_t wq_a_ch = bfp8_strip_ch_bytes(DS_Q_LORA_RANK, DS_WIDTH);
+    const uint32_t wkv_ch = bfp8_strip_ch_bytes(DS_HEAD_DIM, DS_WIDTH);
+    const uint32_t wq_b_ch = bfp8_strip_ch_bytes(DS_WQ_B_OUT / DS_NUM_CHIPS, DS_Q_LORA_RANK);
+    const uint32_t wo_a_ch = bfp8_strip_ch_bytes(DS_WO_A_OUT / DS_NUM_CHIPS, DS_WO_A_IN);
+    const uint32_t wo_b_ch = bfp8_strip_ch_bytes(DS_WIDTH, DS_WO_A_OUT / DS_NUM_CHIPS);
     const uint32_t attn_meta_ch = align_up_u32((DS_Q_LORA_RANK + DS_HEAD_DIM + DS_NUM_ATTN_HEADS) * 4u, kDramAlign);
 
-    // Sinkhorn hc_{attn,ffn}: fn[24, 20480] + scale[3] + base[24] + norm[5120] in FP32, 8-ch striped.
-    const uint64_t hc_total_bytes = (uint64_t(DS_HC_FN_ROWS) * DS_HC_FN_COLS + DS_HC_SCALE_LEN +
-                                     DS_HC_FN_ROWS + DS_WIDTH) * sizeof(float);
-    const uint32_t hc_ch = striped_ch_bytes(hc_total_bytes);
+    // Sinkhorn hc_{attn,ffn}: 3 rows/ch x 81,920 B + 2,560 B norm slice + 128 B scale/base = 248,448 B/ch.
+    const uint32_t hc_ch = align_up_u32(3u * DS_HC_FN_COLS * sizeof(float) +
+                                        (DS_WIDTH / DS_DRAM_CHANNELS) * sizeof(float) + 128u,
+                                        kDramAlign);
 
-    // Shared experts w1, w3 ([576, 5120] BFP8) and w2 ([5120, 576] BFP8), 8-ch striped.
-    const uint32_t shared_w_ch = striped_ch_bytes(bfp8_matrix_chip_bytes(DS_MOE_HIDDEN_CHIP, DS_WIDTH));
+    // Shared experts w1, w3 ([576, 5120] BFP8_STRIP: 36 strips -> max 5/ch) and w2 ([5120, 576]: 40/ch).
+    const uint32_t shared_w13_ch = bfp8_strip_ch_bytes(DS_MOE_HIDDEN_CHIP, DS_WIDTH);
+    const uint32_t shared_w2_ch = bfp8_strip_ch_bytes(DS_WIDTH, DS_MOE_HIDDEN_CHIP);
 
     // SWA-128 ring: [160, 512] BF16 = 163,840 B/chip, 8-ch striped.
     const uint32_t swa_ch = striped_ch_bytes(uint64_t(DS_SWA_RING) * DS_HEAD_DIM * sizeof(uint16_t));
@@ -224,9 +233,9 @@ DsDramPlan compute_dram_plan(const DsDramPlanConfig &cfg) {
         d.router_gate_addr = alloc(p + "router_gate", rtr_gate_ch, plan.main_static_chip_bytes);
         d.router_bias_addr = alloc(p + "router_bias", rtr_bias_ch, plan.main_static_chip_bytes);
 
-        d.shared_w1_addr = alloc(p + "shared_w1", shared_w_ch, plan.main_static_chip_bytes);
-        d.shared_w3_addr = alloc(p + "shared_w3", shared_w_ch, plan.main_static_chip_bytes);
-        d.shared_w2_addr = alloc(p + "shared_w2", shared_w_ch, plan.main_static_chip_bytes);
+        d.shared_w1_addr = alloc(p + "shared_w1", shared_w13_ch, plan.main_static_chip_bytes);
+        d.shared_w3_addr = alloc(p + "shared_w3", shared_w13_ch, plan.main_static_chip_bytes);
+        d.shared_w2_addr = alloc(p + "shared_w2", shared_w2_ch, plan.main_static_chip_bytes);
 
         d.expert_table_addr = plan.expert_table_dram_addr + l * static_cast<uint32_t>(sizeof(DsExpertSlotTable));
 
@@ -294,9 +303,9 @@ DsDramPlan compute_dram_plan(const DsDramPlanConfig &cfg) {
         d.router_gate_addr = alloc(p + "router_gate", dspark_rtr_ch, plan.dspark_chip_bytes);
         d.router_bias_addr = alloc(p + "router_bias", dspark_bias_ch, plan.dspark_chip_bytes);
 
-        d.shared_w1_addr = alloc(p + "shared_w1", shared_w_ch, plan.dspark_chip_bytes);
-        d.shared_w3_addr = alloc(p + "shared_w3", shared_w_ch, plan.dspark_chip_bytes);
-        d.shared_w2_addr = alloc(p + "shared_w2", shared_w_ch, plan.dspark_chip_bytes);
+        d.shared_w1_addr = alloc(p + "shared_w1", shared_w13_ch, plan.dspark_chip_bytes);
+        d.shared_w3_addr = alloc(p + "shared_w3", shared_w13_ch, plan.dspark_chip_bytes);
+        d.shared_w2_addr = alloc(p + "shared_w2", shared_w2_ch, plan.dspark_chip_bytes);
     }
 
     if (cfg.include_dspark) {
@@ -822,6 +831,138 @@ bool ds_pack_norm_fp32(const DsSafetensors &st, std::string_view name, uint32_t 
     const auto *src = reinterpret_cast<const uint16_t *>(t->data);
     for (uint32_t i = 0u; i < expected_len; ++i) {
         out_fp32[i] = DsSafetensors::bf16_to_f32(src[i]);
+    }
+    return true;
+}
+
+bool ds_pack_bfp8_strip_4chip(const DsSafetensors &st, std::string_view weight_name,
+                              std::string_view scale_name, DsShardMode mode,
+                              DsStriped4Chip &out, std::string *err) {
+    std::vector<float> fp32;
+    uint32_t rows = 0u;
+    uint32_t cols = 0u;
+    if (!ds_dequant_tensor_to_fp32(st, weight_name, scale_name, fp32, rows, cols, err)) {
+        return false;
+    }
+
+    uint32_t chip_rows = rows;
+    uint32_t chip_cols = cols;
+    if (mode == DsShardMode::ColParallel) {
+        if ((rows % DS_NUM_CHIPS) != 0u) {
+            if (err) *err = "ds_pack_bfp8_strip_4chip: rows not divisible by 4 for ColParallel";
+            return false;
+        }
+        chip_rows = rows / DS_NUM_CHIPS;
+    } else if (mode == DsShardMode::RowParallel) {
+        if ((cols % DS_NUM_CHIPS) != 0u) {
+            if (err) *err = "ds_pack_bfp8_strip_4chip: cols not divisible by 4 for RowParallel";
+            return false;
+        }
+        chip_cols = cols / DS_NUM_CHIPS;
+    }
+    if ((chip_rows % 16u) != 0u || (chip_cols % 64u) != 0u) {
+        if (err) *err = "ds_pack_bfp8_strip_4chip: chip shape must be 16-row x 64-col aligned";
+        return false;
+    }
+
+    const uint32_t n_strips = chip_rows / 16u;
+    const size_t strip_b = size_t(chip_cols / 16u) * 272u;
+    std::vector<float> rows16;
+    if (mode == DsShardMode::RowParallel) {
+        rows16.resize(size_t(16u) * chip_cols);
+    }
+
+    auto pack_one_chip = [&](uint32_t chip, uint32_t r_base, uint32_t c_base) {
+        auto &banks = out.banks[chip];
+        for (uint32_t ch = 0u; ch < DS_DRAM_CHANNELS; ++ch) {
+            const size_t ch_strips = (n_strips > ch) ? ((n_strips - 1u - ch) / DS_DRAM_CHANNELS + 1u) : 0u;
+            banks[ch].assign(ch_strips * strip_b, 0u);
+        }
+        for (uint32_t s = 0u; s < n_strips; ++s) {
+            const float *src16 = nullptr;
+            if (mode == DsShardMode::RowParallel) {
+                for (uint32_t r = 0u; r < 16u; ++r) {
+                    std::memcpy(rows16.data() + size_t(r) * chip_cols,
+                                fp32.data() + size_t(r_base + s * 16u + r) * cols + c_base,
+                                size_t(chip_cols) * sizeof(float));
+                }
+                src16 = rows16.data();
+            } else {
+                src16 = fp32.data() + size_t(r_base + s * 16u) * cols;
+            }
+            const uint32_t ch = s & 7u;
+            const size_t off = size_t(s >> 3) * strip_b;
+            nc::pack_bfp8_strip_chunked(src16, chip_cols, banks[ch].data() + off);
+        }
+    };
+
+    if (mode == DsShardMode::Replicated) {
+        pack_one_chip(0u, 0u, 0u);
+        for (uint32_t c = 1u; c < DS_NUM_CHIPS; ++c) {
+            out.banks[c] = out.banks[0];
+        }
+    } else {
+        for (uint32_t c = 0u; c < DS_NUM_CHIPS; ++c) {
+            const uint32_t r_base = (mode == DsShardMode::ColParallel) ? (c * chip_rows) : 0u;
+            const uint32_t c_base = (mode == DsShardMode::RowParallel) ? (c * chip_cols) : 0u;
+            pack_one_chip(c, r_base, c_base);
+        }
+    }
+    return true;
+}
+
+bool ds_pack_hc_and_norm_decode_4chip(const DsSafetensors &st, std::string_view prefix,
+                                      std::string_view hc_kind, std::string_view norm_name,
+                                      DsStriped4Chip &out, std::string *err) {
+    const std::string p(prefix);
+    const std::string hk(hc_kind);
+    const DsTensorView *fn = st.find(p + hk + "_fn");
+    const DsTensorView *sc = st.find(p + hk + "_scale");
+    const DsTensorView *bs = st.find(p + hk + "_base");
+    const DsTensorView *nm = st.find(norm_name);
+    if (!fn || !sc || !bs || !nm) {
+        if (err) *err = "ds_pack_hc_and_norm_decode_4chip: missing tensor under " + p + hk;
+        return false;
+    }
+    if (fn->dtype != DsDtype::F32 || sc->dtype != DsDtype::F32 ||
+        bs->dtype != DsDtype::F32 || nm->dtype != DsDtype::BF16) {
+        if (err) *err = "ds_pack_hc_and_norm_decode_4chip: unexpected dtype under " + p + hk;
+        return false;
+    }
+
+    constexpr size_t kRowBytes = size_t(DS_HC_FN_COLS) * sizeof(float); // 81,920 B
+    constexpr size_t kFnChBytes = 3u * kRowBytes;                       // 245,760 B
+    constexpr size_t kNormPerCh = (DS_WIDTH / DS_DRAM_CHANNELS) * sizeof(float); // 2,560 B
+
+    std::array<std::vector<uint8_t>, DS_DRAM_CHANNELS> ch_bufs;
+    for (uint32_t ch = 0u; ch < DS_DRAM_CHANNELS; ++ch) {
+        const size_t sz = kFnChBytes + kNormPerCh + ((ch == 0u) ? 128u : 0u);
+        ch_bufs[ch].assign(sz, 0u);
+    }
+
+    // 24 rows of fn[24, 20480] FP32 -> row r on channel (r & 7) at offset (r >> 3) * 81920
+    for (uint32_t r = 0u; r < DS_HC_FN_ROWS; ++r) {
+        const uint32_t ch = r & 7u;
+        const size_t off = size_t(r >> 3) * kRowBytes;
+        std::memcpy(ch_bufs[ch].data() + off, fn->data + size_t(r) * kRowBytes, kRowBytes);
+    }
+
+    // norm[5120] BF16 -> FP32, 640 floats (2,560 B) per channel at offset kFnChBytes
+    const auto *nm_bf16 = reinterpret_cast<const uint16_t *>(nm->data);
+    for (uint32_t ch = 0u; ch < DS_DRAM_CHANNELS; ++ch) {
+        auto *dst = reinterpret_cast<float *>(ch_bufs[ch].data() + kFnChBytes);
+        for (uint32_t i = 0u; i < DS_WIDTH / DS_DRAM_CHANNELS; ++i) {
+            dst[i] = DsSafetensors::bf16_to_f32(nm_bf16[ch * (DS_WIDTH / DS_DRAM_CHANNELS) + i]);
+        }
+    }
+
+    // scale[3] + base[24] FP32 on channel 0 at offset kFnChBytes + kNormPerCh
+    auto *meta = reinterpret_cast<float *>(ch_bufs[0].data() + kFnChBytes + kNormPerCh);
+    std::memcpy(meta, sc->data, DS_HC_SCALE_LEN * sizeof(float));
+    std::memcpy(meta + DS_HC_SCALE_LEN, bs->data, DS_HC_FN_ROWS * sizeof(float));
+
+    for (uint32_t chip = 0u; chip < DS_NUM_CHIPS; ++chip) {
+        out.banks[chip] = ch_bufs;
     }
     return true;
 }

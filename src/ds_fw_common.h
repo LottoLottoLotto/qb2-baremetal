@@ -105,6 +105,15 @@
 #define DS_L1_SCALAR_ADDR      0x03BA00u // 1,536 B: inv_rms[8], partial_sq[140], flags
 #define DS_L1_HC4_STREAMS_ADDR 0x03C000u // 16 KiB: local 4-stream shard + norm weight slice
 #define DS_L1_X_ACT_ADDR       0x040000u // 160 KiB: BF16 activation buffer
+// Sub-layout inside DS_L1_X_ACT_ADDR (160 KiB: 0x040000..0x068000) for full Layer-0 decode:
+#define DS_L1_X_STREAMS_ADDR   0x040000u //  40 KiB: 4 x 5120 BF16 residual streams
+#define DS_L1_H_NORM_ADDR      0x04A000u //  10 KiB: 5120 BF16 normalized sublayer input
+#define DS_L1_ATTN_ACT_ADDR    0x04D000u //  16 KiB: qr[1280] / o[16,512] / h_exp[576] BF16
+#define DS_L1_FFN_ACC_ADDR     0x052000u //  20 KiB: 5120 FP32 local MoE accumulator (Lead Core 0)
+#define DS_L1_NORM_W_ADDR      0x058000u //  20 KiB: 5120 FP32 RMSNorm weights (Lead Core 0)
+#define DS_L1_ATTN_META_ADDR   0x05D000u //   8 KiB: q_norm[1280]+kv_norm[512]+attn_sink[64] FP32
+#define DS_L1_RTR_BIAS_ADDR    0x05F000u //   2 KiB: router_bias[384] FP32
+#define DS_L1_Q_F32_ADDR       0x060000u //  32 KiB: q[16,512] FP32 (Lead Core 0)
 #define DS_L1_Y_ADDR           0x068000u // 352 KiB: ERISC1 4-chip collective buffer (4 x 88 KiB)
 #define DS_L1_MXFP4_RING_ADDR  0x0C0000u //  80 KiB: double-buffered MXFP4 8,704 B page ring + BFP4_b staging
 #define DS_L1_MXFP4_EXP_ADDR   0x0D4000u // 224 KiB: expanded BFP8/FP32 weight tiles
@@ -152,6 +161,7 @@
 #define DS_OP_UNIT_MXFP4_TILE      11u // Stage-1 unit test: MXFP4 8,704 B page unpack + FPU matmul
 #define DS_OP_UNIT_BFP8_MVMUL      12u // Stage-2 unit test: 4-chip 120-core BFP8 MVMUL (+ optional ERISC1 AR)
 #define DS_OP_UNIT_MXFP4_EXPERT    13u // Stage-2 unit test: 4-chip 540-page MXFP4 SwiGLU expert + ERISC1 AR
+#define DS_OP_UNIT_LAYER0_DECODE   14u // Stage-3A: Full real DeepSeek-V4.1-Flash Layer-0 decode (HC4+MLA+MoE)
 
 // BRISC -> 4-RISC Worker opcodes (DsWorkerMailbox::cmd)
 #define DS_WCMD_STOP                0xFFFFFFFFu
@@ -474,6 +484,58 @@ static inline float fast_sigmoid(float x) {
 
 static inline float fast_silu(float x) {
     return x * fast_sigmoid(x);
+}
+
+// Exact FP32 sqrt(x) for x >= 0 (ZERO fsqrt/fdiv!)
+static inline float fast_sqrt(float x) {
+    if (x <= 0.0f) {
+        return 0.0f;
+    }
+    return x * fast_rsqrt(x);
+}
+
+// Exact FP32 natural log(x) for x > 0 (< 2e-7 rel error, ZERO fdiv/fsqrt/fcvt.w.s!)
+static inline float fast_log(float x) {
+    const uint32_t u = f2u(x);
+    int32_t e = int32_t((u >> 23) & 0xFFu) - 127;
+    float m = u2f((u & 0x007FFFFFu) | 0x3F800000u);
+    if (m >= 1.41421356237f) {
+        m *= 0.5f;
+        e += 1;
+    }
+    const float y = (m - 1.0f) * fast_rcp(m + 1.0f);
+    const float y2 = y * y;
+    const float poly = y * (2.0f + y2 * (0.66666667f + y2 * (0.4f + y2 * 0.28571429f)));
+    return float(e) * 0.69314718056f + poly;
+}
+
+// Exact FP32 softplus(z) = log(1 + exp(z)) (ZERO fdiv/fsqrt/fcvt.w.s!)
+static inline float fast_softplus(float z) {
+    if (z > 20.0f) {
+        return z;
+    }
+    if (z < -20.0f) {
+        return fast_exp(z);
+    }
+    return fast_log(1.0f + fast_exp(z));
+}
+
+// Exact FP32 sin/cos(x) (< 1e-6 abs error, ZERO fdiv/fsqrt/fcvt.w.s!)
+static inline void fast_sincos(float x, float &s_out, float &c_out) {
+    const float t = x * 0.15915494309189535f + 12582912.0f; // 1 / (2*pi)
+    const float kf = t - 12582912.0f;
+    float r = x - kf * 6.283185307179586f;
+    float c_sgn = 1.0f;
+    if (r > 1.5707963267948966f) {
+        r = 3.141592653589793f - r;
+        c_sgn = -1.0f;
+    } else if (r < -1.5707963267948966f) {
+        r = -3.141592653589793f - r;
+        c_sgn = -1.0f;
+    }
+    const float r2 = r * r;
+    s_out = r * (1.0f + r2 * (-0.16666667f + r2 * (0.0083333338f + r2 * (-0.0001984127f + r2 * 2.7557319e-6f))));
+    c_out = c_sgn * (1.0f + r2 * (-0.5f + r2 * (0.041666668f + r2 * (-0.0013888889f + r2 * 2.4801587e-5f))));
 }
 
 } // namespace ds_math

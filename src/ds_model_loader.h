@@ -270,6 +270,104 @@ inline bool ds_load_layer_weights(SessionT &session, const DsSafetensors &st, co
     return true;
 }
 
+// Packs a 2D safetensors weight (FP8+E8M0, BF16, or F32) into 4-chip 8-channel striped
+// 16-row BFP8_STRIPs (nc::pack_bfp8_strip_chunked) for DS_WCMD_BFP8_MVMUL.
+bool ds_pack_bfp8_strip_4chip(const DsSafetensors &st, std::string_view weight_name,
+                              std::string_view scale_name, DsShardMode mode,
+                              DsStriped4Chip &out, std::string *err = nullptr);
+
+// Packs Sinkhorn hyper-connection (row-striped fn[24, 20480] on ch = r & 7 + norm[5120] across
+// ch 0..7 + scale[3]+base[24] on ch 0) for instant 1-read/core execution on BRISC.
+bool ds_pack_hc_and_norm_decode_4chip(const DsSafetensors &st, std::string_view prefix,
+                                      std::string_view hc_kind, std::string_view norm_name,
+                                      DsStriped4Chip &out, std::string *err = nullptr);
+
+// Loads, packs (in BFP8_STRIP + row-striped HC4 decode format), and uploads all non-expert
+// weights for layer `layer_idx` (0..39) to all 4 chips at `plan.layers[layer_idx]`.
+template <typename SessionT>
+inline bool ds_load_layer_weights_decode(SessionT &session, const DsSafetensors &st, const DsDramPlan &plan,
+                                         uint32_t layer_idx, std::string *err = nullptr) {
+    if (layer_idx >= DS_NUM_LAYERS) {
+        if (err) *err = "ds_load_layer_weights_decode: layer_idx out of range";
+        return false;
+    }
+    const DsLayerDesc &desc = plan.layers[layer_idx];
+    const std::string prefix = "layers." + std::to_string(layer_idx) + ".";
+
+    // 1. Shared experts (BFP8_STRIP)
+    {
+        DsStriped4Chip w1, w3, w2;
+        if (!ds_pack_bfp8_strip_4chip(st, prefix + "ffn.shared_experts.w1.weight",
+                                      prefix + "ffn.shared_experts.w1.scale",
+                                      DsShardMode::ColParallel, w1, err) ||
+            !ds_pack_bfp8_strip_4chip(st, prefix + "ffn.shared_experts.w3.weight",
+                                      prefix + "ffn.shared_experts.w3.scale",
+                                      DsShardMode::ColParallel, w3, err) ||
+            !ds_pack_bfp8_strip_4chip(st, prefix + "ffn.shared_experts.w2.weight",
+                                      prefix + "ffn.shared_experts.w2.scale",
+                                      DsShardMode::RowParallel, w2, err)) {
+            return false;
+        }
+        ds_upload_striped_4chip(session, desc.shared_w1_addr, w1.banks);
+        ds_upload_striped_4chip(session, desc.shared_w3_addr, w3.banks);
+        ds_upload_striped_4chip(session, desc.shared_w2_addr, w2.banks);
+    }
+
+    // 2. Sinkhorn hc_attn / hc_ffn + RMSNorm (row-striped FP32)
+    {
+        DsStriped4Chip hc_attn, hc_ffn;
+        if (!ds_pack_hc_and_norm_decode_4chip(st, prefix, "hc_attn", prefix + "attn_norm.weight", hc_attn, err) ||
+            !ds_pack_hc_and_norm_decode_4chip(st, prefix, "hc_ffn", prefix + "ffn_norm.weight", hc_ffn, err)) {
+            return false;
+        }
+        ds_upload_striped_4chip(session, desc.hc_attn_addr, hc_attn.banks);
+        ds_upload_striped_4chip(session, desc.hc_ffn_addr, hc_ffn.banks);
+    }
+
+    // 3. Router gate (BFP8_STRIP [384, 5120] replicated) + bias (FP32 [384] ch0)
+    {
+        DsStriped4Chip rtr_gate;
+        if (!ds_pack_bfp8_strip_4chip(st, prefix + "ffn.gate.weight", "",
+                                      DsShardMode::Replicated, rtr_gate, err)) {
+            return false;
+        }
+        const DsTensorView *bias = st.find(prefix + "ffn.gate.bias");
+        if (!bias || bias->dtype != DsDtype::F32) {
+            if (err) *err = "ds_load_layer_weights_decode: missing router bias";
+            return false;
+        }
+        ds_upload_striped_4chip(session, desc.router_gate_addr, rtr_gate.banks);
+        ds_upload_replicated_ch0_4chip(session, desc.router_bias_addr, bias->data, bias->nbytes);
+    }
+
+    // 4. MLA Attention projections (BFP8_STRIP) + attn_meta (FP32 ch0)
+    {
+        DsStriped4Chip wq_a, wkv, wq_b, wo_a, wo_b;
+        std::vector<float> meta;
+        if (!ds_pack_bfp8_strip_4chip(st, prefix + "attn.wq_a.weight", prefix + "attn.wq_a.scale",
+                                      DsShardMode::Replicated, wq_a, err) ||
+            !ds_pack_bfp8_strip_4chip(st, prefix + "attn.wkv.weight", prefix + "attn.wkv.scale",
+                                      DsShardMode::Replicated, wkv, err) ||
+            !ds_pack_bfp8_strip_4chip(st, prefix + "attn.wq_b.weight", prefix + "attn.wq_b.scale",
+                                      DsShardMode::ColParallel, wq_b, err) ||
+            !ds_pack_bfp8_strip_4chip(st, prefix + "attn.wo_a.weight", prefix + "attn.wo_a.scale",
+                                      DsShardMode::ColParallel, wo_a, err) ||
+            !ds_pack_bfp8_strip_4chip(st, prefix + "attn.wo_b.weight", prefix + "attn.wo_b.scale",
+                                      DsShardMode::RowParallel, wo_b, err) ||
+            !ds_pack_attn_meta(st, prefix, meta, err)) {
+            return false;
+        }
+        ds_upload_striped_4chip(session, desc.attn_wq_a_addr, wq_a.banks);
+        ds_upload_striped_4chip(session, desc.attn_wkv_addr, wkv.banks);
+        ds_upload_striped_4chip(session, desc.attn_wq_b_addr, wq_b.banks);
+        ds_upload_striped_4chip(session, desc.attn_wo_a_addr, wo_a.banks);
+        ds_upload_striped_4chip(session, desc.attn_wo_b_addr, wo_b.banks);
+        ds_upload_replicated_ch0_4chip(session, desc.attn_meta_addr, meta.data(), meta.size() * sizeof(float));
+    }
+
+    return true;
+}
+
 // Loads, packs, and uploads the target LM head (BFP8 ColParallel [32320, 5120]/chip)
 // and final RMSNorm weight (FP32 [5120]) to all 4 chips.
 template <typename SessionT>
