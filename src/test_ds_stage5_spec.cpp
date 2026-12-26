@@ -418,31 +418,6 @@ bool wait_router_seq(TtQb2Session &sess, const uint32_t lead[4], size_t nchips, 
     }
 }
 
-bool wait_pcie_pull_done(TtQb2Session &sess, const uint32_t lead[4], size_t nchips, uint32_t want, int timeout_ms) {
-    const auto t0 = std::chrono::steady_clock::now();
-    uint32_t spins = 0u;
-    for (;;) {
-        bool all = true;
-        for (size_t r = 0; r < nchips; ++r) {
-            if (sess.read_l1_u32(r, lead[r],
-                                 DS_L1_STEP_MB_ADDR + uint32_t(offsetof(DsStepMailbox, pcie_pull_done_seq))) != want) {
-                all = false;
-                break;
-            }
-        }
-        if (all) return true;
-        if (!sess.is_silicon()) {
-            sess.sim_clock(4096u);
-        }
-        if (++spins > (sess.is_silicon() ? 256u : 4u)) {
-            const auto ms =
-                std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
-            if (ms > timeout_ms) return false;
-            if (sess.is_silicon() && ms >= 5) usleep(10);
-        }
-    }
-}
-
 struct StepProfMs {
     double tot = 0.0;
     double comp = 0.0;
@@ -554,19 +529,20 @@ int main(int argc, char **argv) {
             std::printf("[ds-stage5-spec] WARNING: Host NOC-DMA buffer unavailable; falling back to read_l1\n");
         }
 
-        // Stage-13C + Stage-15C + Stage-16C: Allocate per-chip 128 MiB Host NOC-DMA buffers on ALL 4 chips so
-        // Chip 0 zero-copy cpu_miss ([0..60 MiB)) and 12-slot MXFP4 PCIe pull ([64..121.38 MiB)) are 100% disjoint!
-        constexpr uint32_t kPciePullBufSlots = DS_PF256_PCIE_PULL_MAX_BATCH;
+        // Stage-13C + Stage-15C + Stage-16C + Stage-18A: Allocate per-chip 224 MiB Host NOC-DMA buffers on ALL 4 chips
+        // so Chip 0 zero-copy cpu_miss ([0..60 MiB)) and 30-slot single-pass MXFP4 PCIe pull ([64..207.44 MiB))
+        // are 100% disjoint!
+        constexpr uint32_t kPciePullBufSlots = DS_PF256_PCIE_MAX_STREAM;
         constexpr uint32_t kPciePullStreamBytes =
             kPciePullBufSlots * uint32_t(ds::DS_EXPERT_CHIP_STAGING_BYTES);
         constexpr uint32_t kPcieCpuMissMinBytes =
             DS_PF256_PCIE_CPU_MISS_OUT_OFF + DS_PF256_MAX_ROWS * DS_DIM * uint32_t(sizeof(float));
         constexpr uint32_t kPciePullMinBytes = DS_PF256_PCIE_STREAM_OFF + kPciePullStreamBytes;
-        constexpr uint32_t kPciePullBufBytes = 128u * 1024u * 1024u;
+        constexpr uint32_t kPciePullBufBytes = 224u * 1024u * 1024u;
         static_assert(kPcieCpuMissMinBytes <= DS_PF256_PCIE_STREAM_OFF,
                       "h_norm + cpu_miss_out must not overlap DS_PF256_PCIE_STREAM_OFF");
         static_assert(kPciePullMinBytes <= kPciePullBufBytes,
-                      "DS_PF256_PCIE_STREAM_OFF + 12 expert staging slots must fit in 128 MiB");
+                      "DS_PF256_PCIE_STREAM_OFF + 30 expert staging slots must fit in 224 MiB");
         TtQb2Session::HostDmaBuf pcie_pull_buf[4]{};
         bool pcie_pull_ready = sess.is_silicon() && (nchips == 4u);
         if (pcie_pull_ready) {
@@ -2336,21 +2312,26 @@ int main(int argc, char **argv) {
                 }
             }
 
-            // Stage-13C: True 2x6 double-buffered pipelined AVX2 packing + 4-chip device-initiated PCIe NOC-DMA pull!
-            bool stream_layer_pcie_pull(uint16_t layer, const std::vector<MissItem> &items,
-                                        ds::DsExpertStore &store_ref, TtQb2Session &sess_ref, const uint32_t lead[4],
-                                        const TtQb2Session::HostDmaBuf bufs[4], DsPf256SlotsIn &sin,
-                                        double &pack_wait_ms_out, double &pcie_pull_ms_out, double &total_ms_out,
-                                        std::string *err_out) {
-                pack_wait_ms_out = 0.0;
-                pcie_pull_ms_out = 0.0;
-                total_ms_out = 0.0;
+            // Stage-18A: Non-blocking single-pass AVX2 pack of ALL <=30 streamed experts into the 224 MiB HostDmaBuf
+            // while Blackhole executes Phase B2 (Hot mx) in parallel!
+            bool pack_layer_pcie_pull(uint16_t layer, const std::vector<MissItem> &items, ds::DsExpertStore &store_ref,
+                                      const TtQb2Session::HostDmaBuf bufs[4], DsPf256SlotsIn &sin_stream,
+                                      DsPf256StreamDesc &sdesc, double &pack_ms_out, std::string *err_out) {
+                pack_ms_out = 0.0;
+                sdesc = DsPf256StreamDesc{};
                 if (items.empty()) return true;
+                if (items.size() > DS_PF256_PCIE_MAX_STREAM) {
+                    if (err_out) {
+                        *err_out = "pack_layer_pcie_pull: items.size()=" + std::to_string(items.size()) +
+                                   " exceeds DS_PF256_PCIE_MAX_STREAM";
+                    }
+                    return false;
+                }
                 if (!ensure_workers(err_out)) return false;
 
-                const auto t_all0 = std::chrono::steady_clock::now();
+                const auto t0 = std::chrono::steady_clock::now();
 
-                // 1. Pre-allocate/evict dynamic GDDR6 LRU slots for all misses in this layer.
+                // 1. Allocate/evict dynamic GDDR6 LRU slots for all streamed misses in this layer.
                 std::vector<PullTask> tasks;
                 tasks.reserve(items.size());
                 for (const auto &it : items) {
@@ -2360,116 +2341,47 @@ int main(int argc, char **argv) {
                                                                  err_out)) {
                         return false;
                     }
-                    sin.slot_addrs[it.u_idx] = dram_addr;
+                    sin_stream.slot_addrs[it.u_idx] = dram_addr;
                     if (!already_res) {
+                        const uint32_t idx = uint32_t(tasks.size());
+                        sdesc.slot_addrs[idx] = dram_addr;
                         tasks.push_back(PullTask{it.u_idx, it.expert_id, dram_addr});
                     }
                 }
+                sdesc.count = uint32_t(tasks.size());
                 if (tasks.empty()) {
-                    total_ms_out =
-                        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_all0).count();
+                    pack_ms_out =
+                        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
                     return true;
                 }
 
-                constexpr size_t kHalfBatch = DS_PF256_PCIE_PULL_MAX_BATCH / 2u; // 6 experts per half-buffer
-                const size_t n_batches = (tasks.size() + kHalfBatch - 1u) / kHalfBatch;
+                // 2. Pack ALL tasks in ONE parallel pass across all 8 AVX2 threads into slots [0..tasks.size()-1]!
+                {
+                    std::lock_guard<std::mutex> lk(mu);
+                    pull_layer = layer;
+                    pull_tasks = tasks.data();
+                    pull_count = tasks.size();
+                    pull_next_idx = 0u;
+                    pull_remaining = tasks.size();
+                    pull_buf_base_idx = 0u;
+                    pull_bufs = bufs;
+                    batch_error = false;
+                    batch_err_msg.clear();
+                    pull_pack_active = true;
+                }
+                cv_worker.notify_all();
 
-                auto start_pack_batch = [&](size_t b) {
-                    const size_t start = b * kHalfBatch;
-                    const size_t cnt = std::min(kHalfBatch, tasks.size() - start);
-                    const uint32_t base_idx = uint32_t((b & 1u) * kHalfBatch);
-                    {
-                        std::lock_guard<std::mutex> lk(mu);
-                        pull_layer = layer;
-                        pull_tasks = tasks.data() + start;
-                        pull_count = cnt;
-                        pull_next_idx = 0u;
-                        pull_remaining = cnt;
-                        pull_buf_base_idx = base_idx;
-                        pull_bufs = bufs;
-                        batch_error = false;
-                        batch_err_msg.clear();
-                        pull_pack_active = true;
-                    }
-                    cv_worker.notify_all();
-                };
-
-                auto wait_pack_batch = [&]() -> bool {
-                    const auto tw0 = std::chrono::steady_clock::now();
+                {
                     std::unique_lock<std::mutex> lk(mu);
                     cv_main.wait(lk, [&]() { return !pull_pack_active && active_workers == 0u; });
-                    const auto tw1 = std::chrono::steady_clock::now();
-                    pack_wait_ms_out += std::chrono::duration<double, std::milli>(tw1 - tw0).count();
                     if (batch_error) {
                         if (err_out) *err_out = batch_err_msg;
                         return false;
                     }
-                    return true;
-                };
-
-                struct PullParams {
-                    uint32_t count;
-                    uint32_t buf_base_idx;
-                    uint32_t slot_addrs[DS_PF256_PCIE_PULL_MAX_BATCH];
-                };
-                static_assert(offsetof(DsStepMailbox, pcie_pull_buf_base_idx) ==
-                                  offsetof(DsStepMailbox, pcie_pull_count) + 4u &&
-                              offsetof(DsStepMailbox, pcie_pull_slot_addrs) ==
-                                  offsetof(DsStepMailbox, pcie_pull_count) + 8u,
-                              "DsStepMailbox pcie_pull params must be contiguous");
-
-                // 2. Prologue: start packing batch 0 into half-buffer 0 (slots 0..5).
-                start_pack_batch(0u);
-
-                // 3. Double-buffered pipeline: while all 4 Blackhole chips pull batch b from half (b&1),
-                //    our 8 AVX2 threads pack batch b+1 into half ((b+1)&1)!
-                for (size_t b = 0u; b < n_batches; ++b) {
-                    if (!wait_pack_batch()) {
-                        return false;
-                    }
-
-                    const size_t start = b * kHalfBatch;
-                    const size_t cnt = std::min(kHalfBatch, tasks.size() - start);
-                    PullParams params{};
-                    params.count = uint32_t(cnt);
-                    params.buf_base_idx = uint32_t((b & 1u) * kHalfBatch);
-                    for (size_t j = 0u; j < cnt; ++j) {
-                        params.slot_addrs[j] = tasks[start + j].slot_dram_addr;
-                    }
-
-                    std::atomic_thread_fence(std::memory_order_seq_cst);
-                    const auto tp0 = std::chrono::steady_clock::now();
-                    ++pull_seq;
-                    for (size_t r = 0u; r < 4u; ++r) {
-                        sess_ref.write_l1(r, lead[r],
-                                          DS_L1_STEP_MB_ADDR + uint32_t(offsetof(DsStepMailbox, pcie_pull_count)),
-                                          &params, sizeof(params));
-                        sess_ref.write_l1_u32(r, lead[r],
-                                              DS_L1_STEP_MB_ADDR + uint32_t(offsetof(DsStepMailbox, pcie_pull_seq)),
-                                              pull_seq);
-                    }
-
-                    // Overlap: immediately launch AVX2 packing of batch b+1 into the OTHER half-buffer!
-                    if (b + 1u < n_batches) {
-                        start_pack_batch(b + 1u);
-                    }
-
-                    if (!wait_pcie_pull_done(sess_ref, lead, 4u, pull_seq, 30000)) {
-                        if (b + 1u < n_batches) {
-                            (void)wait_pack_batch();
-                        }
-                        if (err_out) {
-                            *err_out = "Timeout waiting for pcie_pull_done_seq=" + std::to_string(pull_seq) +
-                                       " at layer=" + std::to_string(layer) + " batch=" + std::to_string(b);
-                        }
-                        return false;
-                    }
-                    const auto tp1 = std::chrono::steady_clock::now();
-                    pcie_pull_ms_out += std::chrono::duration<double, std::milli>(tp1 - tp0).count();
                 }
 
-                total_ms_out =
-                    std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_all0).count();
+                pack_ms_out =
+                    std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
                 return true;
             }
 
@@ -2997,8 +2909,10 @@ int main(int argc, char **argv) {
                         sess.read_l1(chp, lead[chp], DS_L1_WORKER_MB_ADDR, &wmb0, sizeof(wmb0));
                         std::fprintf(stderr,
                                      "  [diag pf256 chip %zu] want_rseq=%u router_seq=%u router_layer=%u "
-                                     "slots_ready=%u cpu_miss_seq=%u done=%u | wmb[cmd=%u go=%u d1=%u d2=%u d3=%u d4=%u]\n",
+                                     "slots_ready=%u pcie_act=%u pcie_seq=%u pcie_done=%u cpu_miss_seq=%u done=%u | "
+                                     "wmb[cmd=%u go=%u d1=%u d2=%u d3=%u d4=%u]\n",
                                      chp, rseq, dmb.router_seq, dmb.router_layer, dmb.slots_ready_seq,
+                                     dmb.pcie_pull_active, dmb.pcie_pull_seq, dmb.pcie_pull_done_seq,
                                      dmb.cpu_miss_seq, dmb.done, wmb0.cmd, wmb0.go, wmb0.done[1], wmb0.done[2],
                                      wmb0.done[3], wmb0.done[4]);
                     }
@@ -3097,10 +3011,11 @@ int main(int argc, char **argv) {
                     });
                     const uint32_t min_na =
                         (kStreamEnvMinNa >= 0) ? uint32_t(kStreamEnvMinNa) : ((total_rows >= 1536u) ? 32u : 20u);
-                    const uint32_t max_stream =
+                    const uint32_t max_stream_raw =
                         (kStreamEnvMaxFrac >= 0.0)
                             ? uint32_t(double(cold_cands.size()) * std::clamp(kStreamEnvMaxFrac, 0.0, 1.0))
                             : ((total_rows >= 1536u) ? 30u : 24u);
+                    const uint32_t max_stream = std::min<uint32_t>(max_stream_raw, DS_PF256_PCIE_MAX_STREAM);
                     for (const auto &cand : cold_cands) {
                         if (stream_misses.size() < max_stream && cand.na >= min_na) {
                             stream_misses.push_back(ColdExpertStreamer::MissItem{cand.u_idx, cand.expert_id});
@@ -3110,42 +3025,9 @@ int main(int argc, char **argv) {
                     }
                 }
 
-                // Stage-13C + Stage-16C: Stream heavy-na cold experts via 2x6 double-buffered AVX2 packing +
-                // 4-chip 120-core Dual-NOC PCIe pull directly into GDDR6 LRU slots (100% lossless MXFP4!),
-                // then immediately signal slots_ready_seq so Blackhole executes hot + streamed experts while
-                // Zen-5 runs the remaining lighter-na cold experts in parallel!
-                if (use_pcie_stream && !stream_misses.empty()) {
-                    double pack_wait_ms = 0.0, upload_ms = 0.0, stream_tot_ms = 0.0;
-                    if (use_pcie_pull) {
-                        if (!cold_streamer.stream_layer_pcie_pull(uint16_t(l), stream_misses, store, sess, lead,
-                                                                  pcie_pull_buf, sin, pack_wait_ms, upload_ms,
-                                                                  stream_tot_ms, &err)) {
-                            throw std::runtime_error("Stage-13C ColdExpertStreamer(pcie_pull) failed at layer=" +
-                                                     std::to_string(l) + ": " + err);
-                        }
-                    } else {
-                        uint32_t last_slot_addr = 0u;
-                        if (!cold_streamer.stream_layer(uint16_t(l), stream_misses, store, sin, last_slot_addr,
-                                                        pack_wait_ms, upload_ms, stream_tot_ms, &err)) {
-                            throw std::runtime_error("Stage-13A ColdExpertStreamer failed at layer=" +
-                                                     std::to_string(l) + ": " + err);
-                        }
-                        if (last_slot_addr != 0u) {
-                            ds::ds_chip_upload_pool().run_4chip(parallel, [&](uint32_t chip, uint8_t * /*staging*/) {
-                                for (uint32_t ch = 0u; ch < ds::DS_DRAM_CHANNELS; ++ch) {
-                                    uint32_t fence_u32 = 0u;
-                                    sess.read_dram(chip, ch, last_slot_addr, &fence_u32, sizeof(fence_u32));
-                                }
-                            });
-                        }
-                    }
-                    cpu_timing_out.streamed_experts += uint64_t(stream_misses.size());
-                    cpu_timing_out.stream_ms += stream_tot_ms;
-                    cpu_timing_out.stream_pack_ms += pack_wait_ms;
-                    cpu_timing_out.stream_upload_ms += upload_ms;
-                }
-
-                // Write DsPf256SlotsIn to ch0 DRAM on all 4 chips + PCIe read fence before ringing slots_ready_seq!
+                // Stage-18A: IMMEDIATELY write hot resident slots (sin) and ring slots_ready_seq (<0.2 ms!)
+                // so Blackhole executes Phase B2 (Hot mx) in 100% overlap with Zen-5 stream pack + cpu_miss!
+                const bool has_stream = use_pcie_stream && !stream_misses.empty();
                 ds::ds_chip_upload_pool().run_4chip(parallel, [&](uint32_t chip, uint8_t * /*staging*/) {
                     sess.write_dram(chip, 0u, plan.scratch_dram_addr + DS_PF256_SLOTS_IN_OFF, &sin, sizeof(sin));
                     uint32_t fence_u32 = 0u;
@@ -3160,7 +3042,48 @@ int main(int argc, char **argv) {
                 }
                 for (size_t chp = 0; chp < 4; ++chp) {
                     sess.write_l1_u32(chp, lead[chp],
+                                      DS_L1_STEP_MB_ADDR + uint32_t(offsetof(DsStepMailbox, pcie_pull_active)),
+                                      has_stream ? 1u : 0u);
+                    sess.write_l1_u32(chp, lead[chp],
                                       DS_L1_STEP_MB_ADDR + uint32_t(offsetof(DsStepMailbox, slots_ready_seq)), rseq);
+                }
+
+                // Stage-18A: While Blackhole executes Phase B2 (Hot mx), pack ALL <=30 heavy-na cold experts
+                // in ONE non-blocking 8-thread AVX2 pass into the 224 MiB HostDmaBuf, write sin_stream + sdesc,
+                // and ring pcie_pull_seq = rseq ONCE (ZERO wait for Blackhole before starting cpu_miss!).
+                if (has_stream) {
+                    DsPf256SlotsIn sin_stream{};
+                    DsPf256StreamDesc sdesc{};
+                    double pack_ms = 0.0;
+                    prepacker.set_cpu_busy(true);
+                    const bool pack_ok = cold_streamer.pack_layer_pcie_pull(
+                        uint16_t(l), stream_misses, store, pcie_pull_buf, sin_stream, sdesc, pack_ms, &err);
+                    prepacker.set_cpu_busy(false);
+                    if (!pack_ok) {
+                        throw std::runtime_error("Stage-18A ColdExpertStreamer::pack_layer_pcie_pull failed at layer=" +
+                                                 std::to_string(l) + ": " + err);
+                    }
+                    const auto t_d0 = std::chrono::steady_clock::now();
+                    std::atomic_thread_fence(std::memory_order_seq_cst);
+                    ds::ds_chip_upload_pool().run_4chip(parallel, [&](uint32_t chip, uint8_t * /*staging*/) {
+                        sess.write_dram(chip, 0u, plan.scratch_dram_addr + DS_PF256_STREAM_SLOTS_IN_OFF, &sin_stream,
+                                        sizeof(sin_stream));
+                        sess.write_dram(chip, 0u, plan.scratch_dram_addr + DS_PF256_STREAM_DESC_OFF, &sdesc,
+                                        sizeof(sdesc));
+                        uint32_t fence_u32 = 0u;
+                        sess.read_dram(chip, 0u, plan.scratch_dram_addr + DS_PF256_STREAM_DESC_OFF, &fence_u32,
+                                       sizeof(fence_u32));
+                    });
+                    for (size_t chp = 0; chp < 4; ++chp) {
+                        sess.write_l1_u32(chp, lead[chp],
+                                          DS_L1_STEP_MB_ADDR + uint32_t(offsetof(DsStepMailbox, pcie_pull_seq)), rseq);
+                    }
+                    const double desc_ms =
+                        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_d0).count();
+                    cpu_timing_out.streamed_experts += uint64_t(stream_misses.size());
+                    cpu_timing_out.stream_pack_ms += pack_ms;
+                    cpu_timing_out.stream_upload_ms += desc_ms;
+                    cpu_timing_out.stream_ms += (pack_ms + desc_ms);
                 }
 
                 // Run Zen-5 AVX-512 cold experts in parallel with shared + hot + streamed GDDR6 experts!
@@ -3664,7 +3587,7 @@ int main(int argc, char **argv) {
                            double(DS_MXFP4_SLOT_BYTES) / (pf_cpu_t.stream_ms * 1e6))
                         : 0.0;
                 std::printf("  [prefill-1024] first_tok=%u | hits=%llu cpu_misses=%llu (%.1f%% GDDR6 hit rate) | "
-                            "streamed=%llu (%.1f ms: pack_wait=%.1f pcie_pull=%.1f, %.3f ms/exp, %.2f GB/s) | "
+                            "streamed=%llu (host=%.1f ms: pack=%.1f desc=%.1f, %.3f ms/exp, %.2f GB/s) | "
                             "promoted=%llu (%.1f ms idle-chip flush) | "
                             "cpu_miss=%.1f ms (rd=%.1f cpu=%.1f wr=%.1f)\n",
                             next_tok, static_cast<unsigned long long>(pf_hits),
@@ -3707,7 +3630,7 @@ int main(int argc, char **argv) {
                            double(DS_MXFP4_SLOT_BYTES) / (pf_cpu_t.stream_ms * 1e6))
                         : 0.0;
                 std::printf("  [prefill-2048] first_tok=%u | hits=%llu cpu_misses=%llu (%.1f%% GDDR6 hit rate) | "
-                            "streamed=%llu (%.1f ms: pack_wait=%.1f pcie_pull=%.1f, %.3f ms/exp, %.2f GB/s) | "
+                            "streamed=%llu (host=%.1f ms: pack=%.1f desc=%.1f, %.3f ms/exp, %.2f GB/s) | "
                             "promoted=%llu (%.1f ms idle-chip flush) | "
                             "cpu_miss=%.1f ms (rd=%.1f cpu=%.1f wr=%.1f)\n",
                             next_tok, static_cast<unsigned long long>(pf_hits),
@@ -3779,7 +3702,7 @@ int main(int argc, char **argv) {
                            double(DS_MXFP4_SLOT_BYTES) / (pf_cpu_t.stream_ms * 1e6))
                         : 0.0;
                 std::printf("  [prefill-1024-fast] first_tok=%u | hits=%llu cpu_misses=%llu (%.1f%% GDDR6 hit rate) | "
-                            "streamed=%llu (%.1f ms: pack_wait=%.1f pcie_pull=%.1f, %.3f ms/exp, %.2f GB/s) | "
+                            "streamed=%llu (host=%.1f ms: pack=%.1f desc=%.1f, %.3f ms/exp, %.2f GB/s) | "
                             "promoted=%llu (%.1f ms idle-chip flush) | "
                             "cpu_miss=%.1f ms (rd=%.1f cpu=%.1f wr=%.1f)\n",
                             next_tok, static_cast<unsigned long long>(pf_hits),

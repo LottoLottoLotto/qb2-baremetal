@@ -183,22 +183,25 @@
 #define DS_PF256_AUX_OFF           0x3000000u // 8-ch striped idx=u*18+ot (ch=idx&7, slot=idx>>3 <= 13, 131072 B/slot, ends 0x31C0000)
 #define DS_PF256_H_U_OFF           0x3300000u // 8-ch striped (u,g) (ch=(u+g)&7, off=u*294912+(g>>3)*9216, ends 0x34B0000)
 #define DS_PF256_EXCHANGE_OFF      0x3600000u // ch0: DsPf256RouterOut (74,560 B, 64B-aligned, ends 0x3612340)
-#define DS_PF256_SLOTS_IN_OFF      0x3620000u // ch0: DsPf256SlotsIn (1,600 B, 64B-aligned)
-#define DS_PF256_PLANS_OFF         0x3640000u // ch0: Pf256BatchMeta[128] + flat CSR act_rows & act_w (104 KiB, ends 0x365A000)
-#define DS_PF256_STATE_OFF         0x3700000u // ch0: per-chunk Sinkhorn state (64 x 4 KiB = 256 KiB) + router (+0x40000, 96 KiB)
+#define DS_PF256_SLOTS_IN_OFF        0x3620000u // ch0: DsPf256SlotsIn hot slots (1,600 B, 64B-aligned)
+#define DS_PF256_STREAM_SLOTS_IN_OFF 0x3621000u // ch0: Stage-18A DsPf256SlotsIn streamed slots (1,600 B, 64B-aligned)
+#define DS_PF256_STREAM_DESC_OFF     0x3622000u // ch0: Stage-18A DsPf256StreamDesc (192 B, 64B-aligned)
+#define DS_PF256_PLANS_OFF           0x3640000u // ch0: Pf256BatchMeta[128] + flat CSR act_rows & act_w (104 KiB, ends 0x365A000)
+#define DS_PF256_STATE_OFF           0x3700000u // ch0: per-chunk Sinkhorn state (64 x 4 KiB = 256 KiB) + router (+0x40000, 96 KiB)
 
-// Stage-13C: Device-initiated PCIe NOC-DMA expert pull constants (matching ds_expert_store.h)
+// Stage-13C + Stage-18A: Device-initiated PCIe NOC-DMA expert pull constants (matching ds_expert_store.h)
 #define DS_PF256_PCIE_PULL_MAX_BATCH 12u
+#define DS_PF256_PCIE_MAX_STREAM     30u      // Stage-18A: up to 30 streamed experts/layer (5x6 batches, 143.44 MiB)
 #define DS_EXPERT_BANK_STRIDE_FW     626688u  // 68 * 9,216 B per-channel stride
 #define DS_EXPERT_CHIP_STAGING_FW    5013504u // 8 * 626,688 B per-chip staging bytes
 
-// Stage-15C + Stage-16C: HostDmaBuf non-overlapping layout (128 MiB/chip on silicon):
+// Stage-15C + Stage-16C + Stage-18A: HostDmaBuf non-overlapping layout (224 MiB/chip on silicon):
 //   [0x0000000, 0x1400000) = h_norm (20 MiB, Chip 0)
 //   [0x1400000, 0x3C00000) = cpu_miss_out (40 MiB, Chip 0)
-//   [0x4000000, 0x7960000) = 12-slot double-buffered MXFP4 pull area (57.38 MiB, all 4 chips)
+//   [0x4000000, 0xCF70000) = 30-slot single-pass MXFP4 pull area (143.44 MiB, all 4 chips)
 #define DS_PF256_PCIE_HNORM_OFF        0x0000000u // [total_rows, 5120] BF16 row-major (max 20.00 MiB)
 #define DS_PF256_PCIE_CPU_MISS_OUT_OFF 0x1400000u // [total_rows, 5120] FP32 row-major (max 40.00 MiB, ends 0x3C00000 = 60 MiB)
-#define DS_PF256_PCIE_STREAM_OFF       0x4000000u // 12 * 5,013,504 B = 57.38 MiB (ends 0x7960000 < 128 MiB)
+#define DS_PF256_PCIE_STREAM_OFF       0x4000000u // 30 * 5,013,504 B = 143.44 MiB (ends 0xCF70000 < 224 MiB)
 
 // Boot sentinel written to DsStepMailbox::done on Lead Core 0 after all 120 cores + 4 workers are ready.
 #define DS_BOOT_READY_MAGIC 0xB007D541u
@@ -415,13 +418,14 @@ struct alignas(64) DsStepMailbox {
     float verified_logits[DS_MAX_ROWS];              // 4-chip global max logits for m_rows verify
     volatile uint32_t cpu_miss_seq;                  // Stage-5E: host writes == router_seq once cold-miss partial sum is in Chip 0 DRAM
     uint32_t cpu_miss_active;                        // Stage-5E: 1 if host computed >= 1 cold-miss expert for this layer, 0 otherwise
-    // Stage-13C: Device-initiated PCIe NOC-DMA expert pull handshake (pf256)
-    volatile uint32_t pcie_pull_seq;                 // host writes monotonic seq to trigger a pull batch
-    volatile uint32_t pcie_pull_done_seq;            // Lead Core 0 writes == pcie_pull_seq when batch pull completes
-    uint32_t pcie_pull_count;                        // number of experts in this batch (1..DS_PF256_PCIE_PULL_MAX_BATCH)
-    uint32_t pcie_pull_buf_base_idx;                 // starting slot index in HostDmaBuf (0 or 6 for double-buffering)
-    uint32_t pcie_pull_slot_addrs[DS_PF256_PCIE_PULL_MAX_BATCH]; // target GDDR6 slot_dram_addr for each expert in batch
-    uint32_t _pad_tail[2];
+    // Stage-13C + Stage-18A: Device-initiated PCIe NOC-DMA expert pull handshake (pf256)
+    volatile uint32_t pcie_pull_seq;                 // Stage-18A: host writes == router_seq once all <=30 stream experts are packed
+    volatile uint32_t pcie_pull_done_seq;            // Lead Core 0 writes == pcie_pull_seq when single-shot pull completes
+    uint32_t pcie_pull_count;                        // legacy (unused in Stage-18A; count is in DsPf256StreamDesc)
+    uint32_t pcie_pull_buf_base_idx;                 // legacy (unused in Stage-18A)
+    uint32_t pcie_pull_slot_addrs[DS_PF256_PCIE_PULL_MAX_BATCH]; // legacy (unused in Stage-18A)
+    uint32_t pcie_pull_active;                       // Stage-18A: 1 if host will stream cold experts after hot mx, 0 otherwise
+    uint32_t _pad_tail[1];
 };
 static_assert(sizeof(DsStepMailbox) <= 2048u, "DsStepMailbox exceeds 2 KiB L1 slot");
 
@@ -609,6 +613,16 @@ struct alignas(64) DsPf256SlotsIn {
 };
 static_assert(sizeof(DsPf256SlotsIn) == 1600u && (sizeof(DsPf256SlotsIn) % 64u) == 0u,
               "DsPf256SlotsIn must be 1,600 B (64B-aligned)");
+
+// Stage-18A: Prefill-256 Host -> Device single-shot streamed-expert pull descriptor (ch0 DS_PF256_STREAM_DESC_OFF, 64B-aligned).
+struct alignas(64) DsPf256StreamDesc {
+    uint32_t count;                                // number of experts to pull from HostDmaBuf (0..DS_PF256_PCIE_MAX_STREAM)
+    uint32_t _pad0[3];
+    uint32_t slot_addrs[DS_PF256_PCIE_MAX_STREAM]; // target GDDR6 slot_dram_addr for host_slot 0..count-1
+    uint32_t _pad1[14];                            // 16 + 120 + 56 = 192 B (3 * 64)
+};
+static_assert(sizeof(DsPf256StreamDesc) == 192u && (sizeof(DsPf256StreamDesc) % 64u) == 0u,
+              "DsPf256StreamDesc must be 192 B (64B-aligned)");
 
 // Per-component 64-bit cycle counters written by Lead Core 0 at DS_L1_PROF_ADDR (256 B).
 struct alignas(64) DsProfCounters {

@@ -4793,6 +4793,166 @@ static inline uint32_t pf256_hu_off(uint32_t scr, uint32_t u, uint32_t g) {
 }
 
 // ============================================================================
+// Stage-18A: Build compact CSR batch plans for a DsPf256SlotsIn table and execute all MXFP4 batches
+// (Used for both Phase B2 hot resident experts and Phase B3 streamed cold experts!)
+// ============================================================================
+[[gnu::noinline, gnu::optimize("Os")]] static void
+pf256_build_and_run_mxfp4_slots(uint32_t slots_in_off, uint32_t n_uniq_layer, uint32_t total_rows,
+                                bool use_dram_acc, uint32_t l1_acc_rows, uint64_t &mxfp4_cyc) {
+    const volatile DsDecodeConfig &c = cfg_ro();
+    const uint32_t rank = c.core_rank;
+    const uint32_t scr = c.scratch_dram_addr;
+    uint32_t n_batches_total = 0u;
+
+    if (rank == 0u) {
+        noc0_read_sync(c.dram_noc0[0], scr + DS_PF256_EXCHANGE_OFF, DS_L1_SCRATCH_ADDR, sizeof(DsPf256RouterOut));
+        noc0_read_sync(c.dram_noc0[0], scr + slots_in_off, DS_L1_SCRATCH_ADDR + 0x13000u, sizeof(DsPf256SlotsIn));
+        const auto *rout = (const DsPf256RouterOut *)DS_L1_SCRATCH_ADDR;
+        const auto *sin = (const DsPf256SlotsIn *)(DS_L1_SCRATCH_ADDR + 0x13000u);
+
+        // Stage-12D: Counting/bucket sort hit experts by n_act descending in O(total_rows*6 + n_uniq + 2048),
+        // then pack into compact 64B Pf256BatchMeta + 64B-aligned flat CSR arrays (capped at <=2048 pairs/batch)!
+        auto *exp_cnt = (uint16_t *)(DS_L1_SCRATCH_ADDR + 0x14000u);
+        auto *hit_u = (uint16_t *)(DS_L1_SCRATCH_ADDR + 0x14400u);
+        auto *hit_na = (uint16_t *)(DS_L1_SCRATCH_ADDR + 0x14800u);
+        auto *bucket_cnt = (uint16_t *)(DS_L1_SCRATCH_ADDR + 0x14C00u);
+        auto *sorted_u = (uint16_t *)(DS_L1_SCRATCH_ADDR + 0x16000u);
+        auto *metas = (Pf256BatchMeta *)(DS_L1_SCRATCH_ADDR + 0x17000u);
+        auto *b_rows = (uint16_t *)(DS_L1_SCRATCH_ADDR + 0x1A000u);
+        auto *b_w = (float *)(DS_L1_SCRATCH_ADDR + 0x1B000u);
+
+        memset((void *)exp_cnt, 0, DS_NUM_EXPERTS * sizeof(uint16_t));
+        for (uint32_t r = 0u; r < total_rows; ++r) {
+            for (uint32_t k = 0u; k < DS_TOP_K; ++k) {
+                const uint16_t eid = rout->router_picks[r][k];
+                if (eid < DS_NUM_EXPERTS && rout->router_weights[r][k] != 0.0f) {
+                    bool dup = false;
+                    for (uint32_t pk = 0u; pk < k; ++pk) {
+                        if (rout->router_picks[r][pk] == eid && rout->router_weights[r][pk] != 0.0f) {
+                            dup = true;
+                            break;
+                        }
+                    }
+                    if (!dup) ++exp_cnt[eid];
+                }
+            }
+        }
+        memset((void *)bucket_cnt, 0, (DS_PF256_MAX_ROWS + 1u) * sizeof(uint16_t));
+        uint32_t n_hit = 0u;
+        for (uint32_t u = 0u; u < n_uniq_layer; ++u) {
+            const bool missing = ((sin->missing_mask[u >> 5] & (1u << (u & 31u))) != 0u);
+            const uint32_t addr = missing ? 0u : sin->slot_addrs[u];
+            if (addr == 0u) continue;
+            const uint16_t eid = rout->unique_experts[u];
+            const uint16_t na = (eid < DS_NUM_EXPERTS) ? exp_cnt[eid] : 0u;
+            hit_u[n_hit] = uint16_t(u);
+            hit_na[n_hit] = na;
+            ++bucket_cnt[na];
+            ++n_hit;
+        }
+        uint16_t pos_sum = 0u;
+        for (int32_t na = int32_t(DS_PF256_MAX_ROWS); na >= 0; --na) {
+            const uint16_t c_na = bucket_cnt[na];
+            bucket_cnt[na] = pos_sum;
+            pos_sum = uint16_t(pos_sum + c_na);
+        }
+        for (uint32_t i = 0u; i < n_hit; ++i) {
+            sorted_u[bucket_cnt[hit_na[i]]++] = hit_u[i];
+        }
+
+        Pf256BatchMeta cur_meta{};
+        uint32_t cur_bn = 0u;
+        uint32_t cur_act = 0u;
+        uint32_t b_idx = 0u;
+        uint32_t csr_cursor = 0u;
+        auto flush_batch = [&]() {
+            if (cur_bn == 0u) return;
+            cur_meta.batch_n = uint16_t(cur_bn);
+            cur_meta.batch_act = uint16_t(cur_act);
+            cur_meta.csr_base = csr_cursor;
+            metas[b_idx] = cur_meta;
+            const uint32_t r_bytes = (cur_act * 2u + 63u) & ~63u;
+            const uint32_t w_bytes = (cur_act * 4u + 63u) & ~63u;
+            if (r_bytes > 0u) {
+                FENCE();
+                noc0_write_sync(c.dram_noc0[0], scr + kPf256PlansRowsOff + csr_cursor * 2u,
+                                DS_L1_SCRATCH_ADDR + 0x1A000u, r_bytes);
+                noc0_write_sync(c.dram_noc0[0], scr + kPf256PlansWOff + csr_cursor * 4u,
+                                DS_L1_SCRATCH_ADDR + 0x1B000u, w_bytes);
+            }
+            csr_cursor = (csr_cursor + cur_act + 31u) & ~31u;
+            ++b_idx;
+            cur_bn = 0u;
+            cur_act = 0u;
+        };
+
+        for (uint32_t si = 0u; si < n_hit; ++si) {
+            const uint32_t u = uint32_t(sorted_u[si]);
+            const uint16_t eid = rout->unique_experts[u];
+            const uint32_t exp_na = (eid < DS_NUM_EXPERTS) ? uint32_t(exp_cnt[eid]) : 0u;
+            if (cur_bn > 0u && (cur_bn == 6u || (cur_act + exp_na) > kPf256MaxBatchAct)) {
+                flush_batch();
+            }
+            if (cur_bn == 0u) {
+                memset((void *)&cur_meta, 0, sizeof(Pf256BatchMeta));
+            }
+            cur_meta.slot_addrs[cur_bn] = sin->slot_addrs[u];
+            cur_meta.csr_off[cur_bn] = uint16_t(cur_act);
+            uint16_t na = 0u;
+            for (uint32_t r = 0u; r < total_rows; ++r) {
+                for (uint32_t k = 0u; k < DS_TOP_K; ++k) {
+                    if (rout->router_picks[r][k] == eid && rout->router_weights[r][k] != 0.0f) {
+                        b_rows[cur_act + na] = uint16_t(r);
+                        b_w[cur_act + na] = rout->router_weights[r][k];
+                        ++na;
+                        break;
+                    }
+                }
+            }
+            cur_meta.n_act[cur_bn] = na;
+            cur_act += uint32_t(na);
+            ++cur_bn;
+        }
+        flush_batch();
+        if (b_idx > 0u) {
+            FENCE();
+            noc0_write_sync(c.dram_noc0[0], scr + kPf256PlansMetaOff, DS_L1_SCRATCH_ADDR + 0x17000u,
+                            b_idx * sizeof(Pf256BatchMeta));
+        }
+        n_batches_total = b_idx;
+        *(volatile uint32_t *)DS_L1_SCALAR_ADDR = n_batches_total;
+        FENCE();
+        noc0_mcast_all(DS_L1_SCALAR_ADDR, DS_L1_SCALAR_ADDR, 16u, false);
+    }
+    sync_chip();
+    n_batches_total = *(const volatile uint32_t *)DS_L1_SCALAR_ADDR;
+
+    if (n_batches_total > 0u) {
+        const uint32_t ts = wall_clock();
+        for (uint32_t b_idx = 0u; b_idx < n_batches_total; ++b_idx) {
+            if (rank == 0u) {
+                noc0_read_sync(c.dram_noc0[0], scr + kPf256PlansMetaOff + b_idx * sizeof(Pf256BatchMeta),
+                               kPf256L1BatchMeta, sizeof(Pf256BatchMeta));
+                const auto *bm = (const Pf256BatchMeta *)kPf256L1BatchMeta;
+                const uint32_t r_bytes = (uint32_t(bm->batch_act) * 2u + 63u) & ~63u;
+                const uint32_t w_bytes = (uint32_t(bm->batch_act) * 4u + 63u) & ~63u;
+                if (r_bytes > 0u) {
+                    noc0_read_sync(c.dram_noc0[0], scr + kPf256PlansRowsOff + bm->csr_base * 2u, kPf256L1BatchRows,
+                                   r_bytes);
+                    noc0_read_sync(c.dram_noc0[0], scr + kPf256PlansWOff + bm->csr_base * 4u, kPf256L1BatchW, w_bytes);
+                }
+                noc0_mcast_all(kPf256L1BatchMeta, kPf256L1BatchMeta, 64u + 4096u + w_bytes, false);
+            }
+            sync_chip();
+            const auto &bp = *(const Pf256BatchMeta *)kPf256L1BatchMeta;
+            pf256_run_mxfp4_batch(bp, (const uint16_t *)kPf256L1BatchRows, (const float *)kPf256L1BatchW, use_dram_acc,
+                                  l1_acc_rows, total_rows);
+        }
+        if (rank == 0u) mxfp4_cyc += uint64_t(wall_clock() - ts);
+    }
+}
+
+// ============================================================================
 // Top-Level DS_OP_STEP_PREFILL_256 (total_rows = 1..1024, layer-by-layer MoE!)
 // ============================================================================
 [[gnu::noinline, gnu::optimize("Os")]] static void run_prefill_256(const DsStepMailbox &cmd, uint32_t n_layers,
@@ -5344,228 +5504,68 @@ static inline uint32_t pf256_hu_off(uint32_t scr, uint32_t u, uint32_t g) {
 
         uint32_t target_seq = 0u;
         bool has_cpu_miss = false;
-        uint32_t n_batches_total = 0u;
+        bool has_pcie_stream = false;
 
-        // Stage-13C: Collective wait for slots_ready_seq, servicing device-initiated PCIe NOC-DMA pull batches!
-        struct alignas(16) Pf256PciePullCmd {
-            uint32_t count;
-            uint32_t buf_base_idx;
-            uint32_t slot_addrs[DS_PF256_PCIE_PULL_MAX_BATCH];
-            uint32_t _pad[2];
-        };
-        static_assert(sizeof(Pf256PciePullCmd) == 64u, "Pf256PciePullCmd must be 64 B");
-
+        // Stage-18A: Wait immediately for slots_ready_seq (hot resident slots only -> <0.2 ms!),
+        // then run Phase B2 (Hot mx) in 100% overlap with Zen-5 packing <=30 stream experts + starting cpu_miss!
         if (!bypass_host_dma) {
-            uint32_t last_pull_seq = (rank == 0u) ? mb.pcie_pull_done_seq : 0u;
-            const uint32_t t_w0 = (rank == 0u) ? wall_clock() : 0u;
             if (rank == 0u) {
+                const uint32_t t_w0 = wall_clock();
                 target_seq = mb.router_seq;
-            }
-            for (;;) {
-                if (rank == 0u) {
-                    uint32_t cur_pull_seq = last_pull_seq;
-                    bool got_slots = false;
-                    for (;;) {
-                        FENCE();
-                        cur_pull_seq = mb.pcie_pull_seq;
-                        if (cur_pull_seq != last_pull_seq) {
-                            break;
-                        }
-                        if (mb.slots_ready_seq == target_seq) {
-                            got_slots = true;
-                            break;
-                        }
-                    }
-                    auto *pcmd = (volatile Pf256PciePullCmd *)DS_L1_SCALAR_ADDR;
-                    if (got_slots) {
-                        pcmd->count = 0u;
-                        pcmd->buf_base_idx = 0u;
-                    } else {
-                        uint32_t cnt = mb.pcie_pull_count;
-                        if (cnt > DS_PF256_PCIE_PULL_MAX_BATCH) cnt = DS_PF256_PCIE_PULL_MAX_BATCH;
-                        pcmd->count = cnt;
-                        pcmd->buf_base_idx = mb.pcie_pull_buf_base_idx;
-                        for (uint32_t i = 0u; i < cnt; ++i) {
-                            pcmd->slot_addrs[i] = mb.pcie_pull_slot_addrs[i];
-                        }
-                        last_pull_seq = cur_pull_seq;
-                    }
-                    FENCE();
-                    noc0_mcast_all(DS_L1_SCALAR_ADDR, DS_L1_SCALAR_ADDR, sizeof(Pf256PciePullCmd), false);
-                }
-                sync_chip();
-                const auto *pcmd = (const volatile Pf256PciePullCmd *)DS_L1_SCALAR_ADDR;
-                const uint32_t pull_cnt = pcmd->count;
-                if (pull_cnt == 0u) {
-                    break;
-                }
-                uint32_t local_slots[DS_PF256_PCIE_PULL_MAX_BATCH];
-                const uint32_t buf_base_idx = pcmd->buf_base_idx;
-                for (uint32_t i = 0u; i < pull_cnt; ++i) {
-                    local_slots[i] = pcmd->slot_addrs[i];
-                }
-                pf256_pull_pcie_batch(pull_cnt, buf_base_idx, local_slots);
-                sync_chip();
-                if (rank == 0u) {
-                    mb.pcie_pull_done_seq = last_pull_seq;
+                while (mb.slots_ready_seq != target_seq) {
                     FENCE();
                 }
-            }
-            if (rank == 0u) {
-                host_wait_cyc += (wall_clock() - t_w0);
+                host_wait_cyc += uint64_t(wall_clock() - t_w0);
                 has_cpu_miss = (c.chip_rank == 0u && mb.cpu_miss_active != 0u);
-            }
-        }
-
-        if (rank == 0u) {
-
-            noc0_read_sync(c.dram_noc0[0], scr + DS_PF256_EXCHANGE_OFF, DS_L1_SCRATCH_ADDR, sizeof(DsPf256RouterOut));
-            noc0_read_sync(c.dram_noc0[0], scr + DS_PF256_SLOTS_IN_OFF, DS_L1_SCRATCH_ADDR + 0x13000u,
-                           sizeof(DsPf256SlotsIn));
-            const auto *rout = (const DsPf256RouterOut *)DS_L1_SCRATCH_ADDR;
-            const auto *sin = (const DsPf256SlotsIn *)(DS_L1_SCRATCH_ADDR + 0x13000u);
-
-            // Stage-12D: Counting/bucket sort hit experts by n_act descending in O(total_rows*6 + n_uniq + 2048),
-            // then pack into compact 64B Pf256BatchMeta + 64B-aligned flat CSR arrays (capped at <=2048 pairs/batch)!
-            auto *exp_cnt = (uint16_t *)(DS_L1_SCRATCH_ADDR + 0x14000u);
-            auto *hit_u = (uint16_t *)(DS_L1_SCRATCH_ADDR + 0x14400u);
-            auto *hit_na = (uint16_t *)(DS_L1_SCRATCH_ADDR + 0x14800u);
-            auto *bucket_cnt = (uint16_t *)(DS_L1_SCRATCH_ADDR + 0x14C00u);
-            auto *sorted_u = (uint16_t *)(DS_L1_SCRATCH_ADDR + 0x16000u);
-            auto *metas = (Pf256BatchMeta *)(DS_L1_SCRATCH_ADDR + 0x17000u);
-            auto *b_rows = (uint16_t *)(DS_L1_SCRATCH_ADDR + 0x1A000u);
-            auto *b_w = (float *)(DS_L1_SCRATCH_ADDR + 0x1B000u);
-
-            memset((void *)exp_cnt, 0, DS_NUM_EXPERTS * sizeof(uint16_t));
-            for (uint32_t r = 0u; r < total_rows; ++r) {
-                for (uint32_t k = 0u; k < DS_TOP_K; ++k) {
-                    const uint16_t eid = rout->router_picks[r][k];
-                    if (eid < DS_NUM_EXPERTS && rout->router_weights[r][k] != 0.0f) {
-                        bool dup = false;
-                        for (uint32_t pk = 0u; pk < k; ++pk) {
-                            if (rout->router_picks[r][pk] == eid && rout->router_weights[r][pk] != 0.0f) {
-                                dup = true;
-                                break;
-                            }
-                        }
-                        if (!dup) ++exp_cnt[eid];
-                    }
-                }
-            }
-            memset((void *)bucket_cnt, 0, (DS_PF256_MAX_ROWS + 1u) * sizeof(uint16_t));
-            uint32_t n_hit = 0u;
-            for (uint32_t u = 0u; u < n_uniq_layer; ++u) {
-                const bool missing = ((sin->missing_mask[u >> 5] & (1u << (u & 31u))) != 0u);
-                const uint32_t addr = missing ? 0u : sin->slot_addrs[u];
-                if (addr == 0u) continue;
-                const uint16_t eid = rout->unique_experts[u];
-                const uint16_t na = (eid < DS_NUM_EXPERTS) ? exp_cnt[eid] : 0u;
-                hit_u[n_hit] = uint16_t(u);
-                hit_na[n_hit] = na;
-                ++bucket_cnt[na];
-                ++n_hit;
-            }
-            uint16_t pos_sum = 0u;
-            for (int32_t na = int32_t(DS_PF256_MAX_ROWS); na >= 0; --na) {
-                const uint16_t c_na = bucket_cnt[na];
-                bucket_cnt[na] = pos_sum;
-                pos_sum = uint16_t(pos_sum + c_na);
-            }
-            for (uint32_t i = 0u; i < n_hit; ++i) {
-                sorted_u[bucket_cnt[hit_na[i]]++] = hit_u[i];
-            }
-
-            Pf256BatchMeta cur_meta{};
-            uint32_t cur_bn = 0u;
-            uint32_t cur_act = 0u;
-            uint32_t b_idx = 0u;
-            uint32_t csr_cursor = 0u;
-            auto flush_batch = [&]() {
-                if (cur_bn == 0u) return;
-                cur_meta.batch_n = uint16_t(cur_bn);
-                cur_meta.batch_act = uint16_t(cur_act);
-                cur_meta.csr_base = csr_cursor;
-                metas[b_idx] = cur_meta;
-                const uint32_t r_bytes = (cur_act * 2u + 63u) & ~63u;
-                const uint32_t w_bytes = (cur_act * 4u + 63u) & ~63u;
-                if (r_bytes > 0u) {
-                    FENCE();
-                    noc0_write_sync(c.dram_noc0[0], scr + kPf256PlansRowsOff + csr_cursor * 2u,
-                                    DS_L1_SCRATCH_ADDR + 0x1A000u, r_bytes);
-                    noc0_write_sync(c.dram_noc0[0], scr + kPf256PlansWOff + csr_cursor * 4u,
-                                    DS_L1_SCRATCH_ADDR + 0x1B000u, w_bytes);
-                }
-                csr_cursor = (csr_cursor + cur_act + 31u) & ~31u;
-                ++b_idx;
-                cur_bn = 0u;
-                cur_act = 0u;
-            };
-
-            for (uint32_t si = 0u; si < n_hit; ++si) {
-                const uint32_t u = uint32_t(sorted_u[si]);
-                const uint16_t eid = rout->unique_experts[u];
-                const uint32_t exp_na = (eid < DS_NUM_EXPERTS) ? uint32_t(exp_cnt[eid]) : 0u;
-                if (cur_bn > 0u && (cur_bn == 6u || (cur_act + exp_na) > kPf256MaxBatchAct)) {
-                    flush_batch();
-                }
-                if (cur_bn == 0u) {
-                    memset((void *)&cur_meta, 0, sizeof(Pf256BatchMeta));
-                }
-                cur_meta.slot_addrs[cur_bn] = sin->slot_addrs[u];
-                cur_meta.csr_off[cur_bn] = uint16_t(cur_act);
-                uint16_t na = 0u;
-                for (uint32_t r = 0u; r < total_rows; ++r) {
-                    for (uint32_t k = 0u; k < DS_TOP_K; ++k) {
-                        if (rout->router_picks[r][k] == eid && rout->router_weights[r][k] != 0.0f) {
-                            b_rows[cur_act + na] = uint16_t(r);
-                            b_w[cur_act + na] = rout->router_weights[r][k];
-                            ++na;
-                            break;
-                        }
-                    }
-                }
-                cur_meta.n_act[cur_bn] = na;
-                cur_act += uint32_t(na);
-                ++cur_bn;
-            }
-            flush_batch();
-            if (b_idx > 0u) {
+                has_pcie_stream = (mb.pcie_pull_active != 0u);
+                *(volatile uint32_t *)DS_L1_SCALAR_ADDR = has_pcie_stream ? 1u : 0u;
                 FENCE();
-                noc0_write_sync(c.dram_noc0[0], scr + kPf256PlansMetaOff, DS_L1_SCRATCH_ADDR + 0x17000u,
-                                b_idx * sizeof(Pf256BatchMeta));
+                noc0_mcast_all(DS_L1_SCALAR_ADDR, DS_L1_SCALAR_ADDR, 16u, false);
             }
-            n_batches_total = b_idx;
-            *(volatile uint32_t *)DS_L1_SCALAR_ADDR = n_batches_total;
-            FENCE();
-            noc0_mcast_all(DS_L1_SCALAR_ADDR, DS_L1_SCALAR_ADDR, 16u, false);
+            sync_chip();
+            has_pcie_stream = (*(const volatile uint32_t *)DS_L1_SCALAR_ADDR != 0u);
         }
-        sync_chip();
-        n_batches_total = *(const volatile uint32_t *)DS_L1_SCALAR_ADDR;
 
-        // Phase B3: Execute ALL hit MXFP4 experts ONCE across all total_rows in compact CSR batches!
-        {
-            const uint32_t ts = wall_clock();
-            for (uint32_t b_idx = 0u; b_idx < n_batches_total; ++b_idx) {
-                if (rank == 0u) {
-                    noc0_read_sync(c.dram_noc0[0], scr + kPf256PlansMetaOff + b_idx * sizeof(Pf256BatchMeta),
-                                   kPf256L1BatchMeta, sizeof(Pf256BatchMeta));
-                    const auto *bm = (const Pf256BatchMeta *)kPf256L1BatchMeta;
-                    const uint32_t r_bytes = (uint32_t(bm->batch_act) * 2u + 63u) & ~63u;
-                    const uint32_t w_bytes = (uint32_t(bm->batch_act) * 4u + 63u) & ~63u;
-                    if (r_bytes > 0u) {
-                        noc0_read_sync(c.dram_noc0[0], scr + kPf256PlansRowsOff + bm->csr_base * 2u, kPf256L1BatchRows,
-                                       r_bytes);
-                        noc0_read_sync(c.dram_noc0[0], scr + kPf256PlansWOff + bm->csr_base * 4u, kPf256L1BatchW,
-                                       w_bytes);
-                    }
-                    noc0_mcast_all(kPf256L1BatchMeta, kPf256L1BatchMeta, 64u + 4096u + w_bytes, false);
+        // Phase B2: Execute ALL HOT resident MXFP4 experts immediately (overlapped with Zen-5 stream pack + cpu_miss)!
+        pf256_build_and_run_mxfp4_slots(DS_PF256_SLOTS_IN_OFF, n_uniq_layer, total_rows, use_dram_acc, l1_acc_rows,
+                                        mxfp4_cyc);
+
+        // Phase B3 (Stage-18A): Wait for Zen-5 stream pack completion (already done -> ~0 ms pack_wait!),
+        // pull ALL <=30 streamed experts in ONE continuous 120-core Dual-NOC sweep, then run streamed MXFP4 experts!
+        if (has_pcie_stream) {
+            if (rank == 0u) {
+                const uint32_t t_w0 = wall_clock();
+                while (mb.pcie_pull_seq != target_seq) {
+                    FENCE();
                 }
-                sync_chip();
-                const auto &bp = *(const Pf256BatchMeta *)kPf256L1BatchMeta;
-                pf256_run_mxfp4_batch(bp, (const uint16_t *)kPf256L1BatchRows, (const float *)kPf256L1BatchW,
-                                      use_dram_acc, l1_acc_rows, total_rows);
+                noc0_read_sync(c.dram_noc0[0], scr + DS_PF256_STREAM_DESC_OFF, DS_L1_SCALAR_ADDR,
+                               sizeof(DsPf256StreamDesc));
+                FENCE();
+                noc0_mcast_all(DS_L1_SCALAR_ADDR, DS_L1_SCALAR_ADDR, sizeof(DsPf256StreamDesc), false);
+                host_wait_cyc += uint64_t(wall_clock() - t_w0);
             }
-            if (rank == 0u) mxfp4_cyc += uint64_t(wall_clock() - ts);
+            sync_chip();
+            const auto *sdesc = (const volatile DsPf256StreamDesc *)DS_L1_SCALAR_ADDR;
+            uint32_t pull_cnt = sdesc->count;
+            if (pull_cnt > DS_PF256_PCIE_MAX_STREAM) {
+                pull_cnt = DS_PF256_PCIE_MAX_STREAM;
+            }
+            if (pull_cnt > 0u) {
+                const uint32_t t_p0 = (rank == 0u) ? wall_clock() : 0u;
+                uint32_t local_slots[DS_PF256_PCIE_MAX_STREAM];
+                for (uint32_t i = 0u; i < pull_cnt; ++i) {
+                    local_slots[i] = sdesc->slot_addrs[i];
+                }
+                pf256_pull_pcie_batch(pull_cnt, 0u, local_slots);
+                sync_chip();
+                if (rank == 0u) {
+                    mb.pcie_pull_done_seq = target_seq;
+                    FENCE();
+                    host_wait_cyc += uint64_t(wall_clock() - t_p0);
+                }
+            }
+            pf256_build_and_run_mxfp4_slots(DS_PF256_STREAM_SLOTS_IN_OFF, n_uniq_layer, total_rows, use_dram_acc,
+                                            l1_acc_rows, mxfp4_cyc);
         }
 
         // Phase B4: 20-Core Parallel 8-Ch Striped Zen-5 Cold-Miss Fold + Flush (if !use_dram_acc) + 4-Chip ERISC1 AR!
