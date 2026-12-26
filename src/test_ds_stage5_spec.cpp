@@ -863,7 +863,7 @@ int main(int argc, char **argv) {
             }
         };
 
-        // Stage-7C: Lightweight deduplicated FIFO queue for attn-overlapped DDR5 -> GDDR6 LRU promotion.
+        // Stage-7C/7E: Lightweight deduplicated FIFO queue + 2-hit frequency filter for attn-overlapped LRU promotion.
         constexpr size_t kPromoteQueueCap = 512u;
         struct PromoteQueue {
             std::array<ds::DsExpertKey, kPromoteQueueCap> ring{};
@@ -871,12 +871,14 @@ int main(int argc, char **argv) {
             size_t tail = 0u;
             size_t count = 0u;
             uint8_t in_queue[DS_NUM_LAYERS][ds::DS_NUM_ROUTED_EXPERTS]{};
+            uint16_t session_miss_cnt[DS_NUM_LAYERS][ds::DS_NUM_ROUTED_EXPERTS]{};
 
             void clear() noexcept {
                 head = 0u;
                 tail = 0u;
                 count = 0u;
                 std::memset(in_queue, 0, sizeof(in_queue));
+                std::memset(session_miss_cnt, 0, sizeof(session_miss_cnt));
             }
 
             void push(uint16_t l, uint16_t e) noexcept {
@@ -886,6 +888,14 @@ int main(int argc, char **argv) {
                 tail = (tail + 1u) % kPromoteQueueCap;
                 ++count;
                 in_queue[l][e] = 1u;
+            }
+
+            void record_miss_and_maybe_push(uint16_t l, uint16_t e, uint32_t act_rows = 1u) noexcept {
+                if (l >= DS_NUM_LAYERS || e >= ds::DS_NUM_ROUTED_EXPERTS) return;
+                if (session_miss_cnt[l][e] < 0xFFFFu) ++session_miss_cnt[l][e];
+                if (session_miss_cnt[l][e] >= 2u || act_rows >= 2u) {
+                    push(l, e);
+                }
             }
 
             bool pop_other_layer(uint32_t avoid_layer, ds::DsExpertKey &out) noexcept {
@@ -940,8 +950,8 @@ int main(int argc, char **argv) {
             alignas(16) uint8_t rtr_buf[kRtrEnd - kRtrOff]{};
 
             for (uint32_t l = 0u; l < DS_NUM_LAYERS; ++l) {
-                // Stage-7C: Promote queued cold experts during the idle attn window right before wait_router_seq!
-                const uint32_t budget = (m_rows >= 4u) ? 1u : (((l & 1u) == 0u) ? 1u : 0u);
+                // Stage-7E: Zero-stall promotion budget during decode attn window
+                const uint32_t budget = (m_rows >= 5u && (l & 1u) == 0u) ? 1u : 0u;
                 if (budget > 0u) {
                     promote_during_attn(l, budget, cpu_timing_out);
                 }
@@ -977,7 +987,7 @@ int main(int argc, char **argv) {
                         store.touch_lru(uint16_t(l), eid);
                     } else {
                         ++cpu_misses_out;
-                        promote_queue.push(uint16_t(l), eid);
+                        promote_queue.record_miss_and_maybe_push(uint16_t(l), eid, 1u);
                         ds::DsCpuExpertTask &ct = cold_tasks[num_cold++];
                         ct.expert_id = eid;
                         for (uint32_t r = 0u; r < m_rows; ++r) {
@@ -1174,9 +1184,8 @@ int main(int argc, char **argv) {
             const bool parallel = ds::ds_session_parallel_dram_safe(sess);
 
             for (uint32_t l = 0u; l < DS_NUM_LAYERS; ++l) {
-                // Stage-7C: Promote up to 2 queued cold experts during the 8-12 ms pf32 attn window!
-                const uint32_t budget =
-                    (m_rows >= 8u) ? 2u : ((m_rows >= 4u) ? 1u : (((l & 1u) == 0u) ? 1u : 0u));
+                // Stage-7E: Zero-stall promotion budget during pf32 attn window (4.7 ms < 8.5 ms attn)
+                const uint32_t budget = (m_rows >= 8u) ? 1u : 0u;
                 if (budget > 0u) {
                     promote_during_attn(l, budget, cpu_timing_out);
                 }
@@ -1212,9 +1221,9 @@ int main(int argc, char **argv) {
                         store.touch_lru(uint16_t(l), eid);
                     } else {
                         ++cpu_misses_out;
-                        promote_queue.push(uint16_t(l), eid);
                         ds::DsCpuExpertTask &ct = cold_tasks[num_cold++];
                         ct.expert_id = eid;
+                        uint32_t act_rows = 0u;
                         for (uint32_t r = 0u; r < m_rows; ++r) {
                             float w = 0.0f;
                             for (uint32_t k = 0u; k < DS_TOP_K; ++k) {
@@ -1223,8 +1232,10 @@ int main(int argc, char **argv) {
                                     break;
                                 }
                             }
+                            if (w != 0.0f) ++act_rows;
                             ct.weights[r] = w;
                         }
+                        promote_queue.record_miss_and_maybe_push(uint16_t(l), eid, act_rows);
                     }
                 }
 
