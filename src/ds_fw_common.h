@@ -455,9 +455,11 @@ struct alignas(64) DsBfp8MvmulDesc {
     uint32_t out_ring_base;   // L1 base of FP32 output ring (DS_L1_OUT_RING_ADDR)
     uint32_t out_ring_stride; // 4096 when streaming, 64 when preloaded_w == 1 (B=1) or 512 (B<=8)
     uint32_t preloaded_w;     // 1 = all strips already in L1, 0 = BRISC streams from DRAM via w_ready/w_free
-    uint32_t m_rows;          // 0 or 1 = B1 single row; 2..8 = B8 (8-row group padded)
+    uint32_t m_rows;          // 0 or 1 = B1 single row; 2..64 = B8 (rg = ceil(m_rows/8) 8-row groups)
     uint32_t wfmt;            // 0 = BFP8 (272 B/tile, 2-phase HiFi); 1 = BFP4 (144 B/tile, 1-phase LoFi)
-    uint32_t _pad[4];
+    uint32_t row_groups;      // 0 or 1 = single group; 2..8 = multi-row-group (m_rows = 9..64)
+    uint32_t x_grp_bytes;     // byte stride between 8-row groups in x_l1_addr (k_tiles * 256 B)
+    uint32_t _pad[2];
 };
 static_assert(sizeof(DsBfp8MvmulDesc) <= 256u, "DsBfp8MvmulDesc exceeds 256 B");
 
@@ -474,7 +476,9 @@ struct alignas(64) DsProfCounters {
     uint64_t eth_cycles;       // ERISC1 4-chip All-Reduce total (attn + moe)
     uint64_t wait_cycles;      // Host slots_ready_seq wait
     uint64_t total_cycles;     // Full step wall clock
-    uint64_t _pad[5];
+    uint64_t mxfp4_exp_cycles; // Sub-breakdown: MXFP4 DRAM read + 5-RISC expand
+    uint64_t mxfp4_mm_cycles;  // Sub-breakdown: MXFP4 expanded BFP8 MVMUL
+    uint64_t _pad[3];
 };
 static_assert(sizeof(DsProfCounters) <= 256u, "DsProfCounters exceeds 256 B");
 

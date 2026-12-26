@@ -336,6 +336,8 @@ struct StepProfMs {
     double router = 0.0;
     double shared = 0.0;
     double mxfp4 = 0.0;
+    double mxfp4_exp = 0.0;
+    double mxfp4_mm = 0.0;
     double engram = 0.0;
     double lmhead = 0.0;
     double eth = 0.0;
@@ -350,6 +352,8 @@ struct StepProfMs {
         router += o.router;
         shared += o.shared;
         mxfp4 += o.mxfp4;
+        mxfp4_exp += o.mxfp4_exp;
+        mxfp4_mm += o.mxfp4_mm;
         engram += o.engram;
         lmhead += o.lmhead;
         eth += o.eth;
@@ -746,6 +750,8 @@ int main(int argc, char **argv) {
             pm.router = double(prof.router_cycles) / kCycPerMs;
             pm.shared = double(prof.shared_cycles) / kCycPerMs;
             pm.mxfp4 = double(prof.mxfp4_cycles) / kCycPerMs;
+            pm.mxfp4_exp = double(prof.mxfp4_exp_cycles) / kCycPerMs;
+            pm.mxfp4_mm = double(prof.mxfp4_mm_cycles) / kCycPerMs;
             pm.engram = double(prof.engram_cycles) / kCycPerMs;
             pm.lmhead = double(prof.lmhead_cycles) / kCycPerMs;
             pm.eth = double(prof.eth_cycles) / kCycPerMs;
@@ -1054,10 +1060,11 @@ int main(int argc, char **argv) {
                 tag, prompt_ids.size(), n_chunks, wall_ms, wall_tps, prefill_prof_out.tot, dev_tps,
                 start_clk, min_clk, end_clk, pace_sleeps);
             std::printf(
-                "  [%s prefill breakdown] hc=%.1f attn=%.1f(core=%.1f) rtr=%.1f sh=%.1f mx=%.1f eng=%.1f lm=%.1f "
-                "eth=%.1f wait=%.1f ms\n",
+                "  [%s prefill breakdown] hc=%.1f attn=%.1f(core=%.1f) rtr=%.1f sh=%.1f mx=%.1f(exp=%.1f,mm=%.1f) "
+                "eng=%.1f lm=%.1f eth=%.1f wait=%.1f ms\n",
                 tag, prefill_prof_out.hc, prefill_prof_out.attn, prefill_prof_out.attn_core,
                 prefill_prof_out.router, prefill_prof_out.shared, prefill_prof_out.mxfp4,
+                prefill_prof_out.mxfp4_exp, prefill_prof_out.mxfp4_mm,
                 prefill_prof_out.engram, prefill_prof_out.lmhead, prefill_prof_out.eth, prefill_prof_out.wait);
             return cur_tok;
         };
@@ -1204,12 +1211,13 @@ int main(int argc, char **argv) {
                 const double step_ms = draft_ms + vpm.tot;
                 std::printf(
                     "  [%s step %2u pos=%3u] acc=%u/%u%s | draft=%.2f ms, vfy=%.2f ms (tot=%.2f ms => %.1f tok/s) | "
-                    "uniq/L=%.1f | vfy[hc=%.1f attn=%.1f mx=%.1f sh=%.1f lm=%.1f eth=%.1f wait=%.1f] | "
+                    "uniq/L=%.1f | vfy[hc=%.1f attn=%.1f mx=%.1f(e=%.1f,m=%.1f) sh=%.1f lm=%.1f eth=%.1f wait=%.1f] | "
                     "cpu_miss=%llu (%.1f ms: rd=%.1f cpu=%.1f wr=%.1f)\n",
                     tag, spec_steps, pos_base, emitted, m_rows, ngram_hit ? "[NG]" : "", draft_ms, vpm.tot, step_ms,
                     (step_ms > 0.0) ? (double(emitted) * 1000.0 / step_ms) : 0.0,
                     double(uniq_sum) / double(DS_NUM_LAYERS),
-                    vpm.hc, vpm.attn, vpm.mxfp4, vpm.shared, vpm.lmhead, vpm.eth, vpm.wait,
+                    vpm.hc, vpm.attn, vpm.mxfp4, vpm.mxfp4_exp, vpm.mxfp4_mm, vpm.shared, vpm.lmhead, vpm.eth,
+                    vpm.wait,
                     static_cast<unsigned long long>(step_cmiss), step_ctiming.total_ms,
                     step_ctiming.rd_ms, step_ctiming.cpu_ms, step_ctiming.wr_ms);
             }
@@ -1231,11 +1239,14 @@ int main(int argc, char **argv) {
                             sum_draft_ms * inv, sum_draft_eth_ms * inv,
                             sum_vfy.tot * inv, sum_vfy.comp * inv, sum_vfy.eth * inv, sum_vfy.wait * inv,
                             total_ms * inv);
-                std::printf("  Verify breakdown: hc=%.2f attn=%.2f(core=%.2f) rtr=%.2f sh=%.2f mx=%.2f eng=%.2f lm=%.2f | uniq_exp/L=%.1f\n",
-                            sum_vfy.hc * inv, sum_vfy.attn * inv, sum_vfy.attn_core * inv,
-                            sum_vfy.router * inv, sum_vfy.shared * inv, sum_vfy.mxfp4 * inv,
-                            sum_vfy.engram * inv, sum_vfy.lmhead * inv,
-                            double(sum_uniq_exp) / double(spec_steps * DS_NUM_LAYERS));
+                std::printf(
+                    "  Verify breakdown: hc=%.2f attn=%.2f(core=%.2f) rtr=%.2f sh=%.2f mx=%.2f(exp=%.2f,mm=%.2f) "
+                    "eng=%.2f lm=%.2f | uniq_exp/L=%.1f\n",
+                    sum_vfy.hc * inv, sum_vfy.attn * inv, sum_vfy.attn_core * inv,
+                    sum_vfy.router * inv, sum_vfy.shared * inv, sum_vfy.mxfp4 * inv,
+                    sum_vfy.mxfp4_exp * inv, sum_vfy.mxfp4_mm * inv,
+                    sum_vfy.engram * inv, sum_vfy.lmhead * inv,
+                    double(sum_uniq_exp) / double(spec_steps * DS_NUM_LAYERS));
                 std::printf("  Zen-5 CPU cold-miss offload: cpu_miss_count=%llu (vfy=%llu, %.1f/step) | "
                             "cpu_miss_ms=%.2f ms (vfy=%.2f ms/step, %.3f ms/exp) | overlapped wait=%.2f ms/step\n",
                             static_cast<unsigned long long>(cpu_miss_count),

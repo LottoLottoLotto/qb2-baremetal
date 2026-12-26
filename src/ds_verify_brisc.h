@@ -864,6 +864,8 @@ static inline void attn_wait_ncrisc_half(uint32_t seq) {
     md.preloaded_w = 0u;
     md.m_rows = m_rows;
     md.wfmt = wfmt;
+    md.row_groups = 1u;
+    md.x_grp_bytes = 0u;
     FENCE();
 
     volatile DsWorkerMailbox &m = wmb();
@@ -2113,6 +2115,8 @@ static inline void attn_wait_ncrisc_half(uint32_t seq) {
         md.preloaded_w = 0u;
         md.m_rows = m_rows;
         md.wfmt = 0u;
+        md.row_groups = 1u;
+        md.x_grp_bytes = 0u;
         FENCE();
 
         volatile DsWorkerMailbox &m = wmb();
@@ -2272,6 +2276,8 @@ static inline void attn_wait_ncrisc_half(uint32_t seq) {
     const uint32_t t0 = wall_clock();
     g_eth_cycles = 0u;
     g_attn_core_cycles = 0u;
+    g_mxfp4_exp_cycles = 0u;
+    g_mxfp4_mm_cycles = 0u;
     uint32_t host_wait_cyc = 0u;
     uint64_t hc_cyc = 0u;
     uint64_t attn_cyc = 0u;
@@ -2677,6 +2683,8 @@ static inline void attn_wait_ncrisc_half(uint32_t seq) {
         pr.eth_cycles = uint64_t(g_eth_cycles);
         pr.wait_cycles = uint64_t(host_wait_cyc);
         pr.total_cycles = uint64_t(tot);
+        pr.mxfp4_exp_cycles = g_mxfp4_exp_cycles;
+        pr.mxfp4_mm_cycles = g_mxfp4_mm_cycles;
         FENCE();
     }
     sync_chip();

@@ -290,21 +290,25 @@ static void run_mxfp4_stage_ncrisc() {
 //       staging[2*j + 0] = Strip 0 (out[0..15]) of out_tile 8*r+j (in_tiles 16..17 = 4 faces = 64 cols)
 //       staging[2*j + 1] = Strip 1 (out[16..31]) of out_tile 8*r+j (in_tiles 16..17 = 4 faces = 64 cols)
 // ============================================================================
-static inline void stage_mxfp4_pair(uint8_t *tile_dst, const uint32_t *raw_nib, const uint8_t *raw_scl,
-                                    uint32_t tile_a, uint32_t tile_b, bool upper_half) {
+[[gnu::always_inline]] static inline void stage_mxfp4_pair(uint8_t *tile_dst, const uint32_t *raw_nib,
+                                                           const uint8_t *raw_scl, uint32_t tile_a, uint32_t tile_b,
+                                                           bool upper_half) {
     const uint32_t scl_off = upper_half ? 16u : 0u;
     const uint32_t nib_word_off = upper_half ? 64u : 0u; // 256 B = 64 uint32_t (Faces 2+3 vs Faces 0+1)
-    const uint8_t *scl_a = raw_scl + tile_a * DS_MXFP4_SCALE_TILE_BYTES + scl_off;
-    const uint8_t *scl_b = raw_scl + tile_b * DS_MXFP4_SCALE_TILE_BYTES + scl_off;
-    for (uint32_t r = 0u; r < 16u; ++r) {
-        tile_dst[0u + r] = scl_a[r];
-        tile_dst[16u + r] = scl_a[r];
-        tile_dst[32u + r] = scl_b[r];
-        tile_dst[48u + r] = scl_b[r];
+    const auto *sa32 = (const uint32_t *)(raw_scl + tile_a * DS_MXFP4_SCALE_TILE_BYTES + scl_off);
+    const auto *sb32 = (const uint32_t *)(raw_scl + tile_b * DS_MXFP4_SCALE_TILE_BYTES + scl_off);
+    auto *d32 = (uint32_t *)tile_dst;
+    for (uint32_t r = 0u; r < 4u; ++r) {
+        const uint32_t va = sa32[r];
+        const uint32_t vb = sb32[r];
+        d32[0u + r] = va;
+        d32[4u + r] = va;
+        d32[8u + r] = vb;
+        d32[12u + r] = vb;
     }
     const uint32_t *src_a = raw_nib + tile_a * 128u + nib_word_off;
     const uint32_t *src_b = raw_nib + tile_b * 128u + nib_word_off;
-    auto *dst_w = (uint32_t *)(tile_dst + 64u);
+    auto *dst_w = d32 + 16u;
     for (uint32_t w = 0u; w < 64u; w += 4u) {
         dst_w[w + 0u] = src_a[w + 0u];
         dst_w[w + 1u] = src_a[w + 1u];
@@ -320,7 +324,7 @@ static inline void stage_mxfp4_pair(uint8_t *tile_dst, const uint32_t *raw_nib, 
     }
 }
 
-static void run_mxfp4_expand_ncrisc() {
+[[gnu::noinline, gnu::optimize("O2,no-tree-loop-distribute-patterns")]] static void run_mxfp4_expand_ncrisc() {
     volatile DsWorkerMailbox &m = wmb();
     const volatile DsMxfp4OpDesc &d = mx_desc();
     const uint32_t num_pages = d.num_pages;
@@ -545,7 +549,10 @@ static void run_bfp8_mvmul_trisc0() {
     const uint32_t w_mask = d.w_ring_mask;
     const bool preloaded = (d.preloaded_w != 0u);
     const bool row1 = (d.m_rows <= 1u);
+    const uint32_t rg = (d.row_groups > 1u) ? d.row_groups : 1u;
+    const uint32_t x_grp_b = d.x_grp_bytes;
     const uint32_t tile_bytes = (d.wfmt == 1u) ? 144u : 272u;
+    const bool const_ct = (chunk_tiles == 4u) || (k_tiles <= chunk_tiles);
 
     TTI_SETC16(5u, 4u);
     TTI_SETADCXY(3u, 0u, 0u, 0u, 0u, 15u);
@@ -555,7 +562,14 @@ static void run_bfp8_mvmul_trisc0() {
     TTI_ZEROSRC(0u, 0u, 1u, 3u);
     tensix_instruction(TT_OP_SEMINIT(15u, 2u, DS_SEM_EMPTY));
     tensix_instruction(TT_OP_SEMINIT(15u, 0u, DS_SEM_FILLED));
-    set_base_pipelined(L1Base::Unpack1, x_base);
+    if (rg == 1u) {
+        set_base_pipelined(L1Base::Unpack1, x_base);
+    }
+    if (const_ct) {
+        const uint32_t ct0 = (k_tiles < chunk_tiles) ? k_tiles : chunk_tiles;
+        set_dma_reg((ct0 << 16) | 16u);
+        tensix_instruction(TT_OP_WRCFG(0u, 0u, 65u));
+    }
     TTI_NOP;
     TTI_NOP;
     TTI_NOP;
@@ -571,25 +585,53 @@ static void run_bfp8_mvmul_trisc0() {
         }
         const uint32_t w_addr = preloaded ? (w_base + s * w_stride) : (w_base + (s & w_mask) * w_stride);
 
-        TTI_SETADCXY(3u, 0u, 0u, 0u, 0u, 10u);
-        TTI_SETADCZW(2u, 0u, 0u, 0u, 0u, 15u);
+        for (uint32_t g = 0u; g < rg; ++g) {
+            if (rg > 1u) {
+                tensix_instruction(TT_OP_STALLWAIT(1u | STALL_CFG | STALL_THCON, WAIT_UNPACK0 | WAIT_UNPACK1));
+                set_base_pipelined(L1Base::Unpack1, x_base + g * x_grp_b);
+                TTI_NOP;
+                TTI_NOP;
+                TTI_NOP;
+            }
+            TTI_SETADCXY(3u, 0u, 0u, 0u, 0u, 10u);
+            TTI_SETADCZW(2u, 0u, 0u, 0u, 0u, 15u);
 
-        for (uint32_t first_t = 0u; first_t < k_tiles; first_t += chunk_tiles) {
-            const uint32_t rem = k_tiles - first_t;
-            const uint32_t ct = (rem < chunk_tiles) ? rem : chunk_tiles;
-            tensix_instruction(TT_OP_STALLWAIT(1u | STALL_CFG | STALL_THCON, WAIT_UNPACK0 | WAIT_UNPACK1));
-            set_dma_reg((ct << 16) | 16u);
-            tensix_instruction(TT_OP_WRCFG(0u, 0u, 65u));
-            set_base_pipelined(L1Base::Unpack0, w_addr + first_t * tile_bytes);
-            TTI_NOP;
-            TTI_NOP;
-            TTI_NOP;
-            TTI_SETADCZW(1u, 0u, 0u, 0u, 0u, 5u);
+            if (const_ct) {
+                for (uint32_t first_t = 0u; first_t < k_tiles; first_t += chunk_tiles) {
+                    const uint32_t rem = k_tiles - first_t;
+                    const uint32_t ct = (rem < chunk_tiles) ? rem : chunk_tiles;
+                    tensix_instruction(TT_OP_STALLWAIT(1u | STALL_CFG | STALL_THCON, WAIT_UNPACK0));
+                    set_base_pipelined(L1Base::Unpack0, w_addr + first_t * tile_bytes);
+                    TTI_NOP;
+                    TTI_NOP;
+                    TTI_NOP;
+                    TTI_SETADCZW(1u, 0u, 0u, 0u, 0u, 5u);
 
-            for (uint32_t k = 0u; k < ct; k += 4u) {
-                TTI_UNPACR(0u, 0u, 0u, 0u, 0u, 1u, 1u, 0u, 0u, 0u, 0u, 0u, 1u);
-                TTI_INCADCZW(1u, 0u, 0u, 0u, 4u);
-                TTI_UNPACR(1u, 4u, 0u, 0u, 0u, 1u, 1u, 0u, 0u, 0u, 0u, 0u, 1u);
+                    for (uint32_t k = 0u; k < ct; k += 4u) {
+                        TTI_UNPACR(0u, 0u, 0u, 0u, 0u, 1u, 1u, 0u, 0u, 0u, 0u, 0u, 1u);
+                        TTI_INCADCZW(1u, 0u, 0u, 0u, 4u);
+                        TTI_UNPACR(1u, 4u, 0u, 0u, 0u, 1u, 1u, 0u, 0u, 0u, 0u, 0u, 1u);
+                    }
+                }
+            } else {
+                for (uint32_t first_t = 0u; first_t < k_tiles; first_t += chunk_tiles) {
+                    const uint32_t rem = k_tiles - first_t;
+                    const uint32_t ct = (rem < chunk_tiles) ? rem : chunk_tiles;
+                    tensix_instruction(TT_OP_STALLWAIT(1u | STALL_CFG | STALL_THCON, WAIT_UNPACK0 | WAIT_UNPACK1));
+                    set_dma_reg((ct << 16) | 16u);
+                    tensix_instruction(TT_OP_WRCFG(0u, 0u, 65u));
+                    set_base_pipelined(L1Base::Unpack0, w_addr + first_t * tile_bytes);
+                    TTI_NOP;
+                    TTI_NOP;
+                    TTI_NOP;
+                    TTI_SETADCZW(1u, 0u, 0u, 0u, 0u, 5u);
+
+                    for (uint32_t k = 0u; k < ct; k += 4u) {
+                        TTI_UNPACR(0u, 0u, 0u, 0u, 0u, 1u, 1u, 0u, 0u, 0u, 0u, 0u, 1u);
+                        TTI_INCADCZW(1u, 0u, 0u, 0u, 4u);
+                        TTI_UNPACR(1u, 4u, 0u, 0u, 0u, 1u, 1u, 0u, 0u, 0u, 0u, 0u, 1u);
+                    }
+                }
             }
         }
         wait_tensix(WAIT_UNPACK0 | WAIT_UNPACK1);
@@ -773,7 +815,8 @@ static void run_bfp8_mvmul_trisc1() {
     ensure_tensix_inited();
     volatile DsWorkerMailbox &m = wmb();
     const volatile DsBfp8MvmulDesc &d = mm_desc();
-    const uint32_t total = d.num_strips;
+    const uint32_t rg = (d.row_groups > 1u) ? d.row_groups : 1u;
+    const uint32_t total = d.num_strips * rg;
     const uint32_t quads = d.k_tiles >> 2;
     const bool row1 = (d.m_rows <= 1u);
     const bool lofi = (d.wfmt == 1u);
@@ -951,10 +994,12 @@ static void run_bfp8_mvmul_trisc2() {
     volatile DsWorkerMailbox &m = wmb();
     const volatile DsBfp8MvmulDesc &d = mm_desc();
     const uint32_t total = d.num_strips;
+    const uint32_t rg = (d.row_groups > 1u) ? d.row_groups : 1u;
     const uint32_t out_base_all = d.out_ring_base;
     const uint32_t out_stride = d.out_ring_stride;
     const bool preloaded = (d.preloaded_w != 0u);
     const bool row1 = (d.m_rows <= 1u);
+    const uint32_t g_stride = row1 ? 64u : 512u;
 
     while (m.sem_init_done != m.go) {
         FENCE();
@@ -967,26 +1012,29 @@ static void run_bfp8_mvmul_trisc2() {
                 FENCE();
             }
         }
-        const uint32_t out_addr = preloaded ? (out_base_all + s * out_stride)
+        const uint32_t out_base = preloaded ? (out_base_all + s * out_stride)
                                             : (out_base_all + (s & (DS_OUT_RING_SLOTS - 1u)) * out_stride);
-        tensix_instruction(TT_OP_SEMWAIT(STALL_PACK | STALL_THCON | STALL_CFG | STALL_SYNC, DS_SEM_FILLED, 1u));
-        tensix_instruction(TT_OP_SEMGET(DS_SEM_FILLED));
-        tensix_instruction(TT_OP_STALLWAIT(STALL_CFG | STALL_THCON, WAIT_PACK));
-        set_base_pipelined(L1Base::Pack, out_addr);
-        tensix_instruction(TT_OP_SETADC(4u, 0u, 1u, half ? 64u : 0u));
-        TTI_NOP;
-        TTI_NOP;
-        TTI_NOP;
-        if (row1) {
-            TTI_PACR(0u, 0u, 0u, 0u, 0u, 0u, 1u, 0u, 0u, 0u, 0u, 1u);
-        } else {
-            TTI_PACR(0u, 0u, 0u, 1u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u);
-            TTI_PACR(0u, 0u, 0u, 2u, 0u, 0u, 0xFu, 0u, 0u, 0u, 0u, 1u);
+        for (uint32_t g = 0u; g < rg; ++g) {
+            tensix_instruction(TT_OP_SEMWAIT(STALL_PACK | STALL_THCON | STALL_CFG | STALL_SYNC, DS_SEM_FILLED, 1u));
+            tensix_instruction(TT_OP_SEMGET(DS_SEM_FILLED));
+            tensix_instruction(TT_OP_STALLWAIT(STALL_CFG | STALL_THCON, WAIT_PACK));
+            set_base_pipelined(L1Base::Pack, out_base + g * g_stride);
+            tensix_instruction(TT_OP_SETADC(4u, 0u, 1u, half ? 64u : 0u));
+            TTI_NOP;
+            TTI_NOP;
+            TTI_NOP;
+            if (row1) {
+                TTI_PACR(0u, 0u, 0u, 0u, 0u, 0u, 1u, 0u, 0u, 0u, 0u, 1u);
+            } else {
+                TTI_PACR(0u, 0u, 0u, 1u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u);
+                TTI_PACR(0u, 0u, 0u, 2u, 0u, 0u, 0xFu, 0u, 0u, 0u, 0u, 1u);
+            }
+            tensix_instruction(TT_OP_STALLWAIT(STALL_SYNC, WAIT_PACK));
+            tensix_instruction(TT_OP_SEMPOST(DS_SEM_EMPTY));
+            half ^= 1u;
         }
-        wait_tensix(WAIT_PACK);
-        tensix_instruction(TT_OP_SEMPOST(DS_SEM_EMPTY));
-        half ^= 1u;
         if (!preloaded) {
+            wait_tensix(WAIT_PACK);
             m.out_ready = s + 1u;
             FENCE();
         }
@@ -1035,7 +1083,7 @@ static void run_mxfp4_expand_trisc2() {
                 TTI_PACR(0u, 0u, 0u, 1u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u);
             }
             TTI_PACR(0u, 0u, 0u, 2u, 0u, 0u, 0xFu, 0u, 0u, 0u, 0u, 1u);
-            wait_tensix(WAIT_PACK);
+            tensix_instruction(TT_OP_STALLWAIT(STALL_SYNC, WAIT_PACK));
             tensix_instruction(TT_OP_SEMPOST(DS_SEM_EMPTY));
             half ^= 1u;
         }

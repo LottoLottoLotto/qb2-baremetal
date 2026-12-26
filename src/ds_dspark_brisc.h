@@ -694,6 +694,8 @@ namespace {
                 md.preloaded_w = 0u;
                 md.m_rows = 1u;
                 md.wfmt = 0u;
+                md.row_groups = 1u;
+                md.x_grp_bytes = 0u;
                 FENCE();
 
                 volatile DsWorkerMailbox &m = wmb();

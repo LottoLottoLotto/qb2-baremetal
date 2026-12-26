@@ -78,6 +78,8 @@ static uint32_t g_sync_arr_target = 0u;
 static uint32_t g_worker_seq = 0u;
 static uint32_t g_eth_cycles = 0u;
 static uint64_t g_attn_core_cycles = 0u;
+static uint64_t g_mxfp4_exp_cycles = 0u;
+static uint64_t g_mxfp4_mm_cycles = 0u;
 static uint32_t g_my_noc0 = 0u;
 static uint32_t g_my_noc1 = 0u;
 static uint32_t g_noc0_active = 0u;
@@ -906,6 +908,8 @@ static inline void noc_drain_all() {
     md.preloaded_w = 0u;
     md.m_rows = 1u;
     md.wfmt = 0u;
+    md.row_groups = 1u;
+    md.x_grp_bytes = 0u;
     FENCE();
 
     volatile DsWorkerMailbox &m = wmb();
@@ -1033,6 +1037,7 @@ static inline void noc_drain_all() {
     volatile DsWorkerMailbox &m = wmb();
 
     // 1. Batched double-buffered async DRAM read + 5-RISC MXFP4 -> BFP8 expand
+    const uint32_t t_exp0 = (c.core_rank == 0u) ? wall_clock() : 0u;
     setup_mxfp4_expand_cfg();
     mx_desc().num_pages = num_pages;
     mx_desc().layout_mode = layout_mode;
@@ -1082,8 +1087,10 @@ static inline void noc_drain_all() {
         }
     }
     FENCE();
+    if (c.core_rank == 0u) g_mxfp4_exp_cycles += uint64_t(wall_clock() - t_exp0);
 
     // 2. Single 5-RISC BFP8 MVMUL pass over all expanded BFP8 chunks (chunk_tiles = 4)
+    const uint32_t t_mm0 = (c.core_rank == 0u) ? wall_clock() : 0u;
     setup_mvmul_cfg(0u, m_rows);
     volatile DsBfp8MvmulDesc &md = mm_desc();
     if (layout_mode == 0u) {
@@ -1108,8 +1115,11 @@ static inline void noc_drain_all() {
     md.preloaded_w = 1u;
     md.m_rows = m_rows;
     md.wfmt = 0u;
+    md.row_groups = 1u;
+    md.x_grp_bytes = 0u;
     FENCE();
     run_workers(DS_WCMD_BFP8_MVMUL);
+    if (c.core_rank == 0u) g_mxfp4_mm_cycles += uint64_t(wall_clock() - t_mm0);
 }
 
 [[gnu::noinline, gnu::optimize("Os")]] static void run_mxfp4_page_mvmul(uint32_t slot_dram_addr, uint32_t page_idx,
@@ -2327,6 +2337,8 @@ static inline uint32_t far_kv_half_ring_addr(uint32_t scratch_dram_addr, uint32_
     const uint32_t t0 = wall_clock();
     g_eth_cycles = 0u;
     g_attn_core_cycles = 0u;
+    g_mxfp4_exp_cycles = 0u;
+    g_mxfp4_mm_cycles = 0u;
     uint32_t host_wait_cyc = 0u;
     uint64_t hc_cyc = 0u;
     uint64_t attn_cyc = 0u;
@@ -2655,6 +2667,8 @@ static inline uint32_t far_kv_half_ring_addr(uint32_t scratch_dram_addr, uint32_
         pr.eth_cycles = uint64_t(g_eth_cycles);
         pr.wait_cycles = uint64_t(host_wait_cyc);
         pr.total_cycles = uint64_t(tot);
+        pr.mxfp4_exp_cycles = g_mxfp4_exp_cycles;
+        pr.mxfp4_mm_cycles = g_mxfp4_mm_cycles;
         FENCE();
     }
     sync_chip();
