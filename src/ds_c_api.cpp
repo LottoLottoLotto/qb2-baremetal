@@ -382,7 +382,7 @@ struct ds_engine {
             }
 
             DsPf32SlotsIn sin{};
-            ds::DsCpuExpertTask cold_tasks[DS_PF32_MAX_UNIQ]{};
+            std::vector<ds::DsCpuExpertTask> cold_tasks(DS_PF32_MAX_UNIQ);
             uint32_t num_cold = 0u;
 
             if (has_weights) {
@@ -452,7 +452,8 @@ struct ds_engine {
                                        h_norm_cpu.data() + size_t(r) * DS_DIM, DS_DIM * sizeof(uint16_t));
                     }
                 }
-                cpu_experts.compute_layer(l, h_norm_cpu.data(), m_rows, cold_tasks, num_cold, cpu_out_f32.data());
+                cpu_experts.compute_layer(l, h_norm_cpu.data(), m_rows, cold_tasks.data(), num_cold,
+                                          cpu_out_f32.data());
                 const uint32_t out_bytes = m_rows * DS_DIM * uint32_t(sizeof(float));
                 sess.write_dram(0u, 0u, plan.scratch_dram_addr + DS_PF32_CPU_MISS_OUT_OFF, cpu_out_f32.data(),
                                 out_bytes);
@@ -546,7 +547,7 @@ struct ds_engine {
             }
 
             uint32_t slot_addrs[DS_MAX_UNIQUE_EXPERTS]{};
-            ds::DsCpuExpertTask cold_tasks[DS_MAX_UNIQUE_EXPERTS]{};
+            std::vector<ds::DsCpuExpertTask> cold_tasks(DS_MAX_UNIQUE_EXPERTS);
             uint32_t num_cold = 0u;
 
             if (has_weights) {
@@ -601,7 +602,8 @@ struct ds_engine {
                     const uint32_t h_l1 = (m_rows > 1u) ? DS_L1_HNORM_UNTILED_SAVE : DS_L1_H_NORM_ADDR;
                     sess.read_l1(0u, lead[0], h_l1, h_norm_cpu.data(), size_t(m_rows) * DS_DIM * sizeof(uint16_t));
                 }
-                cpu_experts.compute_layer(l, h_norm_cpu.data(), m_rows, cold_tasks, num_cold, cpu_out_f32.data());
+                cpu_experts.compute_layer(l, h_norm_cpu.data(), m_rows, cold_tasks.data(), num_cold,
+                                          cpu_out_f32.data());
                 const uint32_t out_bytes = m_rows * DS_DIM * uint32_t(sizeof(float));
                 sess.write_dram(0u, 0u, plan.scratch_dram_addr + DS_CPU_MISS_OUT_OFF, cpu_out_f32.data(), out_bytes);
                 uint32_t dram_fence = 0u;

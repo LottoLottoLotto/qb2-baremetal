@@ -1158,6 +1158,59 @@ int main(int argc, char **argv) {
                 if (pf256_mb.argmax_token_id != pf32_mb.argmax_token_id || pcc < 0.99999) {
                     throw std::runtime_error("SIM PREFILL_256 vs PREFILL_32 parity FAILED!");
                 }
+
+                // 3. Stage-12A: Exercise use_dram_acc (flags bit 3) + 8-ch striped cpu_miss_out fold!
+                {
+                    constexpr uint32_t kSubRows = 16u;
+                    for (uint32_t r = 0u; r < kSubRows; ++r) {
+                        sess.write_dram(0u, r & 7u,
+                                        plan.scratch_dram_addr + DS_PF256_EMBED_IN_OFF + (r >> 3) * (DS_DIM * 2u),
+                                        test_emb.data() + size_t(r) * DS_DIM, DS_DIM * sizeof(uint16_t));
+                    }
+                    ++step_seq;
+                    DsStepMailbox cmd_da{};
+                    cmd_da.op = DS_OP_STEP_PREFILL_256;
+                    cmd_da.m_rows = kSubRows;
+                    cmd_da.start_pos = 0u;
+                    cmd_da.max_layers = 1u;
+                    cmd_da.flags = 1u | 8u; // run_lm_head + force use_dram_acc
+                    sess.write_l1(0, lead[0], DS_L1_STEP_MB_ADDR + 8u, reinterpret_cast<const uint8_t *>(&cmd_da) + 8u,
+                                  56u);
+                    sess.write_l1_u32(0, lead[0], DS_L1_STEP_MB_ADDR, step_seq);
+
+                    ++rseq;
+                    if (!wait_router_seq(sess, lead, 1u, rseq, 180000)) {
+                        throw std::runtime_error("SIM timeout waiting for router_seq in PREFILL_256 dram-acc check");
+                    }
+                    DsPf256RouterOut rout_da{};
+                    sess.read_dram(0u, 0u, plan.scratch_dram_addr + DS_PF256_EXCHANGE_OFF, &rout_da, sizeof(rout_da));
+                    DsPf256SlotsIn sin_da{};
+                    for (uint32_t u = 0u; u < rout_da.num_unique_experts; ++u) {
+                        const uint16_t eid = rout_da.unique_experts[u];
+                        sin_da.slot_addrs[u] = plan.expert_pool_dram_addr + (eid % 16u) * plan.expert_slot_stride;
+                    }
+                    sess.write_dram(0u, 0u, plan.scratch_dram_addr + DS_PF256_SLOTS_IN_OFF, &sin_da, sizeof(sin_da));
+                    // Stage zeroed 8-channel striped cpu_miss_out to exercise the 8-ch striped fold path!
+                    std::vector<float> zero_ch((kSubRows / 8u) * DS_DIM, 0.0f);
+                    for (uint32_t ch = 0u; ch < 8u; ++ch) {
+                        sess.write_dram(0u, ch, plan.scratch_dram_addr + DS_PF256_CPU_MISS_OUT_OFF, zero_ch.data(),
+                                        zero_ch.size() * sizeof(float));
+                    }
+                    sess.write_l1_u32(0, lead[0], DS_L1_STEP_MB_ADDR + uint32_t(offsetof(DsStepMailbox, cpu_miss_active)),
+                                      1u);
+                    sess.write_l1_u32(0, lead[0], DS_L1_STEP_MB_ADDR + uint32_t(offsetof(DsStepMailbox, cpu_miss_seq)),
+                                      rseq);
+                    sess.write_l1_u32(0, lead[0],
+                                      DS_L1_STEP_MB_ADDR + uint32_t(offsetof(DsStepMailbox, slots_ready_seq)), rseq);
+                    if (!wait_done(sess, lead, 1u, step_seq, 240000)) {
+                        throw std::runtime_error("SIM timeout waiting for PREFILL_256 dram-acc + 8ch cpu_miss check");
+                    }
+                    DsStepMailbox da_mb{};
+                    sess.read_l1(0, lead[0], DS_L1_STEP_MB_ADDR, &da_mb, sizeof(da_mb));
+                    std::printf("[PASS:SIM] DS_OP_STEP_PREFILL_256 dram-acc + 8-ch cpu_miss fold (m_rows=%u): "
+                                "tok=%u logit=%.5f cycles=%u\n",
+                                kSubRows, da_mb.argmax_token_id, double(da_mb.argmax_logit), da_mb.total_cycles);
+                }
             }
 
             // Clean stop in SIM
@@ -1928,9 +1981,10 @@ int main(int argc, char **argv) {
             return out_mb.argmax_token_id;
         };
 
-        // Stage-10A: Prefill-256 (total_rows = 1..256, layer-by-layer MoE) router handshake + Zen-5 AVX-512 cold experts
+        // Stage-12A: Prefill-1024 (total_rows = 1..1024, layer-by-layer MoE) router handshake + Zen-5 AVX-512 cold experts
         std::vector<ds::DsCpuExpertTask> pf256_cold_tasks(DS_PF256_MAX_UNIQ);
-        std::vector<uint16_t> pf256_ch_hnorm(32u * DS_DIM);
+        std::vector<uint16_t> pf256_ch_hnorm((DS_PF256_MAX_ROWS / 8u) * DS_DIM);
+        std::vector<float> pf256_ch_cpu_out((DS_PF256_MAX_ROWS / 8u) * DS_DIM);
         auto service_router_handshakes_pf256 = [&](uint32_t total_rows, uint32_t pos_dbg, uint32_t &uniq_sum_out,
                                                    uint64_t &hits_out, uint64_t &cpu_misses_out,
                                                    CpuMissTiming &cpu_timing_out) {
@@ -2032,12 +2086,24 @@ int main(int argc, char **argv) {
                                               cpu_out_f32.data());
                     prepacker.set_cpu_busy(false);
                     const auto t_c2 = std::chrono::steady_clock::now();
-                    const uint32_t out_bytes = total_rows * DS_DIM * uint32_t(sizeof(float));
-                    sess.write_dram(0u, 0u, plan.scratch_dram_addr + DS_PF256_CPU_MISS_OUT_OFF, cpu_out_f32.data(),
-                                    out_bytes);
-                    uint32_t dram_fence = 0u;
-                    sess.read_dram(0u, 0u, plan.scratch_dram_addr + DS_PF256_CPU_MISS_OUT_OFF, &dram_fence,
-                                   sizeof(dram_fence));
+                    // Stage-12A: Write cpu_miss_out striped across all 8 DRAM channels (ch=r&7, off=(r>>3)*20480)!
+                    for (uint32_t ch = 0u; ch < 8u; ++ch) {
+                        const uint32_t n_ch = (total_rows > ch) ? ((total_rows - 1u - ch) / 8u + 1u) : 0u;
+                        if (n_ch == 0u) continue;
+                        for (uint32_t i = 0u; i < n_ch; ++i) {
+                            const uint32_t r = (i << 3) | ch;
+                            std::memcpy(pf256_ch_cpu_out.data() + size_t(i) * DS_DIM,
+                                        cpu_out_f32.data() + size_t(r) * DS_DIM, DS_DIM * sizeof(float));
+                        }
+                        sess.write_dram(0u, ch, plan.scratch_dram_addr + DS_PF256_CPU_MISS_OUT_OFF,
+                                        pf256_ch_cpu_out.data(), size_t(n_ch) * DS_DIM * sizeof(float));
+                    }
+                    for (uint32_t ch = 0u; ch < 8u; ++ch) {
+                        if (total_rows <= ch) continue;
+                        uint32_t dram_fence = 0u;
+                        sess.read_dram(0u, ch, plan.scratch_dram_addr + DS_PF256_CPU_MISS_OUT_OFF, &dram_fence,
+                                       sizeof(dram_fence));
+                    }
                     sess.write_l1_u32(0u, lead[0],
                                       DS_L1_STEP_MB_ADDR + uint32_t(offsetof(DsStepMailbox, cpu_miss_seq)), rseq);
                     const auto t_c3 = std::chrono::steady_clock::now();
@@ -2437,6 +2503,36 @@ int main(int argc, char **argv) {
                 const double pf_hit_pct =
                     (pf_hits + pf_misses > 0u) ? (100.0 * double(pf_hits) / double(pf_hits + pf_misses)) : 100.0;
                 std::printf("  [prefill-256] first_tok=%u | hits=%llu cpu_misses=%llu (%.1f%% GDDR6 hit rate) | "
+                            "promoted=%llu (%.1f ms idle-chip flush) | "
+                            "cpu_miss=%.1f ms (rd=%.1f cpu=%.1f wr=%.1f)\n",
+                            next_tok, static_cast<unsigned long long>(pf_hits),
+                            static_cast<unsigned long long>(pf_misses), pf_hit_pct,
+                            static_cast<unsigned long long>(pf_cpu_t.promoted_count), pf_cpu_t.promote_ms,
+                            pf_cpu_t.total_ms, pf_cpu_t.rd_ms, pf_cpu_t.cpu_ms, pf_cpu_t.wr_ms);
+            }
+
+            // Test 5 (Stage-12A): 1024-token layer-by-layer batched prompt prefill benchmark
+            {
+                std::printf("\n====================================================================\n");
+                std::printf("[ds-stage5-spec:prefill-1024] Benchmarking 1024-token layer-by-layer batched prefill...\n");
+                std::vector<uint32_t> pf1024 = {0u, 128803u};
+                while (pf1024.size() + 2u < 1024u) {
+                    for (uint32_t tid : code_body) {
+                        if (pf1024.size() + 2u >= 1024u) break;
+                        pf1024.push_back(tid);
+                    }
+                }
+                pf1024.push_back(128804u);
+                pf1024.push_back(128822u);
+                prepacker.clear();
+                uint64_t pf_hits = 0u, pf_misses = 0u;
+                CpuMissTiming pf_cpu_t{};
+                StepProfMs pf_prof{};
+                const uint32_t next_tok = run_batched_prefill("prefill-1024", pf1024, pf_hits, pf_misses, pf_cpu_t,
+                                                              pf_prof);
+                const double pf_hit_pct =
+                    (pf_hits + pf_misses > 0u) ? (100.0 * double(pf_hits) / double(pf_hits + pf_misses)) : 100.0;
+                std::printf("  [prefill-1024] first_tok=%u | hits=%llu cpu_misses=%llu (%.1f%% GDDR6 hit rate) | "
                             "promoted=%llu (%.1f ms idle-chip flush) | "
                             "cpu_miss=%.1f ms (rd=%.1f cpu=%.1f wr=%.1f)\n",
                             next_tok, static_cast<unsigned long long>(pf_hits),

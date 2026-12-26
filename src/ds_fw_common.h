@@ -169,23 +169,23 @@
 #define DS_PF32_AUX_OFF            0x8C0000u // striped ch=r&7, off=(r>>3)*16384: qr / wo_a_bf16 / h_sh / mx p1
 #define DS_PF32_HOST_DMA_RTR_OFF   0x050000u // +320 KiB into 512 KiB host_dma buffer (after h_norm[32,5120] = 320 KiB)
 
-// Stage-10A: Layer-by-Layer 256-Row Batched MoE Prefill (DS_OP_STEP_PREFILL_256) constants & DRAM scratch offsets
-// (all >= 0x1000000u into 64 MiB/ch c.scratch_dram_addr, completely disjoint from DS_PF32_* which ends at ~0x900000!)
-#define DS_PF256_MAX_ROWS          256u
-#define DS_PF256_MAX_UNIQ          384u      // all 384 routed experts can be unique across 256 tokens
-#define DS_PF256_EMBED_IN_OFF      0x1000000u // striped ch=r&7, off=(r>>3)*10240: 320 KiB/ch
-#define DS_PF256_ENGRAM_L1_OFF     0x1100000u // striped ch=r&7, off=(r>>3)*12288: 384 KiB/ch
-#define DS_PF256_ENGRAM_L14_OFF    0x1200000u // striped ch=r&7, off=(r>>3)*12288: 384 KiB/ch
-#define DS_PF256_X_STREAMS_OFF     0x1400000u // striped ch=r&7, off=(r>>3)*40960: 1.25 MiB/ch
-#define DS_PF256_HNORM_OFF         0x1800000u // striped ch=r&7, off=(r>>3)*10240: 320 KiB/ch
-#define DS_PF256_FFN_ACC_OFF       0x1A00000u // striped ch=r&7, off=(r>>3)*20480: 640 KiB/ch
-#define DS_PF256_AUX_OFF           0x1B00000u // ch=u (0..5): MXFP4 p1 h_stg [18][na][32] BF16 (288 KiB/ch)
-#define DS_PF256_H_U_OFF           0x1C00000u // ch=u (0..5): MXFP4 tiled h_u [32][9216 B] (288 KiB/ch)
-#define DS_PF256_CPU_MISS_OUT_OFF  0x1E00000u // Chip 0 ch0: [256, 5120] FP32 = 5.0 MiB (0x1E00000..0x2300000)
-#define DS_PF256_EXCHANGE_OFF      0x2400000u // ch0: DsPf256RouterOut (+0x0000)
-#define DS_PF256_SLOTS_IN_OFF      0x2404000u // ch0: DsPf256SlotsIn (+0x4000)
-#define DS_PF256_PLANS_OFF         0x2408000u // ch0: Pf256BatchPlan[64] (+0x8000, <= 496 KiB)
-#define DS_PF256_STATE_OFF         0x2500000u // ch0: per-chunk Sinkhorn state (8 x 4 KiB = 32 KiB)
+// Stage-12A: Layer-by-Layer 1024-Row Batched MoE Prefill (DS_OP_STEP_PREFILL_256) constants & DRAM scratch offsets
+// (all in 0x1000000..0x3000000 = 32 MiB/ch <= 64 MiB/ch c.scratch_dram_addr, disjoint from DS_PF32_*!)
+#define DS_PF256_MAX_ROWS          1024u
+#define DS_PF256_MAX_UNIQ          384u      // all 384 routed experts can be unique across 1024 tokens
+#define DS_PF256_EMBED_IN_OFF      0x1000000u // striped ch=r&7, off=(r>>3)*10240: 1.25 MiB/ch
+#define DS_PF256_ENGRAM_L1_OFF     0x1200000u // striped ch=r&7, off=(r>>3)*12288: 1.50 MiB/ch
+#define DS_PF256_ENGRAM_L14_OFF    0x1400000u // striped ch=r&7, off=(r>>3)*12288: 1.50 MiB/ch
+#define DS_PF256_X_STREAMS_OFF     0x1600000u // striped ch=r&7, off=(r>>3)*40960: 5.00 MiB/ch
+#define DS_PF256_HNORM_OFF         0x1C00000u // striped ch=r&7, off=(r>>3)*10240: 1.25 MiB/ch
+#define DS_PF256_FFN_ACC_OFF       0x1E00000u // striped ch=r&7, off=(r>>3)*20480: 2.50 MiB/ch
+#define DS_PF256_CPU_MISS_OUT_OFF  0x2100000u // striped ch=r&7, off=(r>>3)*20480: 2.50 MiB/ch (8-ch striped!)
+#define DS_PF256_AUX_OFF           0x2400000u // ch=u (0..5): MXFP4 p1 h_stg [18][na][32] BF16 (1.125 MiB/ch, stride 65536/ot)
+#define DS_PF256_H_U_OFF           0x2600000u // ch=u (0..5): MXFP4 tiled h_u [128][9216 B] (1.125 MiB/ch)
+#define DS_PF256_EXCHANGE_OFF      0x2800000u // ch0: DsPf256RouterOut (37,696 B, 64B-aligned)
+#define DS_PF256_SLOTS_IN_OFF      0x2810000u // ch0: DsPf256SlotsIn (1,600 B, 64B-aligned)
+#define DS_PF256_PLANS_OFF         0x2820000u // ch0: Pf256BatchMeta[128] + flat CSR act_rows & act_w (64B-aligned)
+#define DS_PF256_STATE_OFF         0x2900000u // ch0: per-chunk Sinkhorn state (32 x 4 KiB = 128 KiB) + router (+0x20000)
 
 // Boot sentinel written to DsStepMailbox::done on Lead Core 0 after all 120 cores + 4 workers are ready.
 #define DS_BOOT_READY_MAGIC 0xB007D541u
@@ -559,19 +559,19 @@ struct alignas(64) DsPf32SlotsIn {
 };
 static_assert(sizeof(DsPf32SlotsIn) <= 1024u, "DsPf32SlotsIn exceeds 1 KiB");
 
-// Stage-10A: Prefill-256 Device -> Host router-out payload (ch0 DS_PF256_EXCHANGE_OFF, 64B-aligned).
+// Stage-12A: Prefill-1024 Device -> Host router-out payload (ch0 DS_PF256_EXCHANGE_OFF, 64B-aligned).
 struct alignas(64) DsPf256RouterOut {
     uint32_t router_seq;
     uint32_t router_layer;
     uint32_t num_unique_experts;
     uint32_t total_rows;
-    uint16_t unique_experts[DS_PF256_MAX_UNIQ];          //   768 B
-    uint16_t router_picks[DS_PF256_MAX_ROWS][DS_TOP_K];  // 3,072 B
-    float router_weights[DS_PF256_MAX_ROWS][DS_TOP_K];   // 6,144 B
-    uint32_t _pad[12];                                   //    48 B -> 10,048 B (157 * 64)
+    uint16_t unique_experts[DS_PF256_MAX_UNIQ];          //    768 B
+    uint16_t router_picks[DS_PF256_MAX_ROWS][DS_TOP_K];  // 12,288 B
+    float router_weights[DS_PF256_MAX_ROWS][DS_TOP_K];   // 24,576 B
+    uint32_t _pad[12];                                   //     48 B -> 37,696 B (589 * 64)
 };
-static_assert(sizeof(DsPf256RouterOut) == 10048u && (sizeof(DsPf256RouterOut) % 64u) == 0u,
-              "DsPf256RouterOut must be 10,048 B (64B-aligned)");
+static_assert(sizeof(DsPf256RouterOut) == 37696u && (sizeof(DsPf256RouterOut) % 64u) == 0u,
+              "DsPf256RouterOut must be 37,696 B (64B-aligned)");
 
 // Stage-10A: Prefill-256 Host -> Device resolved expert slots (ch0 DS_PF256_SLOTS_IN_OFF, 64B-aligned).
 struct alignas(64) DsPf256SlotsIn {
