@@ -1605,7 +1605,7 @@ int main(int argc, char **argv) {
                 uniq_sum_out += n_uniq;
 
                 uint32_t slot_addrs[DS_MAX_UNIQUE_EXPERTS]{};
-                ds::DsCpuExpertTask cold_tasks[DS_MAX_UNIQUE_EXPERTS]{};
+                std::vector<ds::DsCpuExpertTask> cold_tasks(DS_MAX_UNIQUE_EXPERTS);
                 uint32_t num_cold = 0u;
                 for (uint32_t u = 0u; u < n_uniq; ++u) {
                     const uint16_t eid = rtr_mb.unique_expert_ids[u];
@@ -1660,7 +1660,8 @@ int main(int argc, char **argv) {
                     }
                     const auto t_c1 = std::chrono::steady_clock::now();
                     prepacker.set_cpu_busy(true);
-                    cpu_experts.compute_layer(l, h_norm_cpu.data(), m_rows, cold_tasks, num_cold, cpu_out_f32.data());
+                    cpu_experts.compute_layer(l, h_norm_cpu.data(), m_rows, cold_tasks.data(), num_cold,
+                                              cpu_out_f32.data());
                     prepacker.set_cpu_busy(false);
                     const auto t_c2 = std::chrono::steady_clock::now();
                     const uint32_t out_bytes = m_rows * DS_DIM * uint32_t(sizeof(float));
@@ -1849,7 +1850,7 @@ int main(int argc, char **argv) {
                 uniq_sum_out += n_uniq;
 
                 DsPf32SlotsIn sin{};
-                ds::DsCpuExpertTask cold_tasks[DS_PF32_MAX_UNIQ]{};
+                std::vector<ds::DsCpuExpertTask> cold_tasks(DS_PF32_MAX_UNIQ);
                 uint32_t num_cold = 0u;
                 for (uint32_t u = 0u; u < n_uniq; ++u) {
                     const uint16_t eid = rout.unique_experts[u];
@@ -1911,7 +1912,8 @@ int main(int argc, char **argv) {
                     }
                     const auto t_c1 = std::chrono::steady_clock::now();
                     prepacker.set_cpu_busy(true);
-                    cpu_experts.compute_layer(l, h_norm_cpu.data(), m_rows, cold_tasks, num_cold, cpu_out_f32.data());
+                    cpu_experts.compute_layer(l, h_norm_cpu.data(), m_rows, cold_tasks.data(), num_cold,
+                                              cpu_out_f32.data());
                     prepacker.set_cpu_busy(false);
                     const auto t_c2 = std::chrono::steady_clock::now();
                     const uint32_t out_bytes = m_rows * DS_DIM * uint32_t(sizeof(float));
@@ -2533,6 +2535,36 @@ int main(int argc, char **argv) {
                 const double pf_hit_pct =
                     (pf_hits + pf_misses > 0u) ? (100.0 * double(pf_hits) / double(pf_hits + pf_misses)) : 100.0;
                 std::printf("  [prefill-1024] first_tok=%u | hits=%llu cpu_misses=%llu (%.1f%% GDDR6 hit rate) | "
+                            "promoted=%llu (%.1f ms idle-chip flush) | "
+                            "cpu_miss=%.1f ms (rd=%.1f cpu=%.1f wr=%.1f)\n",
+                            next_tok, static_cast<unsigned long long>(pf_hits),
+                            static_cast<unsigned long long>(pf_misses), pf_hit_pct,
+                            static_cast<unsigned long long>(pf_cpu_t.promoted_count), pf_cpu_t.promote_ms,
+                            pf_cpu_t.total_ms, pf_cpu_t.rd_ms, pf_cpu_t.cpu_ms, pf_cpu_t.wr_ms);
+            }
+
+            // Test 6 (Stage-12D): 2048-token layer-by-layer batched prompt prefill benchmark
+            {
+                std::printf("\n====================================================================\n");
+                std::printf("[ds-stage5-spec:prefill-2048] Benchmarking 2048-token layer-by-layer batched prefill...\n");
+                std::vector<uint32_t> pf2048 = {0u, 128803u};
+                while (pf2048.size() + 2u < 2048u) {
+                    for (uint32_t tid : code_body) {
+                        if (pf2048.size() + 2u >= 2048u) break;
+                        pf2048.push_back(tid);
+                    }
+                }
+                pf2048.push_back(128804u);
+                pf2048.push_back(128822u);
+                prepacker.clear();
+                uint64_t pf_hits = 0u, pf_misses = 0u;
+                CpuMissTiming pf_cpu_t{};
+                StepProfMs pf_prof{};
+                const uint32_t next_tok = run_batched_prefill("prefill-2048", pf2048, pf_hits, pf_misses, pf_cpu_t,
+                                                              pf_prof);
+                const double pf_hit_pct =
+                    (pf_hits + pf_misses > 0u) ? (100.0 * double(pf_hits) / double(pf_hits + pf_misses)) : 100.0;
+                std::printf("  [prefill-2048] first_tok=%u | hits=%llu cpu_misses=%llu (%.1f%% GDDR6 hit rate) | "
                             "promoted=%llu (%.1f ms idle-chip flush) | "
                             "cpu_miss=%.1f ms (rd=%.1f cpu=%.1f wr=%.1f)\n",
                             next_tok, static_cast<unsigned long long>(pf_hits),

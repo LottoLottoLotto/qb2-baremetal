@@ -20,7 +20,7 @@ namespace ds {
 
 class DsSafetensors;
 
-constexpr uint32_t DS_CPU_MAX_ROWS = 1024u;
+constexpr uint32_t DS_CPU_MAX_ROWS = 2048u;
 
 struct DsCpuExpertTask {
     uint16_t expert_id = 0u;

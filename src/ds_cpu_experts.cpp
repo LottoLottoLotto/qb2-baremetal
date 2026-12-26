@@ -28,7 +28,7 @@ constexpr uint32_t kWidthNib = kWidth / 2u;        // 2560 bytes/row
 constexpr uint32_t kWidthSc = kWidth / 32u;        // 160 scales/row
 constexpr uint32_t kInnerNib = kInner / 2u;        // 1152 bytes/row
 constexpr uint32_t kInnerSc = kInner / 32u;        // 72 scales/row
-constexpr uint32_t kMaxRows = DS_CPU_MAX_ROWS;     // 1024
+constexpr uint32_t kMaxRows = DS_CPU_MAX_ROWS;     // 2048
 constexpr uint32_t kMaxTasks = DS_NUM_ROUTED_EXPERTS; // 384
 constexpr uint32_t kP1Chunk = 64u;                 // 2304 / 64 = 36 chunks/expert
 constexpr uint32_t kP1ChunksPerExpert = kInner / kP1Chunk;
