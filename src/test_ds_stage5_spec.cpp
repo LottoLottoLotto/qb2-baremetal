@@ -1130,6 +1130,28 @@ int main(int argc, char **argv) {
                                             DS_MXFP4_PAGE_BYTES);
                         }
                     }
+                    // Stage-17A: Also seed non-zero wo_a (grp0 + grp1) and wo_b BFP8 weights so full
+                    // load-once attn_dense (wq_a+wkv, wq_b, wo_a, wo_b + hc_post) is verified end-to-end!
+                    auto seed_attn_bfp8 = [&](uint32_t dram_base, uint32_t N, uint32_t K, uint32_t seed_mul) {
+                        const uint32_t n_strips = N >> 4;
+                        const uint32_t strip_b = (K >> 4) * 272u;
+                        std::vector<float> rows16(16u * size_t(K));
+                        std::vector<uint8_t> strip(strip_b);
+                        for (uint32_t s = 0u; s < n_strips; ++s) {
+                            for (uint32_t r = 0u; r < 16u; ++r) {
+                                const uint32_t gr = s * 16u + r;
+                                for (uint32_t k = 0u; k < K; ++k) {
+                                    rows16[size_t(r) * K + k] =
+                                        0.06f * std::sin(float((gr + 1u) * seed_mul + (k + 1u) * 11u) * 0.019f);
+                                }
+                            }
+                            nc::pack_bfp8_strip_chunked(rows16.data(), K, strip.data());
+                            sess.write_dram(0u, s & 7u, dram_base + (s >> 3) * strip_b, strip.data(), strip.size());
+                        }
+                    };
+                    seed_attn_bfp8(plan.layers[0].attn_wo_a_addr, 1024u, 4096u, 23u);
+                    seed_attn_bfp8(plan.layers[0].attn_wo_a_addr + 8u * (4096u * 17u), 1024u, 4096u, 29u);
+                    seed_attn_bfp8(plan.layers[0].attn_wo_b_addr, DS_DIM, 2048u, 37u);
                 }
                 std::vector<uint16_t> test_emb(size_t(kTotalRows) * DS_DIM);
                 for (uint32_t r = 0u; r < kTotalRows; ++r) {
@@ -1290,6 +1312,21 @@ int main(int argc, char **argv) {
                 if (pf256_mb.argmax_token_id != pf32_mb.argmax_token_id || pcc < 0.99999 || ffn_pcc < 0.99999 ||
                     ffn_max_abs < 1.0e-4f) {
                     throw std::runtime_error("SIM PREFILL_256 vs PREFILL_32 NON-ZERO MXFP4 parity FAILED!");
+                }
+
+                // Restore wo_a / wo_b to zero so downstream Stage-15B / Stage-16B tests see their expected initial state
+                {
+                    auto zero_attn_bfp8 = [&](uint32_t dram_base, uint32_t N, uint32_t K) {
+                        const uint32_t n_strips = N >> 4;
+                        const uint32_t strip_b = (K >> 4) * 272u;
+                        std::vector<uint8_t> zstrip(strip_b, 0u);
+                        for (uint32_t s = 0u; s < n_strips; ++s) {
+                            sess.write_dram(0u, s & 7u, dram_base + (s >> 3) * strip_b, zstrip.data(), zstrip.size());
+                        }
+                    };
+                    zero_attn_bfp8(plan.layers[0].attn_wo_a_addr, 1024u, 4096u);
+                    zero_attn_bfp8(plan.layers[0].attn_wo_a_addr + 8u * (4096u * 17u), 1024u, 4096u);
+                    zero_attn_bfp8(plan.layers[0].attn_wo_b_addr, DS_DIM, 2048u);
                 }
 
                 // 3. Stage-12A: Exercise use_dram_acc (flags bit 3) + 8-ch striped cpu_miss_out fold!
