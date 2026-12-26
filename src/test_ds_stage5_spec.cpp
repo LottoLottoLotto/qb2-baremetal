@@ -1183,11 +1183,14 @@ int main(int argc, char **argv) {
                     for (size_t chp = 0; chp < 4; ++chp) {
                         DsStepMailbox dmb{};
                         sess.read_l1(chp, lead[chp], DS_L1_STEP_MB_ADDR, &dmb, sizeof(dmb));
+                        DsWorkerMailbox wmb0{};
+                        sess.read_l1(chp, lead[chp], DS_L1_WORKER_MB_ADDR, &wmb0, sizeof(wmb0));
                         std::fprintf(stderr,
                                      "  [diag chip %zu] want_rseq=%u router_seq=%u router_layer=%u slots_ready=%u "
-                                     "cpu_miss_seq=%u done=%u\n",
+                                     "cpu_miss_seq=%u done=%u | wmb[cmd=%u go=%u d1=%u d2=%u d3=%u d4=%u wr=%u wf=%u or=%u of=%u]\n",
                                      chp, rseq, dmb.router_seq, dmb.router_layer, dmb.slots_ready_seq,
-                                     dmb.cpu_miss_seq, dmb.done);
+                                     dmb.cpu_miss_seq, dmb.done, wmb0.cmd, wmb0.go, wmb0.done[1], wmb0.done[2],
+                                     wmb0.done[3], wmb0.done[4], wmb0.w_ready, wmb0.w_free, wmb0.out_ready, wmb0.out_free);
                     }
                     throw std::runtime_error("Timeout waiting for pf32 router_seq at pos=" + std::to_string(pos_dbg) +
                                              " layer=" + std::to_string(l));

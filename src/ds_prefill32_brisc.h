@@ -1157,14 +1157,15 @@ static float g_pf32_engram_gates[DS_PF32_MAX_ROWS][4];
 //   Untiled h_norm[m_rows, 5120] is permanently resident at kPf32L1HNormBase (0x040000..0x090000).
 //   In-L1 FFN chunk accumulator [m_rows][256] FP32 lives at kPf32L1FfnChunkAcc (0x0B0000..0x0B8000) on cores 0..19.
 // ============================================================================
-struct alignas(16) Pf32BatchPlan {
+struct alignas(64) Pf32BatchPlan {
     uint32_t slot_addrs[6];
     uint8_t n_act[6];
     uint8_t _pad[2];
     uint8_t act_rows[6][DS_PF32_MAX_ROWS]; // 192 B
     float act_w[6][DS_PF32_MAX_ROWS];      // 768 B
+    uint32_t _pad64[8];                    // pad to 1,024 B (64B-aligned for GDDR6!)
 };
-static_assert(sizeof(Pf32BatchPlan) <= 1536u, "Pf32BatchPlan fits in DS_L1_SCALAR_ADDR");
+static_assert(sizeof(Pf32BatchPlan) == 1024u, "Pf32BatchPlan must be 1,024 B (64B-aligned)");
 
 [[gnu::noinline, gnu::optimize("O2")]] static void pf32_mxfp4_swiglu_active_o2(uint16_t *h_stg, const float *s1_out,
                                                                                const float *s3_out, const float *act_w,
