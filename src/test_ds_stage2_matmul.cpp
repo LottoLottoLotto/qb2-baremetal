@@ -167,7 +167,7 @@ void unpack_expert_4chip_f32(const uint8_t *const chip_ptrs[4], std::vector<floa
         const uint32_t h_off = chip * DS_MOE_HIDDEN_CHIP;
         // w1: pages 0..179
         for (uint32_t p = 0u; p < 180u; ++p) {
-            const uint8_t *pg = base + size_t(p) * DS_MXFP4_PAGE_BYTES;
+            const uint8_t *pg = base + size_t(p) * ds::DS_EXPERT_PAGE;
             const uint32_t ot = p / 10u;
             const uint32_t it0 = (p % 10u) * 16u;
             for (uint32_t t = 0u; t < 16u; ++t) {
@@ -176,7 +176,7 @@ void unpack_expert_4chip_f32(const uint8_t *const chip_ptrs[4], std::vector<floa
         }
         // w3: pages 180..359
         for (uint32_t p = 0u; p < 180u; ++p) {
-            const uint8_t *pg = base + size_t(180u + p) * DS_MXFP4_PAGE_BYTES;
+            const uint8_t *pg = base + size_t(180u + p) * ds::DS_EXPERT_PAGE;
             const uint32_t ot = p / 10u;
             const uint32_t it0 = (p % 10u) * 16u;
             for (uint32_t t = 0u; t < 16u; ++t) {
@@ -185,14 +185,14 @@ void unpack_expert_4chip_f32(const uint8_t *const chip_ptrs[4], std::vector<floa
         }
         // w2: pages 360..519 (input tiles 0..15)
         for (uint32_t q = 0u; q < 160u; ++q) {
-            const uint8_t *pg = base + size_t(360u + q) * DS_MXFP4_PAGE_BYTES;
+            const uint8_t *pg = base + size_t(360u + q) * ds::DS_EXPERT_PAGE;
             for (uint32_t t = 0u; t < 16u; ++t) {
                 unpack_mxfp4_tile_f32(pg, t, w2.data(), DS_MOE_HIDDEN, q * 32u, h_off + t * 32u);
             }
         }
         // w2: pages 520..539 (input tiles 16..17)
         for (uint32_t r = 0u; r < 20u; ++r) {
-            const uint8_t *pg = base + size_t(520u + r) * DS_MXFP4_PAGE_BYTES;
+            const uint8_t *pg = base + size_t(520u + r) * ds::DS_EXPERT_PAGE;
             for (uint32_t t = 0u; t < 16u; ++t) {
                 const uint32_t ot = 8u * r + (t >> 1);
                 const uint32_t it = 16u + (t & 1u);
@@ -377,18 +377,6 @@ int main(int argc, char **argv) {
             if (min_pcc < 0.9999) {
                 throw std::runtime_error("DS_OP_UNIT_BFP8_MVMUL PCC < 0.9999!");
             }
-            if (sim_path) {
-                ++step_seq;
-                DsStepMailbox stop_cmd{};
-                stop_cmd.op = DS_OP_STOP;
-                sess.write_l1(0u, lead[0], DS_L1_STEP_MB_ADDR + 8u, reinterpret_cast<const uint8_t *>(&stop_cmd) + 8u,
-                              56u);
-                sess.write_l1_u32(0u, lead[0], DS_L1_STEP_MB_ADDR, step_seq);
-                wait_done(sess, lead, 1u, step_seq, 10000);
-                sess.close();
-                std::printf("DS-STAGE2-MATMUL 1-CHIP LIBTTSIM BFP8 MVMUL ACCURACY TEST PASSED!\n");
-                return 0;
-            }
         }
 
         // ====================================================================
@@ -401,41 +389,56 @@ int main(int argc, char **argv) {
             if (!packed.open(packed_path, "", &err)) {
                 throw std::runtime_error("packed.open failed: " + err);
             }
-            ds::DsExpertStore store;
-            if (!store.init(4u, 8u, 0x10000000ull, 593920ull, false, &err)) {
-                throw std::runtime_error("store.init failed: " + err);
-            }
-            store.attach_packed_file(&packed);
-            store.bind_session(sess);
-
             const uint16_t exp_id = 102u;
-            uint32_t slot0 = 0u;
-            if (!store.require(0u, &exp_id, 1u, &slot0, &err)) {
-                throw std::runtime_error("store.require failed: " + err);
-            }
-            const uint64_t slot_dram_addr = store.slot_dram_address(slot0);
-            std::printf("[ds-stage2] Uploaded real experts.bin (0, 102) -> slot %u (dram=0x%llX)\n", slot0,
-                        static_cast<unsigned long long>(slot_dram_addr));
 
             // Read 4 chip shards on host and compute exact CPU FP32 reference
             ds::DsHugeBuffer host_ref_buf;
-            if (!host_ref_buf.allocate(4u * DS_MXFP4_SLOT_BYTES, false, &err)) {
+            if (!host_ref_buf.allocate(ds::DS_EXPERT_BYTES, false, &err)) {
                 throw std::runtime_error("host_ref_buf.allocate failed: " + err);
             }
             uint8_t *chip_ptrs[4]{};
             for (uint32_t c = 0u; c < 4u; ++c) {
-                chip_ptrs[c] = host_ref_buf.data() + size_t(c) * DS_MXFP4_SLOT_BYTES;
+                chip_ptrs[c] = host_ref_buf.data() + size_t(c) * ds::DS_EXPERT_PIECE;
             }
             if (!packed.read_expert(0u, exp_id, chip_ptrs, true, &err)) {
                 throw std::runtime_error("packed.read_expert failed: " + err);
+            }
+
+            ds::DsExpertStore store;
+            uint64_t slot_dram_addr = 0x10000000ull;
+            if (sim_path) {
+                // 1-chip simulator: pre-stage and upload chip 0's 540 pages directly into DRAM banks 0..7
+                std::vector<uint8_t> chip_staging(ds::DS_EXPERT_CHIP_STAGING_BYTES);
+                ds::ds_pack_expert_chip_banks(chip_ptrs[0], chip_staging.data());
+                for (uint32_t ch = 0u; ch < ds::DS_DRAM_CHANNELS; ++ch) {
+                    const size_t bytes = ds::ds_expert_bank_pages(ch) * ds::DS_EXPERT_DRAM_PAGE;
+                    sess.write_dram(0u, ch, slot_dram_addr, chip_staging.data() + size_t(ch) * ds::DS_EXPERT_BANK_STRIDE,
+                                    bytes);
+                }
+                std::printf("[ds-stage2] Uploaded real experts.bin (0, 102) chip 0 -> dram=0x%llX (sim)\n",
+                            static_cast<unsigned long long>(slot_dram_addr));
+            } else {
+                if (!store.init(4u, 8u, 0x10000000ull, ds::DS_EXPERT_BANK_STRIDE, false, &err)) {
+                    throw std::runtime_error("store.init failed: " + err);
+                }
+                store.attach_packed_file(&packed);
+                store.bind_session(sess);
+                uint32_t slot0 = 0u;
+                if (!store.require(0u, &exp_id, 1u, &slot0, &err)) {
+                    throw std::runtime_error("store.require failed: " + err);
+                }
+                slot_dram_addr = store.slot_dram_address(slot0);
+                std::printf("[ds-stage2] Uploaded real experts.bin (0, 102) -> slot %u (dram=0x%llX)\n", slot0,
+                            static_cast<unsigned long long>(slot_dram_addr));
             }
 
             std::vector<float> w1, w3, w2;
             const uint8_t *const c_ptrs[4] = {chip_ptrs[0], chip_ptrs[1], chip_ptrs[2], chip_ptrs[3]};
             unpack_expert_4chip_f32(c_ptrs, w1, w3, w2);
 
-            std::vector<float> h_ref(DS_MOE_HIDDEN, 0.0f);
-            for (uint32_t r = 0; r < DS_MOE_HIDDEN; ++r) {
+            const uint32_t h_end = uint32_t(nchips) * DS_MOE_HIDDEN_CHIP;
+            std::vector<float> h_ref(h_end, 0.0f);
+            for (uint32_t r = 0; r < h_end; ++r) {
                 double s1 = 0.0, s3 = 0.0;
                 const float *r1 = w1.data() + size_t(r) * DS_DIM;
                 const float *r3 = w3.data() + size_t(r) * DS_DIM;
@@ -450,7 +453,7 @@ int main(int argc, char **argv) {
             for (uint32_t r = 0; r < DS_DIM; ++r) {
                 double acc = 0.0;
                 const float *r2 = w2.data() + size_t(r) * DS_MOE_HIDDEN;
-                for (uint32_t k = 0; k < DS_MOE_HIDDEN; ++k) {
+                for (uint32_t k = 0; k < h_end; ++k) {
                     acc += double(h_ref[k]) * double(r2[k]);
                 }
                 y_ref[r] = float(acc);
@@ -458,20 +461,21 @@ int main(int argc, char **argv) {
 
             // Warmup + timed run of DS_OP_UNIT_MXFP4_EXPERT
             uint32_t cyc_tot = 0u, cyc_eth = 0u;
-            for (int iter = 0; iter < 2; ++iter) {
-                for (size_t chip = 0; chip < 4; ++chip) {
+            const int n_iters = sim_path ? 1 : 2;
+            for (int iter = 0; iter < n_iters; ++iter) {
+                for (size_t chip = 0; chip < nchips; ++chip) {
                     sess.write_l1(chip, lead[chip], DS_L1_X_ACT_ADDR, x_bf16.data(), x_bf16.size() * sizeof(uint16_t));
                 }
                 ++step_seq;
                 DsStepMailbox cmd{};
                 cmd.op = DS_OP_UNIT_MXFP4_EXPERT;
                 cmd.unit_arg0 = uint32_t(slot_dram_addr);
-                for (size_t r = 0; r < 4; ++r) {
+                for (size_t r = 0; r < nchips; ++r) {
                     sess.write_l1(r, lead[r], DS_L1_STEP_MB_ADDR + 8u, reinterpret_cast<const uint8_t *>(&cmd) + 8u,
                                   56u);
                     sess.write_l1_u32(r, lead[r], DS_L1_STEP_MB_ADDR, step_seq);
                 }
-                if (!wait_done(sess, lead, 4u, step_seq, 5000)) {
+                if (!wait_done(sess, lead, nchips, step_seq, sim_path ? 120000 : 5000)) {
                     throw std::runtime_error("Timeout in DS_OP_UNIT_MXFP4_EXPERT");
                 }
                 cyc_tot = sess.read_l1_u32(0u, lead[0],
@@ -480,11 +484,11 @@ int main(int argc, char **argv) {
                                            DS_L1_STEP_MB_ADDR + uint32_t(offsetof(DsStepMailbox, eth_cycles)));
             }
 
-            std::vector<std::vector<float>> got(4, std::vector<float>(DS_DIM));
+            std::vector<std::vector<float>> got(nchips, std::vector<float>(DS_DIM));
             double min_pcc = 1.0;
             float max_err = 0.0f;
             float max_chip_diff = 0.0f;
-            for (size_t chip = 0; chip < 4; ++chip) {
+            for (size_t chip = 0; chip < nchips; ++chip) {
                 sess.read_l1(chip, lead[chip], DS_L1_OUT_RING_ADDR, got[chip].data(), DS_DIM * sizeof(float));
                 const double pcc = compute_pcc(got[chip].data(), y_ref.data(), DS_DIM);
                 min_pcc = std::min(min_pcc, pcc);
@@ -495,11 +499,14 @@ int main(int argc, char **argv) {
                     }
                 }
             }
-            store.release(0u, &exp_id, 1u);
+            if (!sim_path) {
+                store.release(0u, &exp_id, 1u);
+            }
 
-            std::printf("[PASS] DS_OP_UNIT_MXFP4_EXPERT (0,102) 4-chip SwiGLU+AR: min_PCC=%.6f max_err=%.5f "
-                        "chip_diff=%.6f total=%.2f us (eth=%.2f us)\n",
-                        min_pcc, max_err, max_chip_diff, double(cyc_tot) / 1350.0, double(cyc_eth) / 1350.0);
+            std::printf("[PASS] DS_OP_UNIT_MXFP4_EXPERT (0,102) %zu-chip SwiGLU%s: min_PCC=%.6f max_err=%.5f "
+                        "chip_diff=%.6f cycles=%u (%.2f us, eth=%.2f us)\n",
+                        nchips, sim_path ? "" : "+AR", min_pcc, max_err, max_chip_diff, cyc_tot,
+                        double(cyc_tot) / 1350.0, double(cyc_eth) / 1350.0);
             std::printf("  first8 got:");
             for (uint32_t i = 0; i < 8u; ++i) {
                 std::printf(" %+.5f", got[0][i]);
@@ -509,10 +516,10 @@ int main(int argc, char **argv) {
                 std::printf(" %+.5f", y_ref[i]);
             }
             std::printf("\n");
-            if (min_pcc < 0.999) {
-                throw std::runtime_error("DS_OP_UNIT_MXFP4_EXPERT PCC < 0.999!");
+            if (min_pcc < 0.9999) {
+                throw std::runtime_error("DS_OP_UNIT_MXFP4_EXPERT PCC < 0.9999!");
             }
-            if (max_chip_diff > 1e-4f) {
+            if (!sim_path && max_chip_diff > 1e-4f) {
                 throw std::runtime_error("4-chip ERISC1 All-Reduce mismatch across chips!");
             }
         }
@@ -521,14 +528,16 @@ int main(int argc, char **argv) {
         ++step_seq;
         DsStepMailbox stop_cmd{};
         stop_cmd.op = DS_OP_STOP;
-        for (size_t r = 0; r < 4; ++r) {
+        for (size_t r = 0; r < nchips; ++r) {
             sess.write_l1(r, lead[r], DS_L1_STEP_MB_ADDR + 8u, reinterpret_cast<const uint8_t *>(&stop_cmd) + 8u, 56u);
             sess.write_l1_u32(r, lead[r], DS_L1_STEP_MB_ADDR, step_seq);
         }
-        wait_done(sess, lead, 4u, step_seq, 1000);
-        sess.stop_erisc1();
+        wait_done(sess, lead, nchips, step_seq, sim_path ? 10000 : 1000);
+        if (!sim_path) {
+            sess.stop_erisc1();
+        }
         sess.close();
-        std::printf("ALL DS-STAGE2 4-CHIP SILICON TESTS PASSED\n");
+        std::printf("ALL DS-STAGE2 %zu-CHIP %s TESTS PASSED\n", nchips, sim_path ? "LIBTTSIM" : "SILICON");
         return 0;
     } catch (const std::exception &e) {
         std::fprintf(stderr, "FAIL: %s\n", e.what());

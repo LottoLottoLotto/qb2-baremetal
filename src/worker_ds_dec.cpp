@@ -281,92 +281,13 @@ static void run_mxfp4_stage_ncrisc() {
 }
 
 // ============================================================================
-// Primitive 5 (NCRISC): MXFP4 8,704 B Page -> 16 x 576 B BFP4_b 4-Face Staging
-//   layout_mode == 0 (w1/w3/w2[0..15]):
-//     staging[0..7]  = Strip 0 (out[0..15]), 8 chunks x 4 faces (64 cols) = 512 cols
-//     staging[8..15] = Strip 1 (out[16..31]), 8 chunks x 4 faces (64 cols) = 512 cols
-//   layout_mode == 1 (w2[16..17], pages 520..539):
-//     for j = 0..7 (8 out_tiles per page):
-//       staging[2*j + 0] = Strip 0 (out[0..15]) of out_tile 8*r+j (in_tiles 16..17 = 4 faces = 64 cols)
-//       staging[2*j + 1] = Strip 1 (out[16..31]) of out_tile 8*r+j (in_tiles 16..17 = 4 faces = 64 cols)
+// Primitive 5 (NCRISC): Stage-7A2 Zero-NCRISC MXFP4 Expand
+//   Pages in GDDR6 are already pre-staged at upload time as 16 x 576 B = 9,216 B
+//   ready-to-unpack BFP4_b tiles (layout_mode != 1 for pages 0..519, == 1 for 520..539).
+//   BRISC DMAs directly into DS_L1_MXFP4_RING_ADDR + slot * DS_MXFP4_RAW_SLOT_STRIDE
+//   and hands off directly to TRISC0 via m.w_ready / m.w_free.
 // ============================================================================
-[[gnu::always_inline]] static inline void stage_mxfp4_pair(uint8_t *tile_dst, const uint32_t *raw_nib,
-                                                           const uint8_t *raw_scl, uint32_t tile_a, uint32_t tile_b,
-                                                           bool upper_half) {
-    const uint32_t scl_off = upper_half ? 16u : 0u;
-    const uint32_t nib_word_off = upper_half ? 64u : 0u; // 256 B = 64 uint32_t (Faces 2+3 vs Faces 0+1)
-    const auto *sa32 = (const uint32_t *)(raw_scl + tile_a * DS_MXFP4_SCALE_TILE_BYTES + scl_off);
-    const auto *sb32 = (const uint32_t *)(raw_scl + tile_b * DS_MXFP4_SCALE_TILE_BYTES + scl_off);
-    auto *d32 = (uint32_t *)tile_dst;
-    for (uint32_t r = 0u; r < 4u; ++r) {
-        const uint32_t va = sa32[r];
-        const uint32_t vb = sb32[r];
-        d32[0u + r] = va;
-        d32[4u + r] = va;
-        d32[8u + r] = vb;
-        d32[12u + r] = vb;
-    }
-    const uint32_t *src_a = raw_nib + tile_a * 128u + nib_word_off;
-    const uint32_t *src_b = raw_nib + tile_b * 128u + nib_word_off;
-    auto *dst_w = d32 + 16u;
-    for (uint32_t w = 0u; w < 64u; w += 4u) {
-        dst_w[w + 0u] = src_a[w + 0u];
-        dst_w[w + 1u] = src_a[w + 1u];
-        dst_w[w + 2u] = src_a[w + 2u];
-        dst_w[w + 3u] = src_a[w + 3u];
-    }
-    dst_w += 64u;
-    for (uint32_t w = 0u; w < 64u; w += 4u) {
-        dst_w[w + 0u] = src_b[w + 0u];
-        dst_w[w + 1u] = src_b[w + 1u];
-        dst_w[w + 2u] = src_b[w + 2u];
-        dst_w[w + 3u] = src_b[w + 3u];
-    }
-}
-
-[[gnu::noinline, gnu::optimize("O2,no-tree-loop-distribute-patterns")]] static void run_mxfp4_expand_ncrisc() {
-    volatile DsWorkerMailbox &m = wmb();
-    const volatile DsMxfp4OpDesc &d = mx_desc();
-    const uint32_t num_pages = d.num_pages;
-    const uint32_t layout_mode = d.layout_mode;
-
-    for (uint32_t p = 0u; p < num_pages; ++p) {
-        while (m.w_ready <= p) {
-            FENCE();
-        }
-        while (p >= 2u && m.out_free <= (p - 2u)) {
-            FENCE();
-        }
-        const uint32_t slot = p & 1u;
-        const uint32_t raw_addr = DS_L1_MXFP4_RING_ADDR + slot * DS_MXFP4_RAW_SLOT_STRIDE;
-        const auto *raw_nib = (const uint32_t *)raw_addr;
-        const auto *raw_scl = (const uint8_t *)(raw_addr + DS_MXFP4_TILES_PER_PAGE * DS_MXFP4_NIBBLE_TILE_BYTES);
-        const uint32_t stg_base =
-            DS_L1_MXFP4_RING_ADDR + DS_MXFP4_STAGE_BASE_OFF + slot * DS_MXFP4_STAGE_SLOT_STRIDE;
-
-        if (layout_mode != 1u) {
-            for (uint32_t g = 0u; g < 8u; ++g) {
-                stage_mxfp4_pair((uint8_t *)(stg_base + g * DS_BFP4_STAGE_TILE_BYTES),
-                                 raw_nib, raw_scl, 2u * g, 2u * g + 1u, false);
-            }
-            for (uint32_t g = 0u; g < 8u; ++g) {
-                stage_mxfp4_pair((uint8_t *)(stg_base + (8u + g) * DS_BFP4_STAGE_TILE_BYTES),
-                                 raw_nib, raw_scl, 2u * g, 2u * g + 1u, true);
-            }
-        } else {
-            for (uint32_t j = 0u; j < 8u; ++j) {
-                stage_mxfp4_pair((uint8_t *)(stg_base + (2u * j + 0u) * DS_BFP4_STAGE_TILE_BYTES),
-                                 raw_nib, raw_scl, 2u * j, 2u * j + 1u, false);
-                stage_mxfp4_pair((uint8_t *)(stg_base + (2u * j + 1u) * DS_BFP4_STAGE_TILE_BYTES),
-                                 raw_nib, raw_scl, 2u * j, 2u * j + 1u, true);
-            }
-        }
-        FENCE();
-        m.w_free = p + 1u;
-        m.out_ready = p + 1u;
-        FENCE();
-    }
-}
+static inline void run_mxfp4_expand_ncrisc() {}
 
 // ============================================================================
 // Primitive 6 (NCRISC): Stage-6C Dual-RISC MLA Attention Second Half
@@ -662,12 +583,11 @@ static void run_mxfp4_expand_trisc0() {
     FENCE();
 
     for (uint32_t p = 0u; p < num_pages; ++p) {
-        while (m.out_ready <= p) {
+        while (m.w_ready <= p) {
             FENCE();
         }
         const uint32_t slot = p & 1u;
-        const uint32_t stg_base =
-            DS_L1_MXFP4_RING_ADDR + DS_MXFP4_STAGE_BASE_OFF + slot * DS_MXFP4_STAGE_SLOT_STRIDE;
+        const uint32_t stg_base = DS_L1_MXFP4_RING_ADDR + slot * DS_MXFP4_RAW_SLOT_STRIDE;
 
         for (uint32_t t = 0u; t < DS_MXFP4_TILES_PER_PAGE; ++t) {
             tensix_instruction(TT_OP_STALLWAIT(1u | STALL_CFG | STALL_THCON, WAIT_UNPACK0));
@@ -680,7 +600,7 @@ static void run_mxfp4_expand_trisc0() {
             TTI_UNPACR(0u, 0u, 0u, 0u, 0u, 1u, 1u, 0u, 0u, 0u, 0u, 0u, 1u);
         }
         wait_tensix(WAIT_UNPACK0);
-        m.out_free = p + 1u;
+        m.w_free = p + 1u;
         FENCE();
     }
 }
@@ -894,7 +814,11 @@ static void run_bfp8_mvmul_trisc1() {
 }
 
 // ============================================================================
-// Primitive 5 (TRISC1): Batched Expand (P x 16 4-Face BFP4_b -> MOVA2D + SFPU)
+// Primitive 5 (TRISC1): Stage-7A2 Fast REPLAY Expand (P x 16 BFP4_b -> MOVA2D + SFPU)
+//   - Zero ZEROACC (MOVA2D overwrites all 64 Dst rows).
+//   - REPLAY(0, 21): 20-inst SFPU fixup (r=0,2,4,6 via rwc_d) + INCRWC(dst+=8).
+//   - REPLAY(21, 8): 8-inst MOVA2D(src=r, dst=r via rwc_d) for r=0..56 step 8.
+//   - After 8x REPLAY(0, 21) on half=0, rwc_d is ALREADY 64 for half=1!
 // ============================================================================
 static void run_mxfp4_expand_trisc1() {
     ensure_tensix_inited();
@@ -905,6 +829,49 @@ static void run_mxfp4_expand_trisc1() {
     TTI_SETC16(14u, 0x0000u);
     TTI_SFPENCC(0u, 0u, 0u, 10u);
     mxfp4_sfpu_init_consts();
+
+    // Record 21-inst SFPU fixup + INCRWC(dst+=8) into REPLAY slots 0..20 ONCE:
+    constexpr uint32_t kInt32 = 4u;
+    constexpr uint32_t kAndOfTwo = 1u;
+    constexpr uint32_t kLow24 = 0u;
+    constexpr uint32_t kAdd = 4u;
+    constexpr uint32_t kMask = 12u;
+    constexpr uint32_t kThree = 13u;
+    constexpr uint32_t kZero = 9u;
+    TTI_REPLAY(0u, 21u, 0u, 1u);
+    TTI_SFPLOAD(0u, kInt32, 0u, 0u);
+    TTI_SFPLOAD(1u, kInt32, 0u, 2u);
+    TTI_SFPLOAD(2u, kInt32, 0u, 4u);
+    TTI_SFPLOAD(3u, kInt32, 0u, 6u);
+    TTI_SFPAND(kMask, 0u, 4u, kAndOfTwo);
+    TTI_SFPAND(kMask, 1u, 5u, kAndOfTwo);
+    TTI_SFPAND(kMask, 2u, 6u, kAndOfTwo);
+    TTI_SFPAND(kMask, 3u, 7u, kAndOfTwo);
+    TTI_SFPMUL24(4u, kThree, kZero, 4u, kLow24);
+    TTI_SFPMUL24(5u, kThree, kZero, 5u, kLow24);
+    TTI_SFPMUL24(6u, kThree, kZero, 6u, kLow24);
+    TTI_SFPMUL24(7u, kThree, kZero, 7u, kLow24);
+    TTI_SFPIADD(0u, 4u, 0u, kAdd);
+    TTI_SFPIADD(0u, 5u, 1u, kAdd);
+    TTI_SFPIADD(0u, 6u, 2u, kAdd);
+    TTI_SFPIADD(0u, 7u, 3u, kAdd);
+    TTI_SFPSTORE(0u, kInt32, 0u, 0u);
+    TTI_SFPSTORE(1u, kInt32, 0u, 2u);
+    TTI_SFPSTORE(2u, kInt32, 0u, 4u);
+    TTI_SFPSTORE(3u, kInt32, 0u, 6u);
+    TTI_INCRWC(0u, 8u, 0u, 0u);
+
+    // Record 8-inst MOVA2D (64 rows, Dst = rwc_d + r) into REPLAY slots 21..28 ONCE:
+    TTI_REPLAY(21u, 8u, 0u, 1u);
+    TTI_MOVA2D(0u, 0u, 0u, 2u, 0u);
+    TTI_MOVA2D(0u, 8u, 0u, 2u, 8u);
+    TTI_MOVA2D(0u, 16u, 0u, 2u, 16u);
+    TTI_MOVA2D(0u, 24u, 0u, 2u, 24u);
+    TTI_MOVA2D(0u, 32u, 0u, 2u, 32u);
+    TTI_MOVA2D(0u, 40u, 0u, 2u, 40u);
+    TTI_MOVA2D(0u, 48u, 0u, 2u, 48u);
+    TTI_MOVA2D(0u, 56u, 0u, 2u, 56u);
+
     wait_tensix(WAIT_FPU | WAIT_SFPU);
 
     while (m.sem_init_done != m.go) {
@@ -913,24 +880,27 @@ static void run_mxfp4_expand_trisc1() {
 
     uint32_t half = 0u;
     for (uint32_t t = 0u; t < total_tiles; ++t) {
-        const uint32_t db = half ? 64u : 0u;
-        const uint32_t zb = half ? 4u : 0u;
         tensix_instruction(TT_OP_SEMWAIT(STALL_MATH | STALL_SYNC, DS_SEM_EMPTY, 1u));
         tensix_instruction(TT_OP_SEMGET(DS_SEM_EMPTY));
-        for (uint32_t z = 0u; z < 4u; ++z) {
-            tensix_instruction(TT_OP_ZEROACC(1u, 1u, 0u, 0u, zb + z));
+        if (half == 0u) {
+            TTI_SETRWC(0u, 0u, 0u, 0u, 0u, 15u);
         }
-        TTI_SETRWC(0u, 0u, 0u, 0u, 0u, 15u);
-        for (uint32_t r = 0u; r < 64u; r += 8u) {
-            tensix_instruction(TT_OP_MOVA2D(0u, r, 0u, 2u, db + r));
-        }
+        TTI_REPLAY(21u, 8u, 0u, 0u);
         TTI_CLEARDVALID(1u, 0u);
         TTI_STALLWAIT(STALL_SFPU, WAIT_FPU);
-        mxfp4_sfpu_fix_tile(db);
+        TTI_REPLAY(0u, 21u, 0u, 0u);
+        TTI_REPLAY(0u, 21u, 0u, 0u);
+        TTI_REPLAY(0u, 21u, 0u, 0u);
+        TTI_REPLAY(0u, 21u, 0u, 0u);
+        TTI_REPLAY(0u, 21u, 0u, 0u);
+        TTI_REPLAY(0u, 21u, 0u, 0u);
+        TTI_REPLAY(0u, 21u, 0u, 0u);
+        TTI_REPLAY(0u, 21u, 0u, 0u);
         TTI_STALLWAIT(STALL_SYNC, WAIT_SFPU);
         tensix_instruction(TT_OP_SEMPOST(DS_SEM_FILLED));
         half ^= 1u;
     }
+    TTI_SETRWC(0u, 0u, 0u, 0u, 0u, 15u);
     TTI_SFPENCC(0u, 0u, 0u, 10u);
     wait_tensix(WAIT_FPU | WAIT_SFPU);
 }

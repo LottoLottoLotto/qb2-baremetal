@@ -36,7 +36,7 @@ struct DsDramPlanConfig {
     uint32_t far_kv_max_ctx = 32768u;         // 32K ctx (16K pooled for 2:1 sources, 32K for 1:1)
     uint64_t usable_chip_bytes = 31ull << 30; // 31.0 GiB/chip = 3.875 GiB/channel (0xF8000000 B/ch)
     uint32_t scratch_ch_bytes = 64u << 20;    // 64 MiB/ch = 512 MiB/chip (0.50 GiB)
-    uint32_t expert_slot_stride = 593920u;    // ceil(68 * 8,704, 4,096) B/ch per MXFP4 slot
+    uint32_t expert_slot_stride = uint32_t(DS_EXPERT_BANK_STRIDE); // 68 * 9,216 = 626,688 B/ch (4 KiB aligned)
     uint32_t base_ch_offset = 0x00100000u;    // 1 MiB/ch reserved so every valid addr is non-zero
 };
 

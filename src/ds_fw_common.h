@@ -45,7 +45,7 @@
 #define DS_DSPARK_TOP_K 3u            // active routed experts per DSpark token
 #define DS_DSPARK_BLOCK_SIZE 5u       // 5 drafted tokens per DSpark step
 #define DS_DSPARK_MARKOV_RANK 256u    // Markov head rank
-#define DS_DSPARK_EXPERT_STRIDE 593920u // per-channel byte stride of one MXFP4 expert slot
+#define DS_DSPARK_EXPERT_STRIDE 626688u // 68 * 9,216 B per-channel byte stride of one MXFP4 expert slot
 #define DS_DSPARK_MAIN_PROJ_PART_CH (40u * (DS_DIM / 16u) * 272u) // 3,481,600 B/ch per [5120, 5120] slice
 #define DS_DSPARK_MARKOV_HEAD_CH (253u * (DS_DSPARK_MARKOV_RANK / 16u) * 272u) // 1,101,056 B/ch
 #define DS_DSPARK_MARKOV_EMBED_CH ((DS_VOCAB / 8u) * DS_DSPARK_MARKOV_RANK * 2u) // 8,273,920 B/ch
@@ -55,20 +55,20 @@
 #define DS_MOE_HIDDEN_TILES_CHIP 18u
 #define DS_MAX_UNIQUE_EXPERTS 48u     // max unique experts across DS_MAX_ROWS=8 tokens (8 * 6)
 
-// MXFP4 DRAM Page Layout (identical to deepseek_v41/store.py & mxfp4.h):
-//   16 tiles/page x (512 B E2M1 nibbles in face order + 32 B E8M0 scales) = 8,704 B/page.
+// MXFP4 DRAM Page Layout (Stage-7A2 pre-staged BFP4_b tiles):
+//   16 tiles/page x 576 B (64 B shared E8M0 scales+1 + 512 B E2M1 nibbles) = 9,216 B/page.
 //   540 pages/chip/expert:
-//     pages   0..179 : w1 (18 out tiles x 10 pages of 16 K-tiles)
-//     pages 180..359 : w3 (18 out tiles x 10 pages of 16 K-tiles)
-//     pages 360..519 : w2 (160 out tiles, input tiles 0..15)
-//     pages 520..539 : w2 (20 pages x 8 out tiles, input tiles 16..17)
+//     pages   0..179 : w1 (18 out tiles x 10 pages of 16 K-tiles, layout_mode != 1)
+//     pages 180..359 : w3 (18 out tiles x 10 pages of 16 K-tiles, layout_mode != 1)
+//     pages 360..519 : w2 (160 out tiles, input tiles 0..15, layout_mode != 1)
+//     pages 520..539 : w2 (20 pages x 8 out tiles, input tiles 16..17, layout_mode == 1)
 #define DS_MXFP4_TILES_PER_PAGE 16u
 #define DS_MXFP4_NIBBLE_TILE_BYTES 512u
 #define DS_MXFP4_SCALE_TILE_BYTES 32u
-#define DS_MXFP4_TILE_BYTES 544u      // 512 + 32
-#define DS_MXFP4_PAGE_BYTES 8704u     // 16 * 544 B
+#define DS_MXFP4_TILE_BYTES 544u      // 512 + 32 (raw disk/host format)
+#define DS_MXFP4_PAGE_BYTES 9216u     // 16 * 576 B (pre-staged GDDR6 BFP4_b page)
 #define DS_MXFP4_SLOT_PAGES 540u
-#define DS_MXFP4_SLOT_BYTES (DS_MXFP4_SLOT_PAGES * DS_MXFP4_PAGE_BYTES) // 4,700,160 B (~4.4824 MiB/chip)
+#define DS_MXFP4_SLOT_BYTES (DS_MXFP4_SLOT_PAGES * DS_MXFP4_PAGE_BYTES) // 4,976,640 B (~4.7461 MiB/chip)
 #define DS_BFP4_STAGE_TILE_BYTES 576u // 64 B exponents (scale+1) + 512 B E2M1 nibbles
 #define DS_BFP8_TILE_BYTES 1088u      // 64 B exponents + 1024 B mantissas
 
@@ -139,7 +139,7 @@
 //   +0x09000 .. +0x0D800 (18 KiB): Staged BFP4_b tile slot 0 (16 x 576 B = 9,216 B)
 //   +0x0D800 .. +0x12000 (18 KiB): Staged BFP4_b tile slot 1 (16 x 576 B = 9,216 B)
 //   +0x12000 .. +0x14000 ( 8 KiB): Aux staging / tile index metadata
-#define DS_MXFP4_RAW_SLOT_STRIDE   0x004800u // 18,432 B (>= 8,704 B)
+#define DS_MXFP4_RAW_SLOT_STRIDE   0x004800u // 18,432 B (>= 9,216 B)
 #define DS_MXFP4_STAGE_BASE_OFF    0x009000u
 #define DS_MXFP4_STAGE_SLOT_STRIDE 0x004800u // 18,432 B (>= 16 * 576 = 9,216 B)
 #define DS_OUT_RING_SLOTS          4u

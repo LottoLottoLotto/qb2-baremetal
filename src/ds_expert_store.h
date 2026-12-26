@@ -130,20 +130,24 @@ bool ds_load_expert_use_npy(const std::string &path,
 // Returns all 40 * 384 = 15,360 expert keys sorted by descending usage count (tie-broken by (layer, expert)).
 std::vector<DsExpertKey> ds_rank_experts_by_use(const uint32_t counts[DS_NUM_LAYERS][DS_NUM_ROUTED_EXPERTS]);
 
-// Per-bank coalescing geometry for 8-channel striped MXFP4 expert upload:
-//   ch = 0..3 receive 68 pages (68 * 8,704 = 591,872 B)
-//   ch = 4..7 receive 67 pages (67 * 8,704 = 583,168 B)
+// Per-bank coalescing geometry for 8-channel striped MXFP4 expert upload (Stage-7A2 pre-staged BFP4_b):
+//   ch = 0..3 receive 68 pages (68 * 9,216 = 626,688 B, already 4 KiB aligned)
+//   ch = 4..7 receive 67 pages (67 * 9,216 = 617,472 B)
 inline constexpr size_t DS_EXPERT_BANK_MAX_PAGES =
     (DS_EXPERT_PAGES + DS_DRAM_CHANNELS - 1u) / DS_DRAM_CHANNELS; // 68
-inline constexpr size_t DS_EXPERT_BANK_STRIDE = DS_EXPERT_BANK_MAX_PAGES * DS_EXPERT_PAGE; // 591,872 B
-inline constexpr size_t DS_EXPERT_CHIP_STAGING_BYTES = DS_DRAM_CHANNELS * DS_EXPERT_BANK_STRIDE; // 4,734,976 B
+inline constexpr size_t DS_EXPERT_BANK_STRIDE = DS_EXPERT_BANK_MAX_PAGES * DS_EXPERT_DRAM_PAGE; // 626,688 B
+inline constexpr size_t DS_EXPERT_CHIP_STAGING_BYTES = DS_DRAM_CHANNELS * DS_EXPERT_BANK_STRIDE; // 5,013,504 B
 
 constexpr size_t ds_expert_bank_pages(uint32_t ch) noexcept {
     return (ch < (DS_EXPERT_PAGES % DS_DRAM_CHANNELS)) ? DS_EXPERT_BANK_MAX_PAGES : (DS_EXPERT_BANK_MAX_PAGES - 1u);
 }
 
-// Reorders one chip's 540 sequential MXFP4 pages into 8 contiguous per-bank slices at `chip_bank_buf`,
-// where bank `ch` starts at `chip_bank_buf + ch * DS_EXPERT_BANK_STRIDE`.
+// Pre-stages one raw 8,704 B MXFP4 page ([8192 B nibbles | 512 B scales]) into a 9,216 B
+// ready-to-unpack 16 x 576 B BFP4_b page (layout_mode1=false for pages 0..519, true for pages 520..539).
+void ds_stage_mxfp4_page(const uint8_t *raw_page, uint8_t *staged_page, bool layout_mode1) noexcept;
+
+// Reorders and pre-stages one chip's 540 raw 8,704 B MXFP4 pages into 8 contiguous per-bank slices of
+// 9,216 B BFP4_b pages at `chip_bank_buf`, where bank `ch` starts at `chip_bank_buf + ch * DS_EXPERT_BANK_STRIDE`.
 void ds_pack_expert_chip_banks(const uint8_t *chip_src, uint8_t *chip_bank_buf) noexcept;
 
 // Persistent 4-thread chip worker pool (1 thread per chip r=0..3) with 2 MiB hugepage staging buffers.
@@ -191,7 +195,7 @@ inline void ds_upload_expert_to_slot(SessionT &session, uint64_t slot_dram_addr,
     ds_chip_upload_pool().run_4chip(parallel, [&](uint32_t chip, uint8_t *chip_staging) {
         ds_pack_expert_chip_banks(chip_ptrs[chip], chip_staging);
         for (uint32_t ch = 0u; ch < DS_DRAM_CHANNELS; ++ch) {
-            const size_t bytes = ds_expert_bank_pages(ch) * DS_EXPERT_PAGE;
+            const size_t bytes = ds_expert_bank_pages(ch) * DS_EXPERT_DRAM_PAGE;
             session.write_dram(chip, ch, slot_dram_addr, chip_staging + size_t(ch) * DS_EXPERT_BANK_STRIDE, bytes);
         }
     });
@@ -221,9 +225,10 @@ class DsExpertStore {
 
     // Initializes host hugepage pool (`host_slots` experts) and on-card slot table (`card_slots` slots).
     // `slot_dram_base`: base GDDR6 offset of slot 0; each slot occupies `slot_dram_stride` bytes per DRAM bank
-    // (default: ceil(540 / 8) * 8704 = 68 * 8704 = 591,872 bytes per bank, aligned to 4 KiB = 593,920).
+    // (default: ceil(540 / 8) * 9216 = 68 * 9216 = 626,688 bytes per bank, already 4 KiB aligned).
     bool init(uint32_t host_slots, uint32_t card_slots, uint64_t slot_dram_base = 0x10000000ull,
-              uint64_t slot_dram_stride = 593920ull, bool populate_write = false, std::string *err = nullptr);
+              uint64_t slot_dram_stride = DS_EXPERT_BANK_STRIDE, bool populate_write = false,
+              std::string *err = nullptr);
 
     void attach_packed_file(const DsPackedExpertsFile *packed) noexcept { packed_ = packed; }
     void attach_safetensors(const DsSafetensors *sf) noexcept { sf_ = sf; }

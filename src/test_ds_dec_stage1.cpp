@@ -278,7 +278,7 @@ int main() {
             throw std::runtime_error("packed.open failed: " + err);
         }
         ds::DsExpertStore store;
-        if (!store.init(4u, 8u, 0x10000000ull, 593920ull, false, &err)) {
+        if (!store.init(4u, 8u, 0x10000000ull, ds::DS_EXPERT_BANK_STRIDE, false, &err)) {
             throw std::runtime_error("store.init failed: " + err);
         }
         store.attach_packed_file(&packed);

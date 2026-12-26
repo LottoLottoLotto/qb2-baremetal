@@ -247,7 +247,7 @@ void test_packed_experts_and_store(const ds::DsSafetensors &st) {
 
     ds::DsExpertStore store;
     if (!store.init(/*host_slots=*/4u, /*card_slots=*/8u, /*slot_dram_base=*/0x10000000ull,
-                    /*slot_dram_stride=*/593920ull, /*populate_write=*/false, &err)) {
+                    /*slot_dram_stride=*/ds::DS_EXPERT_BANK_STRIDE, /*populate_write=*/false, &err)) {
         fail("store.init failed: " + err);
     }
     store.attach_packed_file(&packed);

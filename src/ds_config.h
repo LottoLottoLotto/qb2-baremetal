@@ -75,7 +75,8 @@ inline constexpr uint32_t DS_MOE_INTERMEDIATE = 2304u; // moe_intermediate_size
 inline constexpr float DS_ROUTED_SCALING = 1.5f;
 
 // Packed 4-bit MXFP4 expert page geometry (matches store.py & mxfp4.h).
-inline constexpr size_t DS_EXPERT_PAGE = 8704u;       // 16 tiles * (512 value bytes + 32 scale bytes)
+inline constexpr size_t DS_EXPERT_PAGE = 8704u;       // raw host/disk page: 16 tiles * (512 value bytes + 32 scale bytes)
+inline constexpr size_t DS_EXPERT_DRAM_PAGE = 9216u;  // GDDR6 pre-staged page: 16 tiles * 576 B BFP4_b tiles
 inline constexpr size_t DS_EXPERT_PAGES = 540u;       // pages per chip per expert
 inline constexpr size_t DS_EXPERT_TILES_PER_PAGE = 16u;
 inline constexpr size_t DS_EXPERT_PIECE = DS_EXPERT_PAGES * DS_EXPERT_PAGE; // 4,700,160 bytes / chip

@@ -163,25 +163,26 @@ void test_parallel_coalesced_expert_upload() {
         for (uint32_t ch = 0u; ch < ds::DS_DRAM_CHANNELS; ++ch) {
             const auto *w = sess.find_write(c, ch, kSlotAddr);
             if (w == nullptr) fail("missing coalesced write for chip/ch");
-            const size_t expected_bytes = ds::ds_expert_bank_pages(ch) * ds::DS_EXPERT_PAGE;
+            const size_t expected_bytes = ds::ds_expert_bank_pages(ch) * ds::DS_EXPERT_DRAM_PAGE;
             if (w->size() != expected_bytes) {
                 fail("unexpected coalesced write size");
             }
         }
-        // Byte-for-byte check against page-by-page placement.
+        // Byte-for-byte check against page-by-page pre-staged BFP4_b placement.
+        std::vector<uint8_t> expected_staged(ds::DS_EXPERT_DRAM_PAGE);
         for (size_t p = 0u; p < ds::DS_EXPERT_PAGES; ++p) {
             const uint32_t ch = static_cast<uint32_t>(p % ds::DS_DRAM_CHANNELS);
-            const size_t off = (p / ds::DS_DRAM_CHANNELS) * ds::DS_EXPERT_PAGE;
+            const size_t off = (p / ds::DS_DRAM_CHANNELS) * ds::DS_EXPERT_DRAM_PAGE;
             const auto *w = sess.find_write(c, ch, kSlotAddr);
-            const uint8_t *expected = chip_ptrs[c] + p * ds::DS_EXPERT_PAGE;
-            if (std::memcmp(w->data() + off, expected, ds::DS_EXPERT_PAGE) != 0) {
+            ds::ds_stage_mxfp4_page(chip_ptrs[c] + p * ds::DS_EXPERT_PAGE, expected_staged.data(), p >= 520u);
+            if (std::memcmp(w->data() + off, expected_staged.data(), ds::DS_EXPERT_DRAM_PAGE) != 0) {
                 fail("byte mismatch at chip=" + std::to_string(c) + " page=" + std::to_string(p));
             }
         }
     }
 
     std::printf("[PASS] ds_upload_expert_to_slot: 4-chip parallel pool, 8 coalesced writes/chip "
-                "(4x591,872 B + 4x583,168 B), all 4x540 pages bit-exact\n");
+                "(4x626,688 B + 4x617,472 B), all 4x540 pre-staged pages bit-exact\n");
 }
 
 // Reassembles a 64B-chunk-striped DRAM buffer from MockQb2Session for verification.

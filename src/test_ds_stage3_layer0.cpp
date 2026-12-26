@@ -265,7 +265,7 @@ static void unpack_expert_4chip_f32(const uint8_t *const chip_ptrs[4], std::vect
         const uint8_t *base = chip_ptrs[chip];
         const uint32_t h_off = chip * DS_MOE_HIDDEN_CHIP;
         for (uint32_t p = 0u; p < 180u; ++p) {
-            const uint8_t *pg = base + size_t(p) * DS_MXFP4_PAGE_BYTES;
+            const uint8_t *pg = base + size_t(p) * ds::DS_EXPERT_PAGE;
             const uint32_t ot = p / 10u;
             const uint32_t it0 = (p % 10u) * 16u;
             for (uint32_t t = 0u; t < 16u; ++t) {
@@ -273,7 +273,7 @@ static void unpack_expert_4chip_f32(const uint8_t *const chip_ptrs[4], std::vect
             }
         }
         for (uint32_t p = 0u; p < 180u; ++p) {
-            const uint8_t *pg = base + size_t(180u + p) * DS_MXFP4_PAGE_BYTES;
+            const uint8_t *pg = base + size_t(180u + p) * ds::DS_EXPERT_PAGE;
             const uint32_t ot = p / 10u;
             const uint32_t it0 = (p % 10u) * 16u;
             for (uint32_t t = 0u; t < 16u; ++t) {
@@ -281,13 +281,13 @@ static void unpack_expert_4chip_f32(const uint8_t *const chip_ptrs[4], std::vect
             }
         }
         for (uint32_t q = 0u; q < 160u; ++q) {
-            const uint8_t *pg = base + size_t(360u + q) * DS_MXFP4_PAGE_BYTES;
+            const uint8_t *pg = base + size_t(360u + q) * ds::DS_EXPERT_PAGE;
             for (uint32_t t = 0u; t < 16u; ++t) {
                 unpack_mxfp4_tile_f32(pg, t, w2.data(), DS_MOE_HIDDEN, q * 32u, h_off + t * 32u);
             }
         }
         for (uint32_t r = 0u; r < 20u; ++r) {
-            const uint8_t *pg = base + size_t(520u + r) * DS_MXFP4_PAGE_BYTES;
+            const uint8_t *pg = base + size_t(520u + r) * ds::DS_EXPERT_PAGE;
             for (uint32_t t = 0u; t < 16u; ++t) {
                 const uint32_t ot = 8u * r + (t >> 1);
                 const uint32_t it = 16u + (t & 1u);
@@ -485,12 +485,12 @@ static CpuLayer0RefResult run_cpu_layer0_ref(const ds::DsSafetensors &st, ds::Ds
         cpu_swiglu_accum(h_ffn.data(), sw1.data(), sw3.data(), sw2.data(), 1.0f, y_ffn.data());
     }
     ds::DsHugeBuffer host_ref_buf;
-    if (!host_ref_buf.allocate(4u * DS_MXFP4_SLOT_BYTES, false, &err)) {
+    if (!host_ref_buf.allocate(ds::DS_EXPERT_BYTES, false, &err)) {
         throw std::runtime_error("host_ref_buf.allocate failed: " + err);
     }
     uint8_t *chip_ptrs[4]{};
     for (uint32_t c = 0u; c < 4u; ++c) {
-        chip_ptrs[c] = host_ref_buf.data() + size_t(c) * DS_MXFP4_SLOT_BYTES;
+        chip_ptrs[c] = host_ref_buf.data() + size_t(c) * ds::DS_EXPERT_PIECE;
     }
     const uint8_t *const c_ptrs[4] = {chip_ptrs[0], chip_ptrs[1], chip_ptrs[2], chip_ptrs[3]};
     for (uint32_t k = 0u; k < DS_TOP_K; ++k) {

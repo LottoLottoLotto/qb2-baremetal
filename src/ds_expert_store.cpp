@@ -687,15 +687,54 @@ std::vector<DsExpertKey> ds_rank_experts_by_use(const uint32_t counts[DS_NUM_LAY
 
 // --- Per-bank coalescing + Persistent 4-Chip Upload Pool ---
 
+namespace {
+
+inline void stage_mxfp4_pair_host(uint8_t *tile_dst, const uint8_t *raw_nib, const uint8_t *raw_scl,
+                                  uint32_t tile_a, uint32_t tile_b, bool upper_half) noexcept {
+    const uint32_t scl_off = upper_half ? 16u : 0u;
+    const uint32_t nib_off = upper_half ? 256u : 0u; // Faces 2+3 vs Faces 0+1
+    const uint8_t *sa = raw_scl + size_t(tile_a) * 32u + scl_off;
+    const uint8_t *sb = raw_scl + size_t(tile_b) * 32u + scl_off;
+    std::memcpy(tile_dst + 0u, sa, 16u);
+    std::memcpy(tile_dst + 16u, sa, 16u);
+    std::memcpy(tile_dst + 32u, sb, 16u);
+    std::memcpy(tile_dst + 48u, sb, 16u);
+    std::memcpy(tile_dst + 64u, raw_nib + size_t(tile_a) * 512u + nib_off, 256u);
+    std::memcpy(tile_dst + 320u, raw_nib + size_t(tile_b) * 512u + nib_off, 256u);
+}
+
+} // namespace
+
+void ds_stage_mxfp4_page(const uint8_t *raw_page, uint8_t *staged_page, bool layout_mode1) noexcept {
+    const uint8_t *raw_nib = raw_page;
+    const uint8_t *raw_scl = raw_page + 8192u;
+    constexpr size_t kTileBytes = 576u;
+    if (!layout_mode1) {
+        for (uint32_t g = 0u; g < 8u; ++g) {
+            stage_mxfp4_pair_host(staged_page + size_t(g) * kTileBytes, raw_nib, raw_scl, 2u * g, 2u * g + 1u, false);
+        }
+        for (uint32_t g = 0u; g < 8u; ++g) {
+            stage_mxfp4_pair_host(staged_page + size_t(8u + g) * kTileBytes, raw_nib, raw_scl, 2u * g, 2u * g + 1u,
+                                  true);
+        }
+    } else {
+        for (uint32_t j = 0u; j < 8u; ++j) {
+            stage_mxfp4_pair_host(staged_page + size_t(2u * j + 0u) * kTileBytes, raw_nib, raw_scl, 2u * j, 2u * j + 1u,
+                                  false);
+            stage_mxfp4_pair_host(staged_page + size_t(2u * j + 1u) * kTileBytes, raw_nib, raw_scl, 2u * j, 2u * j + 1u,
+                                  true);
+        }
+    }
+}
+
 void ds_pack_expert_chip_banks(const uint8_t *chip_src, uint8_t *chip_bank_buf) noexcept {
-    // Page p in [0..539] maps to bank ch = p % 8 at bank offset (p / 8) * DS_EXPERT_PAGE.
-    // Iterating p sequentially keeps reads completely linear in host hugepage memory while
-    // writing to 8 independent bank streams.
+    // Page p in [0..539] maps to bank ch = p % 8 at bank offset (p / 8) * DS_EXPERT_DRAM_PAGE (9,216 B).
+    // Pre-stage each raw 8,704 B page into 16 x 576 B ready-to-unpack BFP4_b tiles so NCRISC is zero-work.
     for (size_t p = 0u; p < DS_EXPERT_PAGES; ++p) {
         const size_t ch = p & (DS_DRAM_CHANNELS - 1u);
         const size_t bank_idx = p / DS_DRAM_CHANNELS;
-        uint8_t *dst = chip_bank_buf + ch * DS_EXPERT_BANK_STRIDE + bank_idx * DS_EXPERT_PAGE;
-        std::memcpy(dst, chip_src + p * DS_EXPERT_PAGE, DS_EXPERT_PAGE);
+        uint8_t *dst = chip_bank_buf + ch * DS_EXPERT_BANK_STRIDE + bank_idx * DS_EXPERT_DRAM_PAGE;
+        ds_stage_mxfp4_page(chip_src + p * DS_EXPERT_PAGE, dst, p >= 520u);
     }
 }
 
