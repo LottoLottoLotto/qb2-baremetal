@@ -1170,6 +1170,8 @@ static inline void noc_drain_all() {
 // ============================================================================
 [[gnu::noinline, gnu::optimize("O2")]] static float dot_fn_slice_o2(const float *fn_s, const uint16_t *x_slice,
                                                                      float &sq_out, bool do_sq) {
+    const auto *x32 = (const uint32_t *)x_slice;
+    constexpr uint32_t kHiMask = 0xFFFF0000u;
     float d0 = 0.0f;
     float d1 = 0.0f;
     float d2 = 0.0f;
@@ -1180,10 +1182,12 @@ static inline void noc_drain_all() {
         float s2 = 0.0f;
         float s3 = 0.0f;
         for (uint32_t i = 0u; i < 4096u; i += 4u) {
-            const float x0 = ds_math::bf16_to_f32(x_slice[i + 0u]);
-            const float x1 = ds_math::bf16_to_f32(x_slice[i + 1u]);
-            const float x2 = ds_math::bf16_to_f32(x_slice[i + 2u]);
-            const float x3 = ds_math::bf16_to_f32(x_slice[i + 3u]);
+            const uint32_t p0 = x32[(i >> 1) + 0u];
+            const uint32_t p1 = x32[(i >> 1) + 1u];
+            const float x0 = ds_math::u2f(p0 << 16);
+            const float x1 = ds_math::u2f(p0 & kHiMask);
+            const float x2 = ds_math::u2f(p1 << 16);
+            const float x3 = ds_math::u2f(p1 & kHiMask);
             d0 += fn_s[i + 0u] * x0;
             d1 += fn_s[i + 1u] * x1;
             d2 += fn_s[i + 2u] * x2;
@@ -1196,10 +1200,12 @@ static inline void noc_drain_all() {
         sq_out = (s0 + s1) + (s2 + s3);
     } else {
         for (uint32_t i = 0u; i < 4096u; i += 4u) {
-            d0 += fn_s[i + 0u] * ds_math::bf16_to_f32(x_slice[i + 0u]);
-            d1 += fn_s[i + 1u] * ds_math::bf16_to_f32(x_slice[i + 1u]);
-            d2 += fn_s[i + 2u] * ds_math::bf16_to_f32(x_slice[i + 2u]);
-            d3 += fn_s[i + 3u] * ds_math::bf16_to_f32(x_slice[i + 3u]);
+            const uint32_t p0 = x32[(i >> 1) + 0u];
+            const uint32_t p1 = x32[(i >> 1) + 1u];
+            d0 += fn_s[i + 0u] * ds_math::u2f(p0 << 16);
+            d1 += fn_s[i + 1u] * ds_math::u2f(p0 & kHiMask);
+            d2 += fn_s[i + 2u] * ds_math::u2f(p1 << 16);
+            d3 += fn_s[i + 3u] * ds_math::u2f(p1 & kHiMask);
         }
         sq_out = 0.0f;
     }

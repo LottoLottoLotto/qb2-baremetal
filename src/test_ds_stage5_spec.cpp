@@ -639,6 +639,29 @@ int main(int argc, char **argv) {
         std::printf("[PASS] Preloaded %zu/%u hottest experts permanently pinned in GDDR6 in %.1f s (Stage-5E zero-eviction)\n",
                     n_preloaded, plan.expert_pool_num_slots, pre_sec);
 
+        // 5. Stage-5F: Release 476 GB safetensors page cache & pin top 7,500 cold experts in DDR5 hugepage arena!
+        st.release_page_cache();
+        {
+            const auto ranked = ds::ds_rank_experts_by_use(expert_counts);
+            const auto &stbl = store.slot_table();
+            std::vector<std::pair<uint16_t, uint16_t>> cold_order;
+            cold_order.reserve(ranked.size());
+            for (const auto &ek : ranked) {
+                if (stbl[ek.layer][ek.expert] == 0u) {
+                    cold_order.emplace_back(ek.layer, ek.expert);
+                }
+            }
+            const auto t_pin0 = std::chrono::steady_clock::now();
+            if (!cpu_experts.pin_cold_experts_in_ram(cold_order, 7500u, 12u, &err)) {
+                throw std::runtime_error("pin_cold_experts_in_ram failed: " + err);
+            }
+            st.release_page_cache();
+            const double pin_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_pin0).count();
+            std::printf("[PASS] Pinned %zu/%zu cold experts in DDR5 hugepage arena (%.2f GiB) in %.1f s (safetensors page cache released)\n",
+                        cpu_experts.pinned_expert_count(), cold_order.size(),
+                        double(cpu_experts.pinned_arena_bytes()) / double(1ull << 30), pin_sec);
+        }
+
         constexpr double kCycPerMs = 1.35e6;
         std::vector<uint16_t> x_in_b1(4u * DS_DIM);
         std::vector<uint16_t> x_in_multi(DS_MAX_ROWS * DS_DIM);
@@ -662,9 +685,22 @@ int main(int argc, char **argv) {
             pm.comp = (pm.tot > pm.eth + pm.wait) ? (pm.tot - pm.eth - pm.wait) : 0.0;
         };
 
+        struct CpuMissTiming {
+            double total_ms = 0.0;
+            double rd_ms = 0.0;
+            double cpu_ms = 0.0;
+            double wr_ms = 0.0;
+            void add(const CpuMissTiming &o) {
+                total_ms += o.total_ms;
+                rd_ms += o.rd_ms;
+                cpu_ms += o.cpu_ms;
+                wr_ms += o.wr_ms;
+            }
+        };
+
         auto service_router_handshakes = [&](uint32_t m_rows, uint32_t pos_dbg, uint32_t &uniq_sum_out,
                                              uint64_t &hits_out, uint64_t &cpu_misses_out,
-                                             double &cpu_miss_ms_out) {
+                                             CpuMissTiming &cpu_timing_out) {
             uniq_sum_out = 0u;
             const auto &slot_tbl = store.slot_table();
             constexpr uint32_t kRtrOff = uint32_t(offsetof(DsStepMailbox, router_seq));
@@ -733,7 +769,9 @@ int main(int argc, char **argv) {
                     const auto t_c0 = std::chrono::steady_clock::now();
                     const uint32_t h_l1 = (m_rows > 1u) ? DS_L1_HNORM_UNTILED_SAVE : DS_L1_H_NORM_ADDR;
                     sess.read_l1(0u, lead[0], h_l1, h_norm_cpu.data(), size_t(m_rows) * DS_DIM * sizeof(uint16_t));
+                    const auto t_c1 = std::chrono::steady_clock::now();
                     cpu_experts.compute_layer(l, h_norm_cpu.data(), m_rows, cold_tasks, num_cold, cpu_out_f32.data());
+                    const auto t_c2 = std::chrono::steady_clock::now();
                     const uint32_t out_bytes = m_rows * DS_DIM * uint32_t(sizeof(float));
                     sess.write_dram(0u, 0u, plan.scratch_dram_addr + DS_CPU_MISS_OUT_OFF, cpu_out_f32.data(),
                                     out_bytes);
@@ -742,8 +780,11 @@ int main(int argc, char **argv) {
                                    sizeof(dram_fence));
                     sess.write_l1_u32(0u, lead[0],
                                       DS_L1_STEP_MB_ADDR + uint32_t(offsetof(DsStepMailbox, cpu_miss_seq)), rseq);
-                    cpu_miss_ms_out +=
-                        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_c0).count();
+                    const auto t_c3 = std::chrono::steady_clock::now();
+                    cpu_timing_out.rd_ms += std::chrono::duration<double, std::milli>(t_c1 - t_c0).count();
+                    cpu_timing_out.cpu_ms += std::chrono::duration<double, std::milli>(t_c2 - t_c1).count();
+                    cpu_timing_out.wr_ms += std::chrono::duration<double, std::milli>(t_c3 - t_c2).count();
+                    cpu_timing_out.total_ms += std::chrono::duration<double, std::milli>(t_c3 - t_c0).count();
                 }
             }
         };
@@ -751,7 +792,7 @@ int main(int argc, char **argv) {
         // Single-token B=1 step (used for prompt prefill)
         auto run_b1_step = [&](const std::vector<uint32_t> &all_ids, uint32_t pos, uint32_t tok, bool do_lm,
                                StepProfMs &pm, uint64_t &hits_acc, uint64_t &miss_acc,
-                               double &cpu_ms_acc) -> uint32_t {
+                               CpuMissTiming &cpu_t_acc) -> uint32_t {
             stage_engram_rows_multi(sess, st, tables, plan, all_ids, pos, 1u);
             const uint16_t *row = embed_bf16 + size_t(tok) * DS_DIM;
             for (uint32_t s = 0u; s < 4u; ++s) {
@@ -772,7 +813,7 @@ int main(int argc, char **argv) {
                 sess.write_l1_u32(r, lead[r], DS_L1_STEP_MB_ADDR, step_seq);
             }
             uint32_t uniq_sum = 0u;
-            service_router_handshakes(1u, pos, uniq_sum, hits_acc, miss_acc, cpu_ms_acc);
+            service_router_handshakes(1u, pos, uniq_sum, hits_acc, miss_acc, cpu_t_acc);
             if (!wait_done(sess, lead, 4u, step_seq, 15000)) {
                 throw std::runtime_error("Timeout waiting for B=1 step at pos=" + std::to_string(pos));
             }
@@ -827,7 +868,7 @@ int main(int argc, char **argv) {
         auto run_verify_6 = [&](const std::vector<uint32_t> &ctx_with_batch, uint32_t pos_base,
                                 const std::array<uint32_t, 6> &batch_toks, std::array<uint32_t, 6> &verified_out,
                                 StepProfMs &pm, uint32_t &uniq_sum_out, uint64_t &hits_out, uint64_t &cpu_misses_out,
-                                double &cpu_miss_ms_out) {
+                                CpuMissTiming &cpu_timing_out) {
             stage_engram_rows_multi(sess, st, tables, plan, ctx_with_batch, pos_base, 6u);
             for (uint32_t r = 0u; r < 6u; ++r) {
                 std::memcpy(x_in_multi.data() + size_t(r) * DS_DIM,
@@ -847,7 +888,7 @@ int main(int argc, char **argv) {
                 sess.write_l1(chp, lead[chp], DS_L1_STEP_MB_ADDR + 8u, reinterpret_cast<const uint8_t *>(&cmd) + 8u, 56u);
                 sess.write_l1_u32(chp, lead[chp], DS_L1_STEP_MB_ADDR, step_seq);
             }
-            service_router_handshakes(6u, pos_base, uniq_sum_out, hits_out, cpu_misses_out, cpu_miss_ms_out);
+            service_router_handshakes(6u, pos_base, uniq_sum_out, hits_out, cpu_misses_out, cpu_timing_out);
             if (!wait_done(sess, lead, 4u, step_seq, 30000)) {
                 throw std::runtime_error("Timeout waiting for 6-row verify at pos=" + std::to_string(pos_base));
             }
@@ -876,14 +917,14 @@ int main(int argc, char **argv) {
             std::vector<uint32_t> all_ids = prompt_ids;
             uint64_t dhits = 0u;
             uint64_t cpu_miss_count = 0u;
-            double cpu_miss_ms = 0.0;
+            CpuMissTiming cpu_miss_timing{};
 
             uint32_t cur_tok = 0u;
             for (size_t p = 0u; p < prompt_ids.size(); ++p) {
                 StepProfMs pm{};
                 const bool last = (p + 1u == prompt_ids.size());
                 cur_tok = run_b1_step(all_ids, uint32_t(p), prompt_ids[p], last, pm, dhits, cpu_miss_count,
-                                      cpu_miss_ms);
+                                      cpu_miss_timing);
             }
 
             std::vector<uint32_t> generated;
@@ -900,7 +941,7 @@ int main(int argc, char **argv) {
             StepProfMs sum_vfy{};
             uint64_t sum_uniq_exp = 0u;
             uint64_t vfy_cpu_miss_count = 0u;
-            double vfy_cpu_miss_ms = 0.0;
+            CpuMissTiming vfy_cpu_timing{};
 
             while (generated.size() < limit_tokens && cur_tok != ds::DS_EOS_TOKEN_ID) {
                 const uint32_t pos_base = uint32_t(all_ids.size() - 1u); // position of cur_tok
@@ -916,14 +957,14 @@ int main(int argc, char **argv) {
                 StepProfMs vpm{};
                 uint32_t uniq_sum = 0u;
                 uint64_t step_hits = 0u, step_cmiss = 0u;
-                double step_cmiss_ms = 0.0;
+                CpuMissTiming step_ctiming{};
                 run_verify_6(ctx_batch, pos_base, batch, verified, vpm, uniq_sum, step_hits, step_cmiss,
-                             step_cmiss_ms);
+                             step_ctiming);
                 dhits += step_hits;
                 cpu_miss_count += step_cmiss;
-                cpu_miss_ms += step_cmiss_ms;
+                cpu_miss_timing.add(step_ctiming);
                 vfy_cpu_miss_count += step_cmiss;
-                vfy_cpu_miss_ms += step_cmiss_ms;
+                vfy_cpu_timing.add(step_ctiming);
 
                 uint32_t acc = 0u;
                 bool hit_eos = false;
@@ -962,12 +1003,13 @@ int main(int argc, char **argv) {
                 std::printf(
                     "  [%s step %2u pos=%3u] acc=%u/6 | draft=%.2f ms, vfy=%.2f ms (tot=%.2f ms => %.1f tok/s) | "
                     "uniq/L=%.1f | vfy[hc=%.1f attn=%.1f mx=%.1f sh=%.1f lm=%.1f eth=%.1f wait=%.1f] | "
-                    "cpu_miss=%llu (%.1f ms)\n",
+                    "cpu_miss=%llu (%.1f ms: rd=%.1f cpu=%.1f wr=%.1f)\n",
                     tag, spec_steps, pos_base, emitted, draft_ms, vpm.tot, step_ms,
                     (step_ms > 0.0) ? (double(emitted) * 1000.0 / step_ms) : 0.0,
                     double(uniq_sum) / double(DS_NUM_LAYERS),
                     vpm.hc, vpm.attn, vpm.mxfp4, vpm.shared, vpm.lmhead, vpm.eth, vpm.wait,
-                    static_cast<unsigned long long>(step_cmiss), step_cmiss_ms);
+                    static_cast<unsigned long long>(step_cmiss), step_ctiming.total_ms,
+                    step_ctiming.rd_ms, step_ctiming.cpu_ms, step_ctiming.wr_ms);
             }
 
             const double hit_pct =
@@ -996,9 +1038,11 @@ int main(int argc, char **argv) {
                             static_cast<unsigned long long>(cpu_miss_count),
                             static_cast<unsigned long long>(vfy_cpu_miss_count),
                             double(vfy_cpu_miss_count) * inv,
-                            cpu_miss_ms, vfy_cpu_miss_ms * inv,
-                            (vfy_cpu_miss_count > 0u) ? (vfy_cpu_miss_ms / double(vfy_cpu_miss_count)) : 0.0,
+                            cpu_miss_timing.total_ms, vfy_cpu_timing.total_ms * inv,
+                            (vfy_cpu_miss_count > 0u) ? (vfy_cpu_timing.total_ms / double(vfy_cpu_miss_count)) : 0.0,
                             sum_vfy.wait * inv);
+                std::printf("  cpu_miss breakdown: rd=%.2f cpu=%.2f wr=%.2f ms/step\n",
+                            vfy_cpu_timing.rd_ms * inv, vfy_cpu_timing.cpu_ms * inv, vfy_cpu_timing.wr_ms * inv);
             }
             std::printf("  Expert cache (pinned GDDR6): hits=%llu cpu_misses=%llu (%.1f%% GDDR6 hit rate, 0 evictions)\n",
                         static_cast<unsigned long long>(dhits), static_cast<unsigned long long>(cpu_miss_count), hit_pct);

@@ -93,6 +93,9 @@ class DsSafetensors {
     // Issue MADV_RANDOM (once per table) + MADV_WILLNEED for Engram table rows.
     bool expect_engram_rows(uint32_t layer, const uint64_t *rows, size_t count) const;
 
+    // Releases Linux page cache for all mmapped safetensors shards via MADV_DONTNEED.
+    void release_page_cache() const noexcept;
+
     // Exact FP8 E4M3 lookup table (256 entries) and BF16 -> FP32 helper.
     static float fp8_e4m3_to_f32(uint8_t code) noexcept;
     static float bf16_to_f32(uint16_t bits) noexcept;

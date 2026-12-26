@@ -425,6 +425,38 @@ void test_cpu_experts_avx512(const ds::DsSafetensors &st) {
                 "expert(0,102) PCC=%.6f (max_abs=%.6f), 6-row 3-exp PCC=%.6f | "
                 "1-exp=%.3f ms, 3-exp(6-row)=%.3f ms (%.3f ms/exp)\n",
                 cpu.num_threads(), init_ms, pcc, max_abs, multi_pcc, ms_1exp, ms_3exp, ms_3exp / 3.0);
+
+    // 4. Verify pin_cold_experts_in_ram on 8 experts (DDR5-pinned hugepage arena) -> PCC = 1.000000!
+    std::vector<std::pair<uint16_t, uint16_t>> pin_list = {
+        {0u, 102u}, {0u, 17u}, {0u, 255u}, {1u, 0u}, {2u, 3u}, {5u, 42u}, {10u, 100u}, {39u, 383u},
+    };
+    const auto t_pin0 = std::chrono::steady_clock::now();
+    if (!cpu.pin_cold_experts_in_ram(pin_list, 8u, 4u, &err)) {
+        fail("pin_cold_experts_in_ram failed: " + err);
+    }
+    const double pin_ms =
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_pin0).count();
+    if (cpu.pinned_expert_count() != 8u || cpu.pinned_arena_bytes() < 8u * 18800640u) {
+        fail("pin_cold_experts_in_ram count/bytes mismatch");
+    }
+
+    std::vector<float> pinned_out(kRows * ds::DS_WIDTH, 0.0f);
+    cpu.compute_layer(kLayer, x_bf16.data(), kRows, batch, 3u, pinned_out.data());
+    double p_num = 0.0, p_da = 0.0, p_db = 0.0, p_max_diff = 0.0;
+    for (size_t i = 0u; i < multi_avx.size(); ++i) {
+        p_num += double(multi_avx[i]) * double(pinned_out[i]);
+        p_da += double(multi_avx[i]) * double(multi_avx[i]);
+        p_db += double(pinned_out[i]) * double(pinned_out[i]);
+        p_max_diff = std::max(p_max_diff, std::abs(double(multi_avx[i]) - double(pinned_out[i])));
+    }
+    const double pinned_pcc = (p_da > 0.0 && p_db > 0.0) ? (p_num / std::sqrt(p_da * p_db)) : 0.0;
+    if (pinned_pcc < 0.999999 || p_max_diff > 0.0) {
+        fail("pin_cold_experts_in_ram output diverged: PCC=" + std::to_string(pinned_pcc) +
+             " max_diff=" + std::to_string(p_max_diff));
+    }
+    std::printf("[PASS] pin_cold_experts_in_ram: 8 experts (%.1f MiB DDR5 arena) pinned in %.1f ms | "
+                "bit-exact PCC=%.6f (max_diff=%.6f)\n",
+                double(cpu.pinned_arena_bytes()) / double(1ull << 20), pin_ms, pinned_pcc, p_max_diff);
 }
 
 } // namespace

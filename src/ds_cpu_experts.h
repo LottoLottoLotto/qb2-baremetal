@@ -13,6 +13,8 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <utility>
+#include <vector>
 
 namespace ds {
 
@@ -35,8 +37,17 @@ class DsCpuExperts {
     bool init(const DsSafetensors &sf, uint32_t num_threads = 0u, std::string *err = nullptr);
     void shutdown() noexcept;
 
+    // Copies up to `max_experts` cold experts (in `cold_order` = (layer, expert_id)) into a single
+    // contiguous DDR5-pinned anonymous hugepage arena and repoints internal expert pointers to it,
+    // eliminating NVMe page faults during inference.
+    bool pin_cold_experts_in_ram(const std::vector<std::pair<uint16_t, uint16_t>> &cold_order,
+                                 size_t max_experts, uint32_t copy_threads = 12u,
+                                 std::string *err = nullptr);
+
     bool is_ready() const noexcept;
     uint32_t num_threads() const noexcept;
+    size_t pinned_expert_count() const noexcept;
+    size_t pinned_arena_bytes() const noexcept;
 
     // Computes the sum of `num_tasks` cold-miss routed experts in `layer` for `m_rows` (1..8) rows:
     //   h = bf16(silu(min(x @ w1^T, 10)) * clamp(x @ w3^T, -10, 10) * weight)

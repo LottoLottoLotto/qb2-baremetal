@@ -8,11 +8,13 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <cmath>
 #include <condition_variable>
 #include <cstdio>
 #include <cstring>
 #include <mutex>
+#include <sys/mman.h>
 #include <thread>
 #include <vector>
 
@@ -98,6 +100,10 @@ inline void dot_row_n(const uint8_t *nib_row, const uint8_t *sc_row, const uint1
     }
 
     for (uint32_t k = 0u; k < KBlocks; ++k) {
+        if (k + 2u < KBlocks) {
+            _mm_prefetch(reinterpret_cast<const char *>(nib_row + (k + 2u) * 16u), _MM_HINT_T0);
+            _mm_prefetch(reinterpret_cast<const char *>(xs[0] + (k + 2u) * 32u), _MM_HINT_T0);
+        }
         const __m512i w = load_mxfp4_32(nib_row + k * 16u, sc_row[k]);
         for (uint32_t n = 0u; n < N; ++n) {
             const __m512i xv = _mm512_loadu_si512(xs[n] + k * 32u);
@@ -256,6 +262,10 @@ struct DsCpuExperts::Impl {
     bool ready = false;
     uint32_t n_threads = 0u;
 
+    uint8_t *pinned_arena = nullptr;
+    size_t pinned_arena_bytes = 0u;
+    size_t pinned_count = 0u;
+
     std::vector<uint16_t> hidden_storage; // [kMaxTasks * kMaxRows * kInner]
 
     std::mutex call_mu;
@@ -266,7 +276,19 @@ struct DsCpuExperts::Impl {
     JobState job{};
     std::vector<std::thread> workers;
 
-    ~Impl() { stop_pool(); }
+    ~Impl() {
+        stop_pool();
+        release_arena();
+    }
+
+    void release_arena() noexcept {
+        if (pinned_arena != nullptr && pinned_arena_bytes > 0u) {
+            ::munmap(pinned_arena, pinned_arena_bytes);
+        }
+        pinned_arena = nullptr;
+        pinned_arena_bytes = 0u;
+        pinned_count = 0u;
+    }
 
     void start_pool(uint32_t threads) {
         stop_pool();
@@ -355,17 +377,116 @@ bool DsCpuExperts::init(const DsSafetensors &sf, uint32_t num_threads, std::stri
     uint32_t threads = num_threads;
     if (threads == 0u) {
         const uint32_t hw = std::thread::hardware_concurrency();
-        // On 8C/16T Zen 5 (Ryzen 7 9700X), 12 threads saturates DDR5 + AVX-512 while leaving headroom.
-        threads = (hw >= 16u) ? 12u : std::max(1u, hw);
+        // On 8C/16T Zen 5 (Ryzen 7 9700X), 14 threads (13 workers + caller) saturates DDR5 + AVX-512.
+        threads = (hw >= 16u) ? 14u : std::max(1u, hw);
     }
     impl_->start_pool(threads);
     impl_->ready = true;
     return true;
 }
 
+bool DsCpuExperts::pin_cold_experts_in_ram(const std::vector<std::pair<uint16_t, uint16_t>> &cold_order,
+                                           size_t max_experts, uint32_t copy_threads, std::string *err) {
+    if (!impl_ || !impl_->ready) {
+        if (err) *err = "DsCpuExperts::pin_cold_experts_in_ram: not initialized";
+        return false;
+    }
+
+    std::lock_guard<std::mutex> call_lk(impl_->call_mu);
+
+    // Filter valid, deduplicated (layer, expert_id) entries up to max_experts.
+    std::vector<std::pair<uint16_t, uint16_t>> targets;
+    targets.reserve(std::min(cold_order.size(), max_experts));
+    std::vector<uint8_t> seen(size_t(DS_NUM_LAYERS) * DS_NUM_ROUTED_EXPERTS, 0u);
+    for (const auto &[l, e] : cold_order) {
+        if (targets.size() >= max_experts) break;
+        if (l >= DS_NUM_LAYERS || e >= DS_NUM_ROUTED_EXPERTS) continue;
+        const size_t key = size_t(l) * DS_NUM_ROUTED_EXPERTS + size_t(e);
+        if (seen[key] != 0u) continue;
+        seen[key] = 1u;
+        targets.emplace_back(l, e);
+    }
+    if (targets.empty()) {
+        return true;
+    }
+
+    constexpr auto align64 = [](size_t n) noexcept -> size_t { return (n + 63u) & ~size_t(63u); };
+    constexpr size_t kOffW1Nib = 0u;
+    constexpr size_t kOffW1Sc = align64(kOffW1Nib + DS_EXPERT_WEIGHT_BYTES);
+    constexpr size_t kOffW3Nib = align64(kOffW1Sc + DS_EXPERT_SCALE_BYTES);
+    constexpr size_t kOffW3Sc = align64(kOffW3Nib + DS_EXPERT_WEIGHT_BYTES);
+    constexpr size_t kOffW2Nib = align64(kOffW3Sc + DS_EXPERT_SCALE_BYTES);
+    constexpr size_t kOffW2Sc = align64(kOffW2Nib + DS_EXPERT_WEIGHT_BYTES);
+    constexpr size_t kExpertStride = align64(kOffW2Sc + DS_EXPERT_SCALE_BYTES);
+
+    const size_t total_bytes = targets.size() * kExpertStride;
+    void *mapped = ::mmap(nullptr, total_bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (mapped == MAP_FAILED) {
+        if (err) {
+            *err = "DsCpuExperts::pin_cold_experts_in_ram: mmap(" + std::to_string(total_bytes) +
+                   " B) failed: " + std::strerror(errno);
+        }
+        return false;
+    }
+    (void)::madvise(mapped, total_bytes, MADV_HUGEPAGE);
+
+    auto *arena = static_cast<uint8_t *>(mapped);
+    const size_t n_threads = std::min<size_t>(std::max<uint32_t>(1u, copy_threads), targets.size());
+    std::atomic<size_t> next_idx{0u};
+
+    auto worker = [&]() {
+        for (;;) {
+            const size_t idx = next_idx.fetch_add(1u, std::memory_order_relaxed);
+            if (idx >= targets.size()) break;
+            const auto [l, e] = targets[idx];
+            ExpertPtrs &ep = impl_->experts[l][e];
+            uint8_t *base = arena + idx * kExpertStride;
+
+            uint8_t *d_w1_nib = base + kOffW1Nib;
+            uint8_t *d_w1_sc = base + kOffW1Sc;
+            uint8_t *d_w3_nib = base + kOffW3Nib;
+            uint8_t *d_w3_sc = base + kOffW3Sc;
+            uint8_t *d_w2_nib = base + kOffW2Nib;
+            uint8_t *d_w2_sc = base + kOffW2Sc;
+
+            std::memcpy(d_w1_nib, ep.w1_nib, DS_EXPERT_WEIGHT_BYTES);
+            std::memcpy(d_w1_sc, ep.w1_sc, DS_EXPERT_SCALE_BYTES);
+            std::memcpy(d_w3_nib, ep.w3_nib, DS_EXPERT_WEIGHT_BYTES);
+            std::memcpy(d_w3_sc, ep.w3_sc, DS_EXPERT_SCALE_BYTES);
+            std::memcpy(d_w2_nib, ep.w2_nib, DS_EXPERT_WEIGHT_BYTES);
+            std::memcpy(d_w2_sc, ep.w2_sc, DS_EXPERT_SCALE_BYTES);
+
+            ep.w1_nib = d_w1_nib;
+            ep.w1_sc = d_w1_sc;
+            ep.w3_nib = d_w3_nib;
+            ep.w3_sc = d_w3_sc;
+            ep.w2_nib = d_w2_nib;
+            ep.w2_sc = d_w2_sc;
+        }
+    };
+
+    std::vector<std::thread> copiers;
+    copiers.reserve(n_threads > 1u ? (n_threads - 1u) : 0u);
+    for (size_t t = 1u; t < n_threads; ++t) {
+        copiers.emplace_back(worker);
+    }
+    worker();
+    for (auto &th : copiers) {
+        if (th.joinable()) th.join();
+    }
+
+    // Release any prior arena ONLY AFTER copying (in case an expert was previously pinned there).
+    impl_->release_arena();
+    impl_->pinned_arena = arena;
+    impl_->pinned_arena_bytes = total_bytes;
+    impl_->pinned_count = targets.size();
+    return true;
+}
+
 void DsCpuExperts::shutdown() noexcept {
     if (impl_) {
         impl_->stop_pool();
+        impl_->release_arena();
         impl_->ready = false;
     }
 }
@@ -376,6 +497,14 @@ bool DsCpuExperts::is_ready() const noexcept {
 
 uint32_t DsCpuExperts::num_threads() const noexcept {
     return impl_ ? impl_->n_threads : 0u;
+}
+
+size_t DsCpuExperts::pinned_expert_count() const noexcept {
+    return impl_ ? impl_->pinned_count : 0u;
+}
+
+size_t DsCpuExperts::pinned_arena_bytes() const noexcept {
+    return impl_ ? impl_->pinned_arena_bytes : 0u;
 }
 
 void DsCpuExperts::compute_layer(uint32_t layer, const uint16_t *h_norm_bf16, uint32_t m_rows,

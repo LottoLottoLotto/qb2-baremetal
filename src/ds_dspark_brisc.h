@@ -218,30 +218,43 @@ namespace {
         noc0_mcast_all(DS_L1_SCALAR_ADDR, DS_L1_SCALAR_ADDR, sizeof(DsparkAttnMeta), false);
     }
 
-    // 4. wq_b ([8192, 1280]/chip) for all 5 rows -> DS_L1_SCRATCH_ADDR (160 KiB) -> spill to kDspScrQAll
+    // 4. wq_b ([8192, 1280]/chip) for all 5 rows -> DS_L1_SCRATCH_ADDR (160 KiB).
+    //    Stage-5F: On 120-core silicon (nc >= 80), ZERO DRAM spill! Direct L1-to-L1 2048 B read!
     dspark_mvmul_generic(ld.attn_wq_b_addr, 8192u, 1280u, DS_DSPARK_BLOCK_SIZE, 0u, kDspXUntiledL1, DS_L1_SCRATCH_ADDR,
                          false, true);
-    if (rank == 0u) {
-        uint32_t wr_issued = PHYS_RD32(kNoc0WrAck);
-        for (uint32_t b = 0u; b < DS_DSPARK_BLOCK_SIZE; ++b) {
-            for (uint32_t h = 0u; h < DS_ATTN_HEADS_CHIP; ++h) {
-                const uint32_t idx = b * DS_ATTN_HEADS_CHIP + h;
-                while ((uint32_t)(wr_issued - PHYS_RD32(kNoc0WrAck)) >= 8u) {
-                }
-                noc0_write_async(c.dram_noc0[idx & 7u], scr + kDspScrQAll + (idx >> 3) * 2048u,
-                                 DS_L1_SCRATCH_ADDR + idx * 2048u, 2048u, 9u);
-                ++wr_issued;
+    constexpr uint32_t kTotalTasks = DS_DSPARK_BLOCK_SIZE * DS_ATTN_HEADS_CHIP; // 80
+    const bool direct_q_l1 = (nc >= kTotalTasks);
+    if (direct_q_l1) {
+        if (rank < kTotalTasks) {
+            if (rank == 0u) {
+                memcpy((void *)DS_L1_Q_F32_ADDR, (const void *)DS_L1_SCRATCH_ADDR, 2048u);
+            } else {
+                noc0_read_sync(c.lead_coord, DS_L1_SCRATCH_ADDR + rank * 2048u, DS_L1_Q_F32_ADDR, 2048u);
             }
         }
-        noc0_wait_wr_ack(wr_issued, 9u);
+        sync_chip();
+    } else {
+        if (rank == 0u) {
+            uint32_t wr_issued = PHYS_RD32(kNoc0WrAck);
+            for (uint32_t b = 0u; b < DS_DSPARK_BLOCK_SIZE; ++b) {
+                for (uint32_t h = 0u; h < DS_ATTN_HEADS_CHIP; ++h) {
+                    const uint32_t idx = b * DS_ATTN_HEADS_CHIP + h;
+                    while ((uint32_t)(wr_issued - PHYS_RD32(kNoc0WrAck)) >= 8u) {
+                    }
+                    noc0_write_async(c.dram_noc0[idx & 7u], scr + kDspScrQAll + (idx >> 3) * 2048u,
+                                     DS_L1_SCRATCH_ADDR + idx * 2048u, 2048u, 9u);
+                    ++wr_issued;
+                }
+            }
+            noc0_wait_wr_ack(wr_issued, 9u);
+        }
+        sync_chip();
     }
-    sync_chip();
 
     // 5. Parallel 80-core Bidirectional SWA-128 Attention (5 tokens x 16 heads = 80 independent tasks!)
     {
         const auto &meta = *(const DsparkAttnMeta *)DS_L1_SCALAR_ADDR;
         constexpr float kAttnScale = 0.04419417382415922f; // 512^-0.5
-        constexpr uint32_t kTotalTasks = DS_DSPARK_BLOCK_SIZE * DS_ATTN_HEADS_CHIP; // 80
         auto *qh = (float *)DS_L1_Q_F32_ADDR;
         auto *scores = (float *)(DS_L1_SCRATCH_ADDR + 0x0000u);
         const uint32_t kv_local = DS_L1_SCRATCH_ADDR + 0x1000u; // up to 132 * 1024 = 135 KiB <= 232 KiB!
@@ -254,7 +267,9 @@ namespace {
             const uint32_t t_end = meta.pos_base + DS_DSPARK_BLOCK_SIZE - 1u; // both_ways = true!
             const uint32_t n_kv = t_end - t_start + 1u;
 
-            noc0_read_sync(c.dram_noc0[task & 7u], meta.q_scr_addr + (task >> 3) * 2048u, DS_L1_Q_F32_ADDR, 2048u);
+            if (!direct_q_l1) {
+                noc0_read_sync(c.dram_noc0[task & 7u], meta.q_scr_addr + (task >> 3) * 2048u, DS_L1_Q_F32_ADDR, 2048u);
+            }
             for (uint32_t d = 0u; d < DS_HEAD_DIM; ++d) {
                 qh[d] = ds_math::bf16_to_f32(ds_math::f32_to_bf16(qh[d]));
             }
@@ -327,9 +342,9 @@ namespace {
         sync_chip();
     }
 
-    // 7. wo_b ([5120, 2048] RowParallel, m_rows = 5) + 4-chip ERISC1 All-Reduce -> DS_L1_SCRATCH_ADDR (100 KiB)
+    // 7. wo_b ([5120, 2048] RowParallel, m_rows = 5, strip-major 1-packet gather!) + 4-chip ERISC1 All-Reduce
     dspark_mvmul_generic(ld.attn_wo_b_addr, DS_DIM, 2048u, DS_DSPARK_BLOCK_SIZE, 0u, kWoAOutL1,
-                         DS_L1_SCRATCH_ADDR, true, true);
+                         DS_L1_SCRATCH_ADDR, true, true, true);
 }
 
 // ============================================================================
@@ -418,8 +433,8 @@ namespace {
             dbg_probes[1] = *(const float *)DS_L1_SCRATCH_ADDR;
         }
 
-        // 3c. Batched Post-Attention Sinkhorn update for all 5 tokens
-        apply_hc_post_multi(DS_L1_SCRATCH_ADDR, DS_DSPARK_BLOCK_SIZE, scr + kDspScrXStreams, attn_post, attn_comb);
+        // 3c. Batched Post-Attention Sinkhorn update for all 5 tokens (reads strip-major wo_b output!)
+        apply_hc_post_multi(DS_L1_SCRATCH_ADDR, DS_DSPARK_BLOCK_SIZE, scr + kDspScrXStreams, attn_post, attn_comb, true);
 
         // 3d. Batched Pre-FFN Sinkhorn + RMSNorm (reads fn[24, 20480] ONCE for all 5 tokens!)
         if (rank == 0u && m == 1u) {
@@ -546,13 +561,13 @@ namespace {
         sync_chip();
 
         dspark_mvmul_generic(ld.shared_w2_addr, DS_DIM, DS_MOE_HIDDEN_CHIP, DS_DSPARK_BLOCK_SIZE, 0u, kDspXUntiledL1,
-                             DS_L1_SCRATCH_ADDR, false, true);
+                             DS_L1_SCRATCH_ADDR, false, true, true);
         if (rank == 0u && m == 1u) {
             noc0_read_sync(c.dram_noc0[0], scr + kDspScrHNorm, DS_L1_H_NORM_ADDR, 16u);
             dbg_probes[3] = ds_math::bf16_to_f32(*(const uint16_t *)DS_L1_H_NORM_ADDR);
             dbg_probes[4] = *(const float *)DS_L1_SCRATCH_ADDR;
         }
-        ffn_chunk_acc_init_from_scratch(DS_DSPARK_BLOCK_SIZE, scr + kDspScrFfnAcc);
+        ffn_chunk_acc_init_from_scratch(DS_DSPARK_BLOCK_SIZE, scr + kDspScrFfnAcc, true);
 
         // 3h. Routed MXFP4 Experts (all 384 resident in GDDR6! Tiled h_norm already in kDspHNormTiledSave!)
         if (rank == 0u) { mb.host_wait_cycles = 35u + m * 10u; FENCE(); }

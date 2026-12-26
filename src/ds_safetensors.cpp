@@ -534,6 +534,14 @@ bool DsSafetensors::expect_engram_rows(uint32_t layer, const uint64_t *rows, siz
     return true;
 }
 
+void DsSafetensors::release_page_cache() const noexcept {
+    for (const auto &sh : shards_) {
+        if (sh.base != nullptr && sh.file_size > 0u) {
+            (void)::madvise(sh.base, sh.file_size, MADV_DONTNEED);
+        }
+    }
+}
+
 float DsSafetensors::fp8_e4m3_to_f32(uint8_t code) noexcept {
     static const std::array<float, 256> kLut = build_fp8_e4m3_lut();
     return kLut[code];
