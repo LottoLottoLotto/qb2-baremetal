@@ -336,6 +336,31 @@ static inline void noc0_wait_wr_ack(uint32_t expected_ack, uint32_t id = 9u) {
     }
 }
 
+// Stage-9D: Self-NoC L1-to-L1 DMA copy (replaces slow scalar memcpy for >= 256 B transfers).
+[[gnu::noinline, gnu::optimize("Os")]] static void noc0_l1_copy_self(uint32_t dst_l1, uint32_t src_l1, uint32_t bytes) {
+    if (bytes == 0u || dst_l1 == src_l1) {
+        return;
+    }
+    if (bytes < 256u) {
+        memcpy((void *)dst_l1, (const void *)src_l1, bytes);
+        FENCE();
+        return;
+    }
+    FENCE();
+    constexpr uint32_t kMaxChunk = 16384u;
+    uint32_t wr_issued = PHYS_RD32(kNoc0WrAck);
+    uint32_t off = 0u;
+    while (off < bytes) {
+        const uint32_t rem = bytes - off;
+        const uint32_t ch = (rem > kMaxChunk) ? kMaxChunk : rem;
+        noc0_write_async(g_my_noc0, dst_l1 + off, src_l1 + off, ch, 9u);
+        ++wr_issued;
+        off += ch;
+    }
+    noc0_wait_wr_ack(wr_issued, 9u);
+    FENCE();
+}
+
 [[gnu::noinline, gnu::optimize("Os")]] static void noc1_write_async(uint32_t dst_coord, uint32_t dst_addr,
                                                                      uint32_t src_l1, uint32_t bytes, uint32_t id,
                                                                      uint32_t vc = 0u) {
@@ -707,12 +732,14 @@ static inline void noc_drain_all() {
         const uint32_t bytes_pad = (bytes_raw + 255u) & ~255u;
         if (rank == 0u) {
             const uint32_t my_slot = DS_L1_Y_ADDR + c.chip_rank * bytes_pad;
-            memcpy((void *)my_slot, (const void *)(buf_l1 + off * 4u), bytes_raw);
-            auto *pad_p = (uint32_t *)(my_slot + bytes_raw);
-            for (uint32_t b = bytes_raw; b < bytes_pad; b += 4u) {
-                *pad_p++ = 0u;
+            noc0_l1_copy_self(my_slot, buf_l1 + off * 4u, bytes_raw);
+            if (bytes_raw < bytes_pad) {
+                auto *pad_p = (uint32_t *)(my_slot + bytes_raw);
+                for (uint32_t b = bytes_raw; b < bytes_pad; b += 4u) {
+                    *pad_p++ = 0u;
+                }
+                FENCE();
             }
-            FENCE();
             uint32_t t0 = 0u;
             const uint32_t seq = erisc_all_gather_start(my_slot, DS_L1_Y_ADDR, bytes_pad, bytes_pad, t0);
             erisc_all_gather_wait(seq, t0);

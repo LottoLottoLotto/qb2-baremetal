@@ -61,6 +61,54 @@ constexpr uint32_t kDspHNormUntiledSave = DS_L1_Y_ADDR + 0x1C000u; // 60 KiB sav
     dspark_tile_x_strided_to_l1(src_rm, k_in, m_rows, k_in, dst_l1);
 }
 
+// Stage-9D: Collective 16-core parallel X-tiling (16x faster than Lead Core 0 serial tiling for m_rows > 1).
+// When `already_mcast` is false, Lead Core 0 multicasts `m_rows * row_stride_bf16 * 2` bytes from `src_lead_l1`
+// to all cores first; when `already_mcast` is true, all cores already hold `src_lead_l1` in local L1.
+// On exit, ALL cores hold the tiled [k_in/16][8][16] BF16 activation at `dst_l1`.
+[[gnu::noinline, gnu::optimize("Os")]] static void dspark_tile_x_strided_parallel(uint32_t src_lead_l1,
+                                                                                   uint32_t row_stride_bf16,
+                                                                                   uint32_t m_rows, uint32_t k_in,
+                                                                                   uint32_t dst_l1,
+                                                                                   bool already_mcast = false) {
+    const volatile DsDecodeConfig &c = cfg_ro();
+    const uint32_t rank = c.core_rank;
+    const uint32_t nc = c.num_cores;
+    const uint32_t k_tiles = k_in >> 4;
+    if (m_rows <= 1u || nc < 16u || (k_tiles & 15u) != 0u) {
+        if (rank == 0u) {
+            dspark_tile_x_strided_to_l1((const uint16_t *)src_lead_l1, row_stride_bf16, m_rows, k_in, dst_l1);
+            const uint32_t bcast_bytes = (m_rows <= 1u) ? (k_in * 2u) : (k_in * 16u);
+            noc0_mcast_all(dst_l1, dst_l1, bcast_bytes, false);
+        }
+        sync_chip();
+        return;
+    }
+
+    if (!already_mcast) {
+        if (rank == 0u) {
+            noc0_mcast_all(src_lead_l1, src_lead_l1, m_rows * row_stride_bf16 * 2u, false);
+        }
+        sync_chip();
+    }
+
+    const uint32_t kt_per = k_tiles >> 4;
+    if (rank < 16u) {
+        const uint32_t kt_base = rank * kt_per;
+        const uint32_t slice_dst = dst_l1 + kt_base * 256u;
+        dspark_tile_x_strided_to_l1((const uint16_t *)src_lead_l1 + (kt_base << 4), row_stride_bf16, m_rows,
+                                    kt_per << 4, slice_dst);
+        if (rank > 0u) {
+            noc0_write_sync(c.lead_coord, slice_dst, slice_dst, kt_per * 256u);
+        }
+    }
+    sync_chip();
+
+    if (rank == 0u) {
+        noc0_mcast_all(dst_l1, dst_l1, k_in * 16u, false);
+    }
+    sync_chip();
+}
+
 [[gnu::noinline, gnu::optimize("O2")]] static void wo_a_strip_to_bf16_row_o2(const float *g0_sm, const float *g1_sm,
                                                                               uint32_t row_idx, uint32_t m_rows,
                                                                               uint16_t *dst_2048) {
@@ -980,12 +1028,7 @@ static inline void attn_wait_ncrisc_half(uint32_t seq) {
     const volatile DsDecodeConfig &c = cfg_ro();
     const uint32_t rank = c.core_rank;
     if (bcast_x) {
-        if (rank == 0u) {
-            dspark_tile_x_to_l1((const uint16_t *)x_rm_lead_l1, m_rows, k_in, DS_L1_X_ACT_ADDR);
-            const uint32_t bcast_bytes = (m_rows <= 1u) ? (k_in * 2u) : (k_in * 16u);
-            noc0_mcast_all(DS_L1_X_ACT_ADDR, DS_L1_X_ACT_ADDR, bcast_bytes, false);
-        }
-        sync_chip();
+        dspark_tile_x_strided_parallel(x_rm_lead_l1, k_in, m_rows, k_in, DS_L1_X_ACT_ADDR);
     }
 
     dspark_mvmul_core(w_dram_base, n_out, k_in, m_rows, wfmt, DS_L1_X_ACT_ADDR, out_lead_l1, rank, c.num_cores, false,
@@ -1709,10 +1752,8 @@ static inline void attn_wait_ncrisc_half(uint32_t seq) {
     const uint32_t t_qa0 = wall_clock();
     if (rank == 0u) {
         noc0_read_sync(c.dram_noc0[0], ld.attn_meta_addr, DS_L1_ATTN_META_ADDR, 7424u);
-        dspark_tile_x_to_l1((const uint16_t *)kDspXUntiledL1, m_rows, DS_DIM, DS_L1_X_ACT_ADDR);
-        noc0_mcast_all(DS_L1_X_ACT_ADDR, DS_L1_X_ACT_ADDR, DS_DIM * 16u, false);
     }
-    sync_chip();
+    dspark_tile_x_strided_parallel(kDspXUntiledL1, DS_DIM, m_rows, DS_DIM, DS_L1_X_ACT_ADDR);
 
     // 2. Optional Far-KV Compressor (layers 2, 8, 14, 20) in ONE pass for all m_rows rows!
     if (is_far_src) {
@@ -2069,13 +2110,35 @@ static inline void attn_wait_ncrisc_half(uint32_t seq) {
     const uint32_t e_wo0 = g_eth_cycles;
     constexpr uint32_t kWoAOutL1 = kDspXUntiledL1; // 24 KiB <= 96 KiB
     const uint32_t grp1_x_off = (m_rows <= 1u) ? 8192u : 0x10000u;
-    if (rank == 0u) {
-        dspark_tile_x_strided_to_l1((const uint16_t *)DS_L1_Y_ADDR, 8192u, m_rows, 4096u, DS_L1_X_ACT_ADDR);
-        dspark_tile_x_strided_to_l1((const uint16_t *)(DS_L1_Y_ADDR + 8192u), 8192u, m_rows, 4096u,
-                                    DS_L1_X_ACT_ADDR + grp1_x_off);
-        noc0_mcast_all(DS_L1_X_ACT_ADDR, DS_L1_X_ACT_ADDR, 2u * grp1_x_off, false);
+    if (m_rows > 1u && nc >= 32u) {
+        if (rank == 0u) {
+            noc0_mcast_all(DS_L1_Y_ADDR, DS_L1_Y_ADDR, m_rows * 16384u, false);
+        }
+        sync_chip();
+        if (rank < 32u) {
+            const uint32_t grp = rank >> 4;
+            const uint32_t gr = rank & 15u;
+            const uint32_t src_addr = DS_L1_Y_ADDR + grp * 8192u;
+            const uint32_t dst_addr = DS_L1_X_ACT_ADDR + grp * grp1_x_off + gr * 4096u;
+            dspark_tile_x_strided_to_l1((const uint16_t *)src_addr + (gr << 8), 8192u, m_rows, 256u, dst_addr);
+            if (rank > 0u) {
+                noc0_write_sync(c.lead_coord, dst_addr, dst_addr, 4096u);
+            }
+        }
+        sync_chip();
+        if (rank == 0u) {
+            noc0_mcast_all(DS_L1_X_ACT_ADDR, DS_L1_X_ACT_ADDR, 2u * grp1_x_off, false);
+        }
+        sync_chip();
+    } else {
+        if (rank == 0u) {
+            dspark_tile_x_strided_to_l1((const uint16_t *)DS_L1_Y_ADDR, 8192u, m_rows, 4096u, DS_L1_X_ACT_ADDR);
+            dspark_tile_x_strided_to_l1((const uint16_t *)(DS_L1_Y_ADDR + 8192u), 8192u, m_rows, 4096u,
+                                        DS_L1_X_ACT_ADDR + grp1_x_off);
+            noc0_mcast_all(DS_L1_X_ACT_ADDR, DS_L1_X_ACT_ADDR, 2u * grp1_x_off, false);
+        }
+        sync_chip();
     }
-    sync_chip();
 
     if (nc >= 120u) {
         if (rank < 60u) {
@@ -2361,7 +2424,8 @@ static inline void attn_wait_ncrisc_half(uint32_t seq) {
 
     struct alignas(16) VfyRoutePlan {
         uint32_t n_uniq;
-        uint32_t _pad[3];
+        uint32_t has_cpu_miss;
+        uint32_t _pad[2];
         uint32_t slot_addrs[36];
         float weights[36][DS_MAX_ROWS];
     };
@@ -2446,9 +2510,8 @@ static inline void attn_wait_ncrisc_half(uint32_t seq) {
         // 5. Tile h_norm[0..m_rows-1] (ALREADY in Lead Core 0's kDspXUntiledL1!) ONCE for Router + Shared + Routed!
         {
             const uint32_t ts = wall_clock();
+            dspark_tile_x_strided_parallel(kDspXUntiledL1, DS_DIM, m_rows, DS_DIM, DS_L1_X_ACT_ADDR);
             if (rank == 0u) {
-                dspark_tile_x_to_l1((const uint16_t *)kDspXUntiledL1, m_rows, DS_DIM, DS_L1_X_ACT_ADDR);
-                noc0_mcast_all(DS_L1_X_ACT_ADDR, DS_L1_X_ACT_ADDR, DS_DIM * 16u, false);
                 noc0_mcast_all(kDspHNormTiledSave, DS_L1_X_ACT_ADDR, DS_DIM * 16u, true);
                 noc0_mcast_all(kDspHNormUntiledSave, kDspXUntiledL1, m_rows * DS_DIM * 2u, true);
             }
@@ -2589,8 +2652,8 @@ static inline void attn_wait_ncrisc_half(uint32_t seq) {
 
         // 7. Wait for host slots_ready_seq == router_seq, compact out slot_addrs==0 (Zen-5 cold misses), & broadcast!
         uint32_t target_seq = 0u;
-        bool has_cpu_miss = false;
         if (rank == 0u) {
+            bool has_cpu_miss = false;
             if (!bypass_host_dma) {
                 const uint32_t t_w0 = wall_clock();
                 target_seq = mb.router_seq;
@@ -2617,6 +2680,7 @@ static inline void attn_wait_ncrisc_half(uint32_t seq) {
                 }
             }
             rp->n_uniq = n_hit;
+            rp->has_cpu_miss = has_cpu_miss ? 1u : 0u;
             FENCE();
             noc0_mcast_all(DS_L1_SCALAR_ADDR, DS_L1_SCALAR_ADDR, sizeof(VfyRoutePlan), false);
         }
@@ -2643,10 +2707,39 @@ static inline void attn_wait_ncrisc_half(uint32_t seq) {
             if (rank == 0u) mxfp4_cyc += uint64_t(wall_clock() - ts);
         }
 
-        // 9. Gather 20-core FFN accumulators -> Lead Core 0 + Fold Zen-5 Cold Misses (Chip 0) + Single ERISC1 AR!
-        ffn_chunk_acc_gather_to_scratch(m_rows, scr + kDspScrFfnAcc);
-        if (rank == 0u) {
+        // 9. Fold Zen-5 Cold Misses (Chip 0, 20-core parallel when nc >= 20!) + Gather 20-core FFN accumulators -> Lead Core 0 + Single ERISC1 AR!
+        const bool has_cpu_miss = (((const VfyRoutePlan *)DS_L1_SCALAR_ADDR)->has_cpu_miss != 0u);
+        if (nc >= 20u) {
             if (has_cpu_miss) {
+                if (rank == 0u) {
+                    const uint32_t t_w0 = wall_clock();
+                    while (mb.cpu_miss_seq != target_seq) {
+                        FENCE();
+                    }
+                    host_wait_cyc += (wall_clock() - t_w0);
+                }
+                sync_chip();
+                if (rank < 20u) {
+                    const uint32_t vc = rank & 3u;
+                    uint32_t rd_issued = PHYS_RD32(kNoc0RdResp);
+                    for (uint32_t r = 0u; r < m_rows; ++r) {
+                        noc0_read_chunked(c.dram_noc0[0], scr + DS_CPU_MISS_OUT_OFF + (r * DS_DIM + rank * 256u) * 4u,
+                                          DS_L1_MXFP4_EXP_ADDR + r * 1024u, 1024u, 0u, vc, rd_issued);
+                    }
+                    while ((int32_t)(PHYS_RD32(kNoc0RdResp) - rd_issued) < 0 || !noc_id_idle(kNoc0, 0u)) {
+                    }
+                    FENCE();
+                    for (uint32_t r = 0u; r < m_rows; ++r) {
+                        add_f32_256_o2((float *)(kDspL1FfnChunkAcc + r * 1024u),
+                                       (const float *)(DS_L1_MXFP4_EXP_ADDR + r * 1024u));
+                    }
+                    FENCE();
+                }
+            }
+            ffn_chunk_acc_gather_to_scratch(m_rows, scr + kDspScrFfnAcc);
+        } else {
+            ffn_chunk_acc_gather_to_scratch(m_rows, scr + kDspScrFfnAcc);
+            if (rank == 0u && has_cpu_miss) {
                 const uint32_t t_w0 = wall_clock();
                 while (mb.cpu_miss_seq != target_seq) {
                     FENCE();
@@ -2660,8 +2753,8 @@ static inline void attn_wait_ncrisc_half(uint32_t seq) {
                 }
                 FENCE();
             }
+            sync_chip();
         }
-        sync_chip();
         if (c.num_chips > 1u) {
             erisc_all_reduce_f32_chip(DS_L1_SCRATCH_ADDR, m_rows * DS_DIM);
         }
@@ -2706,10 +2799,9 @@ static inline void attn_wait_ncrisc_half(uint32_t seq) {
                     hn[d] = ds_math::f32_to_bf16(tmp_f32[d] * inv_rms * fnw[d]);
                 }
             }
-            dspark_tile_x_to_l1((const uint16_t *)kDspXUntiledL1, m_rows, DS_DIM, DS_L1_X_ACT_ADDR);
-            noc0_mcast_all(DS_L1_X_ACT_ADDR, DS_L1_X_ACT_ADDR, DS_DIM * 16u, false);
+            FENCE();
         }
-        sync_chip();
+        dspark_tile_x_strided_parallel(kDspXUntiledL1, DS_DIM, m_rows, DS_DIM, DS_L1_X_ACT_ADDR);
 
         run_lm_head_multi(m_rows);
         if (rank == 0u) lmhead_cyc += uint64_t(wall_clock() - ts);
