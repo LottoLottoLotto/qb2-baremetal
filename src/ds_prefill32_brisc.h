@@ -3270,6 +3270,106 @@ static_assert(64u + kPf256MaxBatchAct * 2u + kPf256MaxBatchAct * 4u <= 16384u,
 }
 
 // ============================================================================
+// Stage-13C: Device-Initiated 64-Core PCIe NOC-DMA Expert Pull (Host RAM -> L1 -> GDDR6)
+// ============================================================================
+[[gnu::noinline, gnu::optimize("Os")]] static void pf256_pull_pcie_batch(uint32_t count, uint32_t buf_base_idx,
+                                                                          const uint32_t *slot_addrs) {
+    const volatile DsDecodeConfig &c = cfg_ro();
+    const uint32_t pcie_noc0 = c.pcie_pull_pcie_noc0;
+    if (pcie_noc0 == 0u || count == 0u) {
+        return;
+    }
+    const uint32_t rank = c.core_rank;
+    const uint32_t nc = c.num_cores;
+    const uint32_t n_sub = (nc >= 64u) ? 8u : 1u;
+    const uint32_t active_cores = 8u * n_sub;
+    if (rank >= active_cores) {
+        return;
+    }
+
+    const uint32_t ch = rank & 7u;
+    const uint32_t sub = rank >> 3;
+    const uint32_t n_pages = (ch < 4u) ? 68u : 67u;
+    const uint32_t dram_noc0 = c.dram_noc0[ch];
+    const uint64_t pcie_base64 = uint64_t(c.pcie_pull_noc_lo) | (uint64_t(c.pcie_pull_noc_hi) << 32);
+    const uint64_t ch_base_off = uint64_t(ch) * uint64_t(DS_EXPERT_BANK_STRIDE_FW);
+    const uint32_t vc_rd = rank & 3u;
+    const uint32_t vc_wr = rank & 3u;
+
+    uint32_t rd_issued = PHYS_RD32(kNoc0RdResp);
+    uint32_t wr_issued = PHYS_RD32(kNoc0WrAck);
+    uint32_t slot_rd_target[2] = {0u, 0u};
+    uint32_t slot_wr_target[2] = {0u, 0u};
+    bool slot_wr_pending[2] = {false, false};
+
+    uint32_t cur_e = 0u;
+    uint32_t cur_p = sub;
+    if (cur_e >= count) {
+        return;
+    }
+
+    auto issue_read = [&](uint32_t slot, uint32_t e_idx, uint32_t p_idx) {
+        if (slot_wr_pending[slot]) {
+            const uint32_t wr_id = 9u + slot;
+            while ((int32_t)(PHYS_RD32(kNoc0WrAck) - slot_wr_target[slot]) < 0 || !noc_id_idle(kNoc0, wr_id)) {
+            }
+            slot_wr_pending[slot] = false;
+        }
+        const uint64_t host_addr = pcie_base64 +
+                                   uint64_t(buf_base_idx + e_idx) * uint64_t(DS_EXPERT_CHIP_STAGING_FW) +
+                                   ch_base_off + uint64_t(p_idx) * uint64_t(DS_MXFP4_PAGE_BYTES);
+        const uint32_t dst_l1 = DS_L1_MXFP4_EXP_ADDR + slot * 16384u;
+        noc0_read_64_chunked(pcie_noc0, host_addr, dst_l1, DS_MXFP4_PAGE_BYTES, slot, vc_rd, rd_issued);
+        slot_rd_target[slot] = rd_issued;
+    };
+
+    // Prologue: issue first PCIe read into slot 0
+    uint32_t cur_slot = 0u;
+    issue_read(cur_slot, cur_e, cur_p);
+
+    while (cur_e < count) {
+        // Compute next (next_e, next_p) owned by this core
+        uint32_t next_e = cur_e;
+        uint32_t next_p = cur_p + n_sub;
+        if (next_p >= n_pages) {
+            next_p -= n_pages;
+            ++next_e;
+        }
+        const uint32_t next_slot = cur_slot ^ 1u;
+        if (next_e < count) {
+            issue_read(next_slot, next_e, next_p);
+        }
+
+        // Wait for current page PCIe read into cur_slot to land in L1
+        while ((int32_t)(PHYS_RD32(kNoc0RdResp) - slot_rd_target[cur_slot]) < 0 || !noc_id_idle(kNoc0, cur_slot)) {
+        }
+        FENCE();
+
+        // Write 9,216 B page from cur_slot -> GDDR6 channel `ch` (async, overlapped with next PCIe read!)
+        const uint32_t src_l1 = DS_L1_MXFP4_EXP_ADDR + cur_slot * 16384u;
+        const uint32_t dram_dst = slot_addrs[cur_e] + cur_p * DS_MXFP4_PAGE_BYTES;
+        const uint32_t wr_id = 9u + cur_slot;
+        noc0_write_async(dram_noc0, dram_dst, src_l1, DS_MXFP4_PAGE_BYTES, wr_id, vc_wr);
+        ++wr_issued;
+        slot_wr_target[cur_slot] = wr_issued;
+        slot_wr_pending[cur_slot] = true;
+
+        cur_e = next_e;
+        cur_p = next_p;
+        cur_slot = next_slot;
+    }
+
+    // Drain all in-flight DRAM writes before sync_chip()
+    if (slot_wr_pending[0]) {
+        noc0_wait_wr_ack(slot_wr_target[0], 9u);
+    }
+    if (slot_wr_pending[1]) {
+        noc0_wait_wr_ack(slot_wr_target[1], 10u);
+    }
+    FENCE();
+}
+
+// ============================================================================
 // Top-Level DS_OP_STEP_PREFILL_256 (total_rows = 1..1024, layer-by-layer MoE!)
 // ============================================================================
 [[gnu::noinline, gnu::optimize("Os")]] static void run_prefill_256(const DsStepMailbox &cmd, uint32_t n_layers,
@@ -3818,16 +3918,79 @@ static_assert(64u + kPf256MaxBatchAct * 2u + kPf256MaxBatchAct * 4u <= 16384u,
         uint32_t target_seq = 0u;
         bool has_cpu_miss = false;
         uint32_t n_batches_total = 0u;
-        if (rank == 0u) {
-            if (!bypass_host_dma) {
-                const uint32_t t_w0 = wall_clock();
+
+        // Stage-13C: Collective wait for slots_ready_seq, servicing device-initiated PCIe NOC-DMA pull batches!
+        struct alignas(16) Pf256PciePullCmd {
+            uint32_t count;
+            uint32_t buf_base_idx;
+            uint32_t slot_addrs[DS_PF256_PCIE_PULL_MAX_BATCH];
+            uint32_t _pad[2];
+        };
+        static_assert(sizeof(Pf256PciePullCmd) == 64u, "Pf256PciePullCmd must be 64 B");
+
+        if (!bypass_host_dma) {
+            uint32_t last_pull_seq = (rank == 0u) ? mb.pcie_pull_done_seq : 0u;
+            const uint32_t t_w0 = (rank == 0u) ? wall_clock() : 0u;
+            if (rank == 0u) {
                 target_seq = mb.router_seq;
-                while (mb.slots_ready_seq != target_seq) {
+            }
+            for (;;) {
+                if (rank == 0u) {
+                    uint32_t cur_pull_seq = last_pull_seq;
+                    bool got_slots = false;
+                    for (;;) {
+                        FENCE();
+                        cur_pull_seq = mb.pcie_pull_seq;
+                        if (cur_pull_seq != last_pull_seq) {
+                            break;
+                        }
+                        if (mb.slots_ready_seq == target_seq) {
+                            got_slots = true;
+                            break;
+                        }
+                    }
+                    auto *pcmd = (volatile Pf256PciePullCmd *)DS_L1_SCALAR_ADDR;
+                    if (got_slots) {
+                        pcmd->count = 0u;
+                        pcmd->buf_base_idx = 0u;
+                    } else {
+                        uint32_t cnt = mb.pcie_pull_count;
+                        if (cnt > DS_PF256_PCIE_PULL_MAX_BATCH) cnt = DS_PF256_PCIE_PULL_MAX_BATCH;
+                        pcmd->count = cnt;
+                        pcmd->buf_base_idx = mb.pcie_pull_buf_base_idx;
+                        for (uint32_t i = 0u; i < cnt; ++i) {
+                            pcmd->slot_addrs[i] = mb.pcie_pull_slot_addrs[i];
+                        }
+                        last_pull_seq = cur_pull_seq;
+                    }
+                    FENCE();
+                    noc0_mcast_all(DS_L1_SCALAR_ADDR, DS_L1_SCALAR_ADDR, sizeof(Pf256PciePullCmd), false);
+                }
+                sync_chip();
+                const auto *pcmd = (const volatile Pf256PciePullCmd *)DS_L1_SCALAR_ADDR;
+                const uint32_t pull_cnt = pcmd->count;
+                if (pull_cnt == 0u) {
+                    break;
+                }
+                uint32_t local_slots[DS_PF256_PCIE_PULL_MAX_BATCH];
+                const uint32_t buf_base_idx = pcmd->buf_base_idx;
+                for (uint32_t i = 0u; i < pull_cnt; ++i) {
+                    local_slots[i] = pcmd->slot_addrs[i];
+                }
+                pf256_pull_pcie_batch(pull_cnt, buf_base_idx, local_slots);
+                sync_chip();
+                if (rank == 0u) {
+                    mb.pcie_pull_done_seq = last_pull_seq;
                     FENCE();
                 }
+            }
+            if (rank == 0u) {
                 host_wait_cyc += (wall_clock() - t_w0);
                 has_cpu_miss = (c.chip_rank == 0u && mb.cpu_miss_active != 0u);
             }
+        }
+
+        if (rank == 0u) {
 
             noc0_read_sync(c.dram_noc0[0], scr + DS_PF256_EXCHANGE_OFF, DS_L1_SCRATCH_ADDR, sizeof(DsPf256RouterOut));
             noc0_read_sync(c.dram_noc0[0], scr + DS_PF256_SLOTS_IN_OFF, DS_L1_SCRATCH_ADDR + 0x13000u,

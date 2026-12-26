@@ -52,6 +52,12 @@ bool ds_prepack_expert_all_chips_banks(const uint8_t *w1_nib, const uint8_t *w1_
                                        uint8_t *raw_scratch_4chip,
                                        uint8_t *banks_out_4chip) noexcept;
 
+// Stage-13C: 1-pass AVX2 pack directly into 4 separate per-chip staging buffers (e.g. per-chip HostDmaBuf).
+bool ds_prepack_expert_to_chip_ptrs(const uint8_t *w1_nib, const uint8_t *w1_sc,
+                                    const uint8_t *w3_nib, const uint8_t *w3_sc,
+                                    const uint8_t *w2_nib, const uint8_t *w2_sc,
+                                    uint8_t *const chip_banks_out[DS_NUM_CHIPS]) noexcept;
+
 // 2 MiB hugepage-aligned anonymous host memory (MAP_PRIVATE | MAP_ANONYMOUS, MADV_HUGEPAGE, MADV_DONTFORK).
 // Never backed by a file (avoids kernel 7.0 KMD pin hang on file-backed pages).
 class DsHugeBuffer {
@@ -320,6 +326,12 @@ class DsExpertStore {
     // If already resident in GDDR6, touches its LRU position (if non-fixed) and returns true immediately.
     bool upload_prepacked_banks(uint16_t layer, uint16_t expert, const uint8_t *all_chips_banks,
                                 std::string *err = nullptr);
+
+    // Stage-13C: Allocates/evicts a dynamic (non-fixed) GDDR6 LRU slot for (layer, expert) without host-side
+    // write_dram, returning the target GDDR6 slot_dram_addr for device-initiated PCIe NOC-DMA pull.
+    // If already resident in GDDR6, touches its LRU position and sets `already_resident_out = true`.
+    bool allocate_slot_for_device_pull(uint16_t layer, uint16_t expert, uint32_t &slot_dram_addr_out,
+                                       bool *already_resident_out = nullptr, std::string *err = nullptr);
 
     // Moves a non-fixed resident expert to the MRU end of the card LRU list (no-op if fixed or absent).
     void touch_lru(uint16_t layer, uint16_t expert) noexcept;

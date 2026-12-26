@@ -298,6 +298,41 @@ static inline void noc0_read_chunked(uint32_t src_coord, uint32_t src_addr, uint
     FENCE();
 }
 
+// Stage-13C: 64-bit NOC0 Host-to-Device PCIe DMA read (reads from PIN_PAGES_NOC_DMA Host RAM into local L1).
+[[gnu::noinline, gnu::optimize("Os")]] static void noc0_read_64_raw(uint32_t src_coord, uint64_t src_addr64,
+                                                                     uint32_t dst_l1, uint32_t bytes, uint32_t id,
+                                                                     uint32_t vc) {
+    const uint32_t base = kNoc0 + 0u * NOC_CMD_BUF_OFFSET;
+    g_noc0_active |= (1u << id);
+    while (PHYS_RD32(base + NOC_CMD_CTRL) != 0u) {
+    }
+    PHYS_WR32(base + NOC_TARG_ADDR_LO, uint32_t(src_addr64));
+    PHYS_WR32(base + NOC_TARG_ADDR_MID, uint32_t(src_addr64 >> 32));
+    PHYS_WR32(base + NOC_TARG_ADDR_HI, src_coord);
+    PHYS_WR32(base + NOC_RET_ADDR_LO, dst_l1);
+    PHYS_WR32(base + NOC_RET_ADDR_MID, 0u);
+    PHYS_WR32(base + NOC_RET_ADDR_HI, g_my_noc0);
+    PHYS_WR32(base + NOC_PACKET_TAG, id << 10);
+    PHYS_WR32(base + NOC_CTRL, 0x10u | 0x80u | ((vc & 3u) << 13));
+    PHYS_WR32(base + NOC_AT_LEN_BE, bytes);
+    PHYS_WR32(base + NOC_CMD_CTRL, 1u);
+}
+
+static inline void noc0_read_64_chunked(uint32_t src_coord, uint64_t src_addr64, uint32_t dst_l1, uint32_t bytes,
+                                        uint32_t id, uint32_t vc, uint32_t &rd_issued) {
+    constexpr uint32_t kMaxPcieRd = 8192u;
+    uint32_t off = 0u;
+    while (off < bytes) {
+        while ((int32_t)(rd_issued - PHYS_RD32(kNoc0RdResp)) >= 6) {
+        }
+        const uint32_t rem = bytes - off;
+        const uint32_t c = (rem > kMaxPcieRd) ? kMaxPcieRd : rem;
+        noc0_read_64_raw(src_coord, src_addr64 + uint64_t(off), dst_l1 + off, c, id, vc);
+        ++rd_issued;
+        off += c;
+    }
+}
+
 // Push h_norm (+0x00000) and router mailbox slice (+0x10000) to Host RAM on Chip 0 Lead Core 0 before ringing router_seq.
 [[gnu::noinline, gnu::optimize("Os")]] static void push_router_host_dma(uint32_t h_norm_l1, uint32_t h_norm_bytes) {
     const volatile DsDecodeConfig &c = cfg_ro();

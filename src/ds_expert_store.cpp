@@ -351,6 +351,22 @@ bool ds_prepack_expert_all_chips_banks(const uint8_t *w1_nib, const uint8_t *w1_
     return true;
 }
 
+bool ds_prepack_expert_to_chip_ptrs(const uint8_t *w1_nib, const uint8_t *w1_sc,
+                                    const uint8_t *w3_nib, const uint8_t *w3_sc,
+                                    const uint8_t *w2_nib, const uint8_t *w2_sc,
+                                    uint8_t *const chip_banks_out[DS_NUM_CHIPS]) noexcept {
+    if (!w1_nib || !w1_sc || !w3_nib || !w3_sc || !w2_nib || !w2_sc || !chip_banks_out) {
+        return false;
+    }
+    for (uint32_t chip = 0u; chip < DS_NUM_CHIPS; ++chip) {
+        if (!chip_banks_out[chip]) {
+            return false;
+        }
+        pack_expert_chip_to_banks(chip, w1_nib, w1_sc, w3_nib, w3_sc, w2_nib, w2_sc, chip_banks_out[chip]);
+    }
+    return true;
+}
+
 bool ds_pack_expert_from_safetensors(const DsSafetensors &sf, uint16_t layer, uint16_t expert,
                                      uint8_t *chip_dsts[DS_NUM_CHIPS], std::string *err, const char *stack) {
     const bool is_mtp = (stack != nullptr && std::strcmp(stack, "mtp") == 0);
@@ -1778,6 +1794,47 @@ bool DsExpertStore::upload_prepacked_banks(uint16_t layer, uint16_t expert, cons
     slot_of_[layer][expert] = static_cast<int32_t>(slot);
     ds_slot_table_[layer][expert] = static_cast<uint32_t>(slot_dram_address(slot));
     card_lru_push_mru(slot);
+    return true;
+}
+
+bool DsExpertStore::allocate_slot_for_device_pull(uint16_t layer, uint16_t expert, uint32_t &slot_dram_addr_out,
+                                                  bool *already_resident_out, std::string *err) {
+    slot_dram_addr_out = 0u;
+    if (already_resident_out) *already_resident_out = false;
+    if (layer >= DS_NUM_LAYERS || expert >= DS_NUM_ROUTED_EXPERTS) {
+        if (err) *err = "allocate_slot_for_device_pull: invalid arguments";
+        return false;
+    }
+
+    if (slot_of_[layer][expert] >= 0) {
+        touch_lru(layer, expert);
+        slot_dram_addr_out = ds_slot_table_[layer][expert];
+        if (already_resident_out) *already_resident_out = true;
+        return true;
+    }
+
+    uint32_t slot = 0u;
+    if (!card_free_.empty()) {
+        slot = card_free_.back();
+        card_free_.pop_back();
+    } else {
+        const int32_t victim = card_evict_lru();
+        if (victim < 0) {
+            if (err) *err = "allocate_slot_for_device_pull: no evictable non-fixed card slots";
+            return false;
+        }
+        slot = static_cast<uint32_t>(victim);
+    }
+
+    card_meta_[slot].key = DsExpertKey{layer, expert};
+    card_meta_[slot].occupied = true;
+    card_meta_[slot].fixed = false;
+    card_meta_[slot].lease_count = 0u;
+    slot_of_[layer][expert] = static_cast<int32_t>(slot);
+    slot_dram_addr_out = static_cast<uint32_t>(slot_dram_address(slot));
+    ds_slot_table_[layer][expert] = slot_dram_addr_out;
+    card_lru_push_mru(slot);
+    stats_.uploads++;
     return true;
 }
 

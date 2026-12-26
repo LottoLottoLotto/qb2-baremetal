@@ -187,6 +187,11 @@
 #define DS_PF256_PLANS_OFF         0x3640000u // ch0: Pf256BatchMeta[128] + flat CSR act_rows & act_w (104 KiB, ends 0x365A000)
 #define DS_PF256_STATE_OFF         0x3700000u // ch0: per-chunk Sinkhorn state (64 x 4 KiB = 256 KiB) + router (+0x40000, 96 KiB)
 
+// Stage-13C: Device-initiated PCIe NOC-DMA expert pull constants (matching ds_expert_store.h)
+#define DS_PF256_PCIE_PULL_MAX_BATCH 12u
+#define DS_EXPERT_BANK_STRIDE_FW     626688u  // 68 * 9,216 B per-channel stride
+#define DS_EXPERT_CHIP_STAGING_FW    5013504u // 8 * 626,688 B per-chip staging bytes
+
 // Boot sentinel written to DsStepMailbox::done on Lead Core 0 after all 120 cores + 4 workers are ready.
 #define DS_BOOT_READY_MAGIC 0xB007D541u
 
@@ -274,6 +279,11 @@ struct alignas(16) DsDecodeConfig {
     uint32_t host_dma_pcie_noc0;            // PCIe tile NOC0 coord (19 | (24 << 6)), 0 = disabled
     uint32_t host_dma_noc_lo;               // low 32 bits of KMD host DMA noc_address
     uint32_t host_dma_noc_hi;               // high 32 bits of KMD host DMA noc_address
+
+    // Stage-13C: Per-chip Host NOC-DMA expert pull buffer (all 4 chips, all cores pull MXFP4 experts over PCIe NOC0)
+    uint32_t pcie_pull_pcie_noc0;           // PCIe tile NOC0 coord, 0 = disabled
+    uint32_t pcie_pull_noc_lo;              // low 32 bits of per-chip KMD host DMA noc_address
+    uint32_t pcie_pull_noc_hi;              // high 32 bits of per-chip KMD host DMA noc_address
 
     uint32_t grid_row;
     uint32_t grid_col;
@@ -393,6 +403,12 @@ struct alignas(64) DsStepMailbox {
     float verified_logits[DS_MAX_ROWS];              // 4-chip global max logits for m_rows verify
     volatile uint32_t cpu_miss_seq;                  // Stage-5E: host writes == router_seq once cold-miss partial sum is in Chip 0 DRAM
     uint32_t cpu_miss_active;                        // Stage-5E: 1 if host computed >= 1 cold-miss expert for this layer, 0 otherwise
+    // Stage-13C: Device-initiated PCIe NOC-DMA expert pull handshake (pf256)
+    volatile uint32_t pcie_pull_seq;                 // host writes monotonic seq to trigger a pull batch
+    volatile uint32_t pcie_pull_done_seq;            // Lead Core 0 writes == pcie_pull_seq when batch pull completes
+    uint32_t pcie_pull_count;                        // number of experts in this batch (1..DS_PF256_PCIE_PULL_MAX_BATCH)
+    uint32_t pcie_pull_buf_base_idx;                 // starting slot index in HostDmaBuf (0 or 6 for double-buffering)
+    uint32_t pcie_pull_slot_addrs[DS_PF256_PCIE_PULL_MAX_BATCH]; // target GDDR6 slot_dram_addr for each expert in batch
     uint32_t _pad_tail[2];
 };
 static_assert(sizeof(DsStepMailbox) <= 2048u, "DsStepMailbox exceeds 2 KiB L1 slot");
