@@ -35,6 +35,7 @@ namespace {
 
 constexpr const char *kCheckpointDir = "/home/ttuser/work/models/DeepSeek-V4.1-Flash-1214";
 constexpr const char *kExpertsBinPath = "/home/ttuser/work/scratch/deepseek_packed/experts.bin";
+constexpr const char *kExpertUsePath = "/home/ttuser/work/nemochonk-ds-fast-int/ttmx/models/deepseek_v41/expert_use.npy";
 constexpr const char *kTablesNpzPath = "/home/ttuser/work/scratch/deepseek_ref/tables.npz";
 
 alignas(16) const uint8_t kBriscDsDecBin[] = {
@@ -415,6 +416,20 @@ int main() {
         store.attach_safetensors(&st);
         store.bind_session(sess);
 
+        // Preload all 3,260 hot experts from experts.bin ranked by expert_use.npy into fixed GDDR6 slots
+        uint32_t expert_counts[DS_NUM_LAYERS][ds::DS_NUM_ROUTED_EXPERTS]{};
+        if (!ds::ds_load_expert_use_npy(kExpertUsePath, expert_counts, nullptr, &err)) {
+            throw std::runtime_error("ds_load_expert_use_npy failed: " + err);
+        }
+        const auto t_pre0 = std::chrono::steady_clock::now();
+        const size_t n_preloaded =
+            store.preload_hot_experts(expert_counts, packed.num_experts(), /*load_bytes=*/true, &err);
+        const double pre_sec =
+            std::chrono::duration<double>(std::chrono::steady_clock::now() - t_pre0).count();
+        std::printf("[PASS] Preloaded %zu/%zu hot experts into GDDR6 slots in %.1f s (%.1f experts/s)\n",
+                    n_preloaded, packed.num_experts(), pre_sec,
+                    (pre_sec > 0.0) ? (double(n_preloaded) / pre_sec) : 0.0);
+
         // Exact france.pt prompt (17 tokens) and expected greedy output (8 tokens)
         const std::vector<uint32_t> prompt_ids = {
             0u, 128803u, 3085u, 344u, 270u, 6102u, 294u, 8760u, 33u,
@@ -422,137 +437,198 @@ int main() {
         };
         const std::vector<uint32_t> expected_out = {671u, 6102u, 294u, 8760u, 344u, 11111u, 16u, 1u};
 
-        std::vector<uint32_t> all_ids = prompt_ids;
-        std::vector<uint32_t> generated;
-        uint32_t step_seq = 0u;
-        uint32_t rseq = 0u;
-
-        std::vector<uint16_t> x_in_bf16(4u * DS_DIM);
-        auto run_token_step = [&](uint32_t pos, uint32_t token_id, bool do_lm_head, double &tot_ms, double &eth_ms,
-                                  double &wait_ms, double &comp_ms) -> uint32_t {
-            // 1. Stage Engram rows for layers 1 & 14
-            stage_engram_rows(sess, st, tables, plan, all_ids, pos);
-
-            // 2. Stage 4-stream token embedding [4, 5120] BF16 on Lead Core 0 of all 4 chips
-            const auto *row = reinterpret_cast<const uint16_t *>(emb->data) + size_t(token_id) * DS_DIM;
-            for (uint32_t s = 0u; s < 4u; ++s) {
-                std::memcpy(x_in_bf16.data() + size_t(s) * DS_DIM, row, DS_DIM * sizeof(uint16_t));
-            }
-            for (size_t r = 0; r < 4; ++r) {
-                sess.write_l1(r, lead[r], DS_L1_X_STREAMS_ADDR, x_in_bf16.data(), x_in_bf16.size() * sizeof(uint16_t));
-            }
-
-            // 3. Launch autonomous 40-layer step
-            ++step_seq;
-            DsStepMailbox cmd{};
-            cmd.op = DS_OP_STEP_DECODE_40L;
-            cmd.m_rows = 1u;
-            cmd.start_pos = pos;
-            cmd.max_layers = DS_NUM_LAYERS;
-            cmd.flags = do_lm_head ? 1u : 0u;
-            for (size_t r = 0; r < 4; ++r) {
-                sess.write_l1(r, lead[r], DS_L1_STEP_MB_ADDR + 8u,
-                              reinterpret_cast<const uint8_t *>(&cmd) + 8u, 56u);
-                sess.write_l1_u32(r, lead[r], DS_L1_STEP_MB_ADDR, step_seq);
-            }
-
-            // 4. Service 40 live router_seq -> slots_ready_seq handshakes
-            for (uint32_t l = 0u; l < DS_NUM_LAYERS; ++l) {
-                ++rseq;
-                if (!wait_router_seq(sess, lead, rseq, 10000)) {
-                    throw std::runtime_error("Timeout waiting for router_seq at pos=" + std::to_string(pos) +
-                                             " layer=" + std::to_string(l));
-                }
-                uint16_t ids6[DS_TOP_K]{};
-                sess.read_l1(0u, lead[0], DS_L1_STEP_MB_ADDR + uint32_t(offsetof(DsStepMailbox, unique_expert_ids)),
-                             ids6, DS_TOP_K * sizeof(uint16_t));
-                uint32_t slots[DS_TOP_K]{};
-                if (!store.require(uint16_t(l), ids6, DS_TOP_K, slots, &err)) {
-                    throw std::runtime_error("store.require failed at layer " + std::to_string(l) + ": " + err);
-                }
-                uint32_t slot_addrs[DS_TOP_K]{};
-                for (uint32_t k = 0u; k < DS_TOP_K; ++k) {
-                    slot_addrs[k] = uint32_t(store.slot_dram_address(slots[k]));
-                }
-                for (size_t r = 0; r < 4; ++r) {
-                    sess.write_l1(r, lead[r], DS_L1_STEP_MB_ADDR + uint32_t(offsetof(DsStepMailbox, slot_addrs)),
-                                  slot_addrs, DS_TOP_K * sizeof(uint32_t));
-                    sess.write_l1_u32(r, lead[r],
-                                      DS_L1_STEP_MB_ADDR + uint32_t(offsetof(DsStepMailbox, missing_mask)), 0u);
-                    sess.write_l1_u32(r, lead[r],
-                                      DS_L1_STEP_MB_ADDR + uint32_t(offsetof(DsStepMailbox, slots_ready_seq)), rseq);
-                }
-                store.release(uint16_t(l), ids6, DS_TOP_K);
-            }
-
-            if (!wait_done(sess, lead, step_seq, 15000)) {
-                throw std::runtime_error("Timeout waiting for DS_OP_STEP_DECODE_40L at pos=" + std::to_string(pos));
-            }
-
-            const uint32_t c_tot = sess.read_l1_u32(
-                0u, lead[0], DS_L1_STEP_MB_ADDR + uint32_t(offsetof(DsStepMailbox, total_cycles)));
-            const uint32_t c_eth = sess.read_l1_u32(
-                0u, lead[0], DS_L1_STEP_MB_ADDR + uint32_t(offsetof(DsStepMailbox, eth_cycles)));
-            const uint32_t c_wait = sess.read_l1_u32(
-                0u, lead[0], DS_L1_STEP_MB_ADDR + uint32_t(offsetof(DsStepMailbox, host_wait_cycles)));
-            const uint32_t c_comp = sess.read_l1_u32(
-                0u, lead[0], DS_L1_STEP_MB_ADDR + uint32_t(offsetof(DsStepMailbox, compute_cycles)));
-            tot_ms = double(c_tot) / 1.35e6;
-            eth_ms = double(c_eth) / 1.35e6;
-            wait_ms = double(c_wait) / 1.35e6;
-            comp_ms = double(c_comp) / 1.35e6;
-
-            if (!do_lm_head) return 0u;
-
-            uint32_t best_tok = 0u;
-            float best_val = -1e30f;
-            for (size_t r = 0; r < 4; ++r) {
-                const uint32_t tid = sess.read_l1_u32(
-                    r, lead[r], DS_L1_STEP_MB_ADDR + uint32_t(offsetof(DsStepMailbox, argmax_token_id)));
-                const uint32_t lbits = sess.read_l1_u32(
-                    r, lead[r], DS_L1_STEP_MB_ADDR + uint32_t(offsetof(DsStepMailbox, argmax_logit)));
-                const float lv = ds_math::u2f(lbits);
-                if (lv > best_val) {
-                    best_val = lv;
-                    best_tok = tid;
-                }
-            }
-            return best_tok;
+        struct StepProfMs {
+            double tot = 0.0;
+            double comp = 0.0;
+            double hc = 0.0;
+            double attn = 0.0;
+            double attn_core = 0.0;
+            double router = 0.0;
+            double shared = 0.0;
+            double mxfp4 = 0.0;
+            double engram = 0.0;
+            double lmhead = 0.0;
+            double eth = 0.0;
+            double wait = 0.0;
         };
 
-        // Prefill prompt token-by-token (17 tokens), LM head on the last prompt token (pos=16)
-        std::printf("[ds-stage3b] Running 17-token prompt + up to 16 greedy decode tokens...\n");
-        uint32_t next_tok = 0u;
-        for (size_t p = 0u; p < prompt_ids.size(); ++p) {
-            double tot_ms = 0.0, eth_ms = 0.0, wait_ms = 0.0, comp_ms = 0.0;
-            const bool last = (p + 1u == prompt_ids.size());
-            next_tok = run_token_step(uint32_t(p), prompt_ids[p], last, tot_ms, eth_ms, wait_ms, comp_ms);
-            if (last) {
-                std::printf("  [prompt pos=%zu] next_tok=%u (%.2f ms: comp=%.2f eth=%.2f wait=%.2f)\n",
-                            p, next_tok, tot_ms, comp_ms, eth_ms, wait_ms);
-            }
-        }
+        uint32_t step_seq = 0u;
+        uint32_t rseq = 0u;
+        std::vector<uint16_t> x_in_bf16(4u * DS_DIM);
 
-        // Greedy decode up to 16 tokens
-        double sum_tot_ms = 0.0, sum_comp_ms = 0.0, sum_eth_ms = 0.0, sum_wait_ms = 0.0;
-        uint32_t n_timed = 0u;
-        for (uint32_t step = 0u; step < 16u; ++step) {
-            generated.push_back(next_tok);
-            if (next_tok == ds::DS_EOS_TOKEN_ID) {
-                break;
+        auto run_pass = [&](const char *tag) -> std::vector<uint32_t> {
+            std::vector<uint32_t> all_ids = prompt_ids;
+            std::vector<uint32_t> generated;
+            const auto stats_before = store.stats();
+
+            auto run_token_step = [&](uint32_t pos, uint32_t token_id, bool do_lm_head, StepProfMs &pm) -> uint32_t {
+                // 1. Stage Engram rows for layers 1 & 14
+                stage_engram_rows(sess, st, tables, plan, all_ids, pos);
+
+                // 2. Stage 4-stream token embedding [4, 5120] BF16 on Lead Core 0 of all 4 chips
+                const auto *row = reinterpret_cast<const uint16_t *>(emb->data) + size_t(token_id) * DS_DIM;
+                for (uint32_t s = 0u; s < 4u; ++s) {
+                    std::memcpy(x_in_bf16.data() + size_t(s) * DS_DIM, row, DS_DIM * sizeof(uint16_t));
+                }
+                for (size_t r = 0; r < 4; ++r) {
+                    sess.write_l1(r, lead[r], DS_L1_X_STREAMS_ADDR, x_in_bf16.data(),
+                                  x_in_bf16.size() * sizeof(uint16_t));
+                }
+
+                // 3. Launch autonomous 40-layer step
+                ++step_seq;
+                DsStepMailbox cmd{};
+                cmd.op = DS_OP_STEP_DECODE_40L;
+                cmd.m_rows = 1u;
+                cmd.start_pos = pos;
+                cmd.max_layers = DS_NUM_LAYERS;
+                cmd.flags = do_lm_head ? 1u : 0u;
+                for (size_t r = 0; r < 4; ++r) {
+                    sess.write_l1(r, lead[r], DS_L1_STEP_MB_ADDR + 8u,
+                                  reinterpret_cast<const uint8_t *>(&cmd) + 8u, 56u);
+                    sess.write_l1_u32(r, lead[r], DS_L1_STEP_MB_ADDR, step_seq);
+                }
+
+                // 4. Service 40 live router_seq -> slots_ready_seq handshakes
+                for (uint32_t l = 0u; l < DS_NUM_LAYERS; ++l) {
+                    ++rseq;
+                    if (!wait_router_seq(sess, lead, rseq, 10000)) {
+                        throw std::runtime_error("Timeout waiting for router_seq at pos=" + std::to_string(pos) +
+                                                 " layer=" + std::to_string(l));
+                    }
+                    uint16_t ids6[DS_TOP_K]{};
+                    sess.read_l1(0u, lead[0],
+                                 DS_L1_STEP_MB_ADDR + uint32_t(offsetof(DsStepMailbox, unique_expert_ids)),
+                                 ids6, DS_TOP_K * sizeof(uint16_t));
+                    uint32_t slots[DS_TOP_K]{};
+                    if (!store.require(uint16_t(l), ids6, DS_TOP_K, slots, &err)) {
+                        throw std::runtime_error("store.require failed at layer " + std::to_string(l) + ": " + err);
+                    }
+                    uint32_t slot_addrs[DS_TOP_K]{};
+                    for (uint32_t k = 0u; k < DS_TOP_K; ++k) {
+                        slot_addrs[k] = uint32_t(store.slot_dram_address(slots[k]));
+                    }
+                    for (size_t r = 0; r < 4; ++r) {
+                        sess.write_l1(r, lead[r],
+                                      DS_L1_STEP_MB_ADDR + uint32_t(offsetof(DsStepMailbox, slot_addrs)),
+                                      slot_addrs, DS_TOP_K * sizeof(uint32_t));
+                        sess.write_l1_u32(r, lead[r],
+                                          DS_L1_STEP_MB_ADDR + uint32_t(offsetof(DsStepMailbox, missing_mask)), 0u);
+                        sess.write_l1_u32(r, lead[r],
+                                          DS_L1_STEP_MB_ADDR + uint32_t(offsetof(DsStepMailbox, slots_ready_seq)),
+                                          rseq);
+                    }
+                    store.release(uint16_t(l), ids6, DS_TOP_K);
+                }
+
+                if (!wait_done(sess, lead, step_seq, 15000)) {
+                    throw std::runtime_error("Timeout waiting for DS_OP_STEP_DECODE_40L at pos=" +
+                                             std::to_string(pos));
+                }
+
+                DsProfCounters prof{};
+                sess.read_l1(0u, lead[0], DS_L1_PROF_ADDR, &prof, sizeof(prof));
+                constexpr double kCycPerMs = 1.35e6;
+                pm.tot = double(prof.total_cycles) / kCycPerMs;
+                pm.hc = double(prof.hc_cycles) / kCycPerMs;
+                pm.attn = double(prof.attn_cycles) / kCycPerMs;
+                pm.attn_core = double(prof.attn_core_cycles) / kCycPerMs;
+                pm.router = double(prof.router_cycles) / kCycPerMs;
+                pm.shared = double(prof.shared_cycles) / kCycPerMs;
+                pm.mxfp4 = double(prof.mxfp4_cycles) / kCycPerMs;
+                pm.engram = double(prof.engram_cycles) / kCycPerMs;
+                pm.lmhead = double(prof.lmhead_cycles) / kCycPerMs;
+                pm.eth = double(prof.eth_cycles) / kCycPerMs;
+                pm.wait = double(prof.wait_cycles) / kCycPerMs;
+                pm.comp = (pm.tot > pm.eth + pm.wait) ? (pm.tot - pm.eth - pm.wait) : 0.0;
+
+                if (!do_lm_head) return 0u;
+
+                uint32_t best_tok = 0u;
+                float best_val = -1e30f;
+                for (size_t r = 0; r < 4; ++r) {
+                    const uint32_t tid = sess.read_l1_u32(
+                        r, lead[r], DS_L1_STEP_MB_ADDR + uint32_t(offsetof(DsStepMailbox, argmax_token_id)));
+                    const uint32_t lbits = sess.read_l1_u32(
+                        r, lead[r], DS_L1_STEP_MB_ADDR + uint32_t(offsetof(DsStepMailbox, argmax_logit)));
+                    const float lv = ds_math::u2f(lbits);
+                    if (lv > best_val) {
+                        best_val = lv;
+                        best_tok = tid;
+                    }
+                }
+                return best_tok;
+            };
+
+            std::printf("\n[ds-stage4a:%s] Running 17-token prompt + greedy decode...\n", tag);
+            uint32_t next_tok = 0u;
+            for (size_t p = 0u; p < prompt_ids.size(); ++p) {
+                StepProfMs pm{};
+                const bool last = (p + 1u == prompt_ids.size());
+                next_tok = run_token_step(uint32_t(p), prompt_ids[p], last, pm);
+                if (last) {
+                    std::printf(
+                        "  [%s prompt pos=%zu] next_tok=%u | %.2f ms (comp=%.2f eth=%.2f wait=%.2f) | "
+                        "hc=%.2f attn=%.2f(core=%.2f) rtr=%.2f sh=%.2f mx=%.2f eng=%.2f lm=%.2f\n",
+                        tag, p, next_tok, pm.tot, pm.comp, pm.eth, pm.wait,
+                        pm.hc, pm.attn, pm.attn_core, pm.router, pm.shared, pm.mxfp4, pm.engram, pm.lmhead);
+                }
             }
-            const uint32_t pos = uint32_t(all_ids.size());
-            all_ids.push_back(next_tok);
-            double tot_ms = 0.0, eth_ms = 0.0, wait_ms = 0.0, comp_ms = 0.0;
-            next_tok = run_token_step(pos, next_tok, true, tot_ms, eth_ms, wait_ms, comp_ms);
-            std::printf("  [gen %u pos=%u] tok=%u (%.2f ms [%.2f tok/s]: comp=%.2f eth=%.2f wait=%.2f)\n",
-                        step + 1u, pos, next_tok, tot_ms, 1000.0 / tot_ms, comp_ms, eth_ms, wait_ms);
-            sum_tot_ms += tot_ms;
-            sum_comp_ms += comp_ms;
-            sum_eth_ms += eth_ms;
-            sum_wait_ms += wait_ms;
-            ++n_timed;
-        }
+
+            StepProfMs sum{};
+            uint32_t n_timed = 0u;
+            for (uint32_t step = 0u; step < 16u; ++step) {
+                generated.push_back(next_tok);
+                if (next_tok == ds::DS_EOS_TOKEN_ID) {
+                    break;
+                }
+                const uint32_t pos = uint32_t(all_ids.size());
+                all_ids.push_back(next_tok);
+                StepProfMs pm{};
+                next_tok = run_token_step(pos, next_tok, true, pm);
+                std::printf(
+                    "  [%s gen %u pos=%u] tok=%u | %.2f ms [%.2f tok/s] (comp=%.2f eth=%.2f wait=%.2f) | "
+                    "hc=%.2f attn=%.2f(core=%.2f) rtr=%.2f sh=%.2f mx=%.2f eng=%.2f lm=%.2f\n",
+                    tag, step + 1u, pos, next_tok, pm.tot, 1000.0 / pm.tot, pm.comp, pm.eth, pm.wait,
+                    pm.hc, pm.attn, pm.attn_core, pm.router, pm.shared, pm.mxfp4, pm.engram, pm.lmhead);
+                sum.tot += pm.tot;
+                sum.comp += pm.comp;
+                sum.hc += pm.hc;
+                sum.attn += pm.attn;
+                sum.attn_core += pm.attn_core;
+                sum.router += pm.router;
+                sum.shared += pm.shared;
+                sum.mxfp4 += pm.mxfp4;
+                sum.engram += pm.engram;
+                sum.lmhead += pm.lmhead;
+                sum.eth += pm.eth;
+                sum.wait += pm.wait;
+                ++n_timed;
+            }
+
+            const auto stats_after = store.stats();
+            const uint64_t dhits = stats_after.hits - stats_before.hits;
+            const uint64_t dmiss = stats_after.misses - stats_before.misses;
+            const double hit_pct = (dhits + dmiss > 0u) ? (100.0 * double(dhits) / double(dhits + dmiss)) : 100.0;
+            std::printf("[%s] Expert cache: hits=%llu misses=%llu (%.1f%% hit rate)\n", tag,
+                        static_cast<unsigned long long>(dhits), static_cast<unsigned long long>(dmiss), hit_pct);
+            if (n_timed > 0u) {
+                const double inv_n = 1.0 / double(n_timed);
+                std::printf(
+                    "[%s] Decode avg (%u steps): %.2f ms/tok (%.2f tok/s) | comp=%.2f ms (%.2f tok/s) | "
+                    "hc=%.2f attn=%.2f(core=%.2f) router=%.2f shared=%.2f mxfp4=%.2f engram=%.2f lmhead=%.2f "
+                    "eth=%.2f wait=%.2f\n",
+                    tag, n_timed, sum.tot * inv_n, 1000.0 / (sum.tot * inv_n),
+                    sum.comp * inv_n, 1000.0 / (sum.comp * inv_n),
+                    sum.hc * inv_n, sum.attn * inv_n, sum.attn_core * inv_n,
+                    sum.router * inv_n, sum.shared * inv_n, sum.mxfp4 * inv_n,
+                    sum.engram * inv_n, sum.lmhead * inv_n, sum.eth * inv_n, sum.wait * inv_n);
+            }
+            return generated;
+        };
+
+        const std::vector<uint32_t> gen_pass1 = run_pass("pass1-preloaded");
+        const std::vector<uint32_t> gen_pass2 = run_pass("pass2-warm");
 
         // Clean shutdown
         ++step_seq;
@@ -567,29 +643,21 @@ int main() {
         sess.stop_erisc1();
         sess.close();
 
-        std::printf("\nGenerated IDs (%zu):", generated.size());
-        for (uint32_t id : generated) std::printf(" %u", id);
-        std::printf("\nExpected  IDs (%zu):", expected_out.size());
+        std::printf("\nPass1 IDs (%zu):", gen_pass1.size());
+        for (uint32_t id : gen_pass1) std::printf(" %u", id);
+        std::printf("\nPass2 IDs (%zu):", gen_pass2.size());
+        for (uint32_t id : gen_pass2) std::printf(" %u", id);
+        std::printf("\nExpected  (%zu):", expected_out.size());
         for (uint32_t id : expected_out) std::printf(" %u", id);
-        std::printf("\nGenerated text: %s\n", tables.decode_tokens(generated).c_str());
-        std::printf("Expert store: hits=%llu misses=%llu evictions=%llu uploads=%llu\n",
-                    static_cast<unsigned long long>(store.stats().hits),
-                    static_cast<unsigned long long>(store.stats().misses),
-                    static_cast<unsigned long long>(store.stats().evictions),
-                    static_cast<unsigned long long>(store.stats().uploads));
-        if (n_timed > 0u) {
-            const double avg_tot = sum_tot_ms / double(n_timed);
-            const double avg_comp = sum_comp_ms / double(n_timed);
-            const double avg_eth = sum_eth_ms / double(n_timed);
-            const double avg_wait = sum_wait_ms / double(n_timed);
-            std::printf("Decode avg (%u steps): %.2f ms/tok (%.2f tok/s) | comp=%.2f ms (%.2f tok/s) eth=%.2f ms wait=%.2f ms\n",
-                        n_timed, avg_tot, 1000.0 / avg_tot, avg_comp, 1000.0 / avg_comp, avg_eth, avg_wait);
-        }
+        std::printf("\nGenerated text: %s\n", tables.decode_tokens(gen_pass2).c_str());
 
-        if (generated != expected_out) {
-            throw std::runtime_error("Generated tokens did not match france.pt exact greedy reference!");
+        if (gen_pass1 != expected_out) {
+            throw std::runtime_error("Pass 1 generated tokens did not match france.pt exact greedy reference!");
         }
-        std::printf("ALL DS-STAGE3B 40-LAYER FULL-MODEL 4-CHIP SILICON TESTS PASSED (8/8 EXACT TOKEN PARITY!)\n");
+        if (gen_pass2 != expected_out) {
+            throw std::runtime_error("Pass 2 generated tokens did not match france.pt exact greedy reference!");
+        }
+        std::printf("ALL DS-STAGE4A 40-LAYER FULL-MODEL 4-CHIP SILICON TESTS PASSED (8/8 EXACT TOKEN PARITY x2!)\n");
         return 0;
     } catch (const std::exception &e) {
         std::fprintf(stderr, "FAIL: %s\n", e.what());

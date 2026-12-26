@@ -406,6 +406,23 @@ struct alignas(64) DsBfp8MvmulDesc {
 };
 static_assert(sizeof(DsBfp8MvmulDesc) <= 256u, "DsBfp8MvmulDesc exceeds 256 B");
 
+// Per-component 64-bit cycle counters written by Lead Core 0 at DS_L1_PROF_ADDR (256 B).
+struct alignas(64) DsProfCounters {
+    uint64_t hc_cycles;        // Sinkhorn hc_attn + hc_ffn + apply_hc_post (all layers)
+    uint64_t attn_cycles;      // MLA attention total (excl. ERISC1 eth_cycles)
+    uint64_t attn_core_cycles; // Sub-breakdown: 64-core MLA QK/PV + merge kernel
+    uint64_t router_cycles;    // Router BFP8 MVMUL + top-6 selection + router_seq
+    uint64_t shared_cycles;    // Shared expert w1/w3/SwiGLU/w2 (overlapped with host DMA)
+    uint64_t mxfp4_cycles;     // Fused 6-expert MXFP4 SwiGLU (excl. ERISC1 eth_cycles)
+    uint64_t engram_cycles;    // Engram L1 + L14
+    uint64_t lmhead_cycles;    // Final collapse + RMSNorm + LM Head + argmax
+    uint64_t eth_cycles;       // ERISC1 4-chip All-Reduce total (attn + moe)
+    uint64_t wait_cycles;      // Host slots_ready_seq wait
+    uint64_t total_cycles;     // Full step wall clock
+    uint64_t _pad[5];
+};
+static_assert(sizeof(DsProfCounters) <= 256u, "DsProfCounters exceeds 256 B");
+
 // ============================================================================
 // Exact Zero-fdiv / Zero-fsqrt FP32 Device Math Primitives
 // (Bit-identical on RISC-V firmware and x86_64 host)
