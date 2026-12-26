@@ -732,6 +732,7 @@ static inline void noc_drain_all() {
     ten_cfg(73u, 0x03u);
     ten_cfg(86u, (16u << 16) | 16u);
     ten_cfg(112u, (((m_rows <= 1u) ? 64u : 512u) << 16) | 0x10u | bf16);
+    ten_cfg(113u, 0x08u);
     ten_cfg(120u, bf16);
     ten_cfg(121u, 0x03u);
     (void)PHYS_RD32(TENSIX_CFG_BASE + 121u * 4u);

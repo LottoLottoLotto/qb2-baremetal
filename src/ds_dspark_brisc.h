@@ -20,7 +20,7 @@ constexpr uint32_t kDspScrHNorm    = 0x030000u; // ch = b (0..4): 10,240 B (5120
 constexpr uint32_t kDspScrQAll     = 0x040000u; // ch = (b*16+h)&7, off = ((b*16+h)>>3)*2048 B
 constexpr uint32_t kDspScrOAll     = 0x050000u; // ch = b (0..4): 16,384 B (16 x 512 BF16)
 constexpr uint32_t kDspScrRemAcc   = 0x060000u; // ch = b (0..4): 20,480 B (5120 FP32)
-constexpr uint32_t kDspXUntiledL1  = DS_L1_X_ACT_ADDR + 0x14000u; // 80 KiB untiled [5, 5120] BF16 staging
+constexpr uint32_t kDspXUntiledL1  = DS_L1_Y_ADDR + 0x40000u; // 80 KiB untiled [5, 5120] BF16 staging (disjoint from X_ACT/NORM/ATTN_META!)
 
 [[gnu::noinline, gnu::optimize("Os")]] static void dspark_tile_x_to_l1(const uint16_t *src_rm, uint32_t m_rows,
                                                                         uint32_t k_in, uint32_t dst_l1) {

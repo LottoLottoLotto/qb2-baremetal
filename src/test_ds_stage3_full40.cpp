@@ -322,6 +322,11 @@ int main() {
         if (sess.num_chips() != 4u) {
             throw std::runtime_error("Expected 4 chips on QB2");
         }
+        std::printf("[ds-stage3-full40] AICLK before DVFS: [%u, %u, %u, %u] MHz\n",
+                    sess.live_aiclk_mhz(0u), sess.live_aiclk_mhz(1u), sess.live_aiclk_mhz(2u), sess.live_aiclk_mhz(3u));
+        sess.apply_dvfs(1350u, true);
+        std::printf("[ds-stage3-full40] AICLK after  DVFS: [%u, %u, %u, %u] MHz\n",
+                    sess.live_aiclk_mhz(0u), sess.live_aiclk_mhz(1u), sess.live_aiclk_mhz(2u), sess.live_aiclk_mhz(3u));
 
         uint32_t lead[4]{};
         std::vector<std::vector<uint32_t>> core_coords(4);

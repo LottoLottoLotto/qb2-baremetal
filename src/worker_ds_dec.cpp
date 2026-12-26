@@ -681,6 +681,8 @@ static void run_bfp8_mvmul_trisc1() {
     const uint32_t rep_len = n_ph * 4u;
     const uint32_t lim = row1 ? 4u : 8u;
 
+    tensix_instruction(TT_OP_SETC16(14u, row1 ? 0x0110u : 0x0810u));
+    TTI_SETC16(30u, 0x0000u);
     TTI_SETRWC(0u, 0u, 0u, 0u, 0u, 15u);
     for (uint32_t h = 0u; h < 2u; ++h) {
         const uint32_t db = h ? 64u : 0u;
@@ -699,7 +701,6 @@ static void run_bfp8_mvmul_trisc1() {
     while (m.sem_init_done != m.go) {
         FENCE();
     }
-    tensix_instruction(TT_OP_SETC16(14u, row1 ? 0x0110u : 0x0810u));
 
     uint32_t half = 0u;
     for (uint32_t pass = 0u; pass < total; ++pass) {
