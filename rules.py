@@ -335,12 +335,46 @@ def rules(ctx):
                        '_out/collectives-test.stamp', '_out/host-dispatch-test.stamp', '_out/serve-test.stamp'])
 
     # --- DEEPSEEK_V41_STORE ---
+    add_fw_bin_inc(
+        'brisc_ds_dec',
+        ['src/brisc_entry.S', 'src/brisc_ds_dec.cpp', 'src/brisc_nc_dec.ld'],
+        [sfpi_gxx, *sfpi_opts, '-Isrc', '-MMD', '-MF', '_out/brisc_ds_dec.d', '-nostdlib',
+         '-Wl,-T,src/brisc_nc_dec.ld', '-Wl,--no-warn-rwx-segments',
+         '-o', '_out/brisc_ds_dec.elf', 'src/brisc_entry.S', 'src/brisc_ds_dec.cpp'],
+    )
+    ds_fw_incs = ['_out/brisc_ds_dec.inc']
+    for role, risc_id, base_addr, limit_addr, stack_top in (
+        ('ncrisc', 1, '0x157000', '0x15C000', '0xFFB02000'),
+        ('trisc0', 2, '0x15C000', '0x163000', '0xFFB01000'),
+        ('trisc1', 3, '0x163000', '0x170000', '0xFFB01000'),
+        ('trisc2', 4, '0x170000', '0x177000', '0xFFB01000'),
+    ):
+        w_name = f'worker_ds_dec_{role}'
+        ds_fw_incs.append(f'_out/{w_name}.inc')
+        add_fw_bin_inc(
+            w_name,
+            ['src/worker_5r_entry.S', 'src/worker_ds_dec.cpp', 'src/worker_5r_dec.ld'],
+            [sfpi_gxx, *sfpi_opts, '-Isrc', f'-DDS_WORKER_RISC={risc_id}',
+             f'-DWORKER_5R_STACK_TOP={stack_top}', '-MMD', '-MF', f'_out/{w_name}.d',
+             '-nostdlib', '-Wl,-T,src/worker_5r_dec.ld', f'-Wl,--defsym=WORKER_5R_BASE={base_addr}',
+             f'-Wl,--defsym=WORKER_5R_LIMIT={limit_addr}',
+             '-Wl,--no-warn-rwx-segments', '-o', f'_out/{w_name}.elf',
+             'src/worker_5r_entry.S', 'src/worker_ds_dec.cpp'],
+        )
     for ds_file in ('ds_safetensors.cpp', 'ds_expert_store.cpp', 'test_ds_store.cpp'):
         ds_obj = f'_out/{ds_file.replace(".cpp", ".o")}'
         ctx.rule(ds_obj, f'src/{ds_file}',
                  cmd=['g++', *compile_opts, '-MMD', '-c', f'src/{ds_file}', '-o', ds_obj],
                  depfile=ds_obj.replace('.o', '.d'))
+    ctx.rule('_out/test_ds_dec_stage1.o', ['src/test_ds_dec_stage1.cpp', *ds_fw_incs],
+             cmd=['g++', *compile_opts, '-MMD', '-c', 'src/test_ds_dec_stage1.cpp', '-o', '_out/test_ds_dec_stage1.o'],
+             depfile='_out/test_ds_dec_stage1.d')
     ds_store_test_objs = ['_out/test_ds_store.o', '_out/ds_safetensors.o', '_out/ds_expert_store.o', '_out/yyjson.o']
     ctx.rule('_out/test-ds-store', ds_store_test_objs,
              cmd=['g++', *compile_opts, *ds_store_test_objs, '-o', '_out/test-ds-store', '-lpthread'])
+    ds_stage1_objs = ['_out/test_ds_dec_stage1.o', '_out/tt_backend.o', '_out/tensor.o', '_out/requant.o',
+                      '_out/unicode.o', '_out/tt_matvec_v3.o', '_out/tt_matvec_v4.o',
+                      '_out/ds_safetensors.o', '_out/ds_expert_store.o', '_out/yyjson.o', '_out/json.o']
+    ctx.rule('_out/test-ds-dec-stage1', ds_stage1_objs,
+             cmd=['g++', *compile_opts, *ds_stage1_objs, '-o', '_out/test-ds-dec-stage1', '-ldl', '-lpthread'])
     # --- /DEEPSEEK_V41_STORE ---
