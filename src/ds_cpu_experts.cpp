@@ -80,6 +80,9 @@ struct alignas(64) WorkerScratch {
     alignas(64) float buf[kMaxRows * kP2Chunk]{}; // P1: h_tmp[kMaxRows][kP1Chunk], P2: acc[kMaxRows][kP2Chunk]
     const uint16_t *ptrs[kMaxRows]{};             // P1: xs[kMaxRows], P2: hs[kMaxRows]
     alignas(64) float tmp4[4][kMaxRows]{};        // P1: g0,g1,u0,u1; P2: y0,y1,y2,y3
+    alignas(64) uint16_t w1_dec[kWidth]{};        // Stage-12B: L1D-resident decoded BF16 w1 row (10 KiB)
+    alignas(64) uint16_t w3_dec[kWidth]{};        // Stage-12B: L1D-resident decoded BF16 w3 row (10 KiB)
+    alignas(64) uint16_t w2_dec[4][kInner]{};     // Stage-12B: L1D-resident decoded BF16 w2[o..o+3] (18 KiB)
 };
 
 inline __m512i load_mxfp4_32(const uint8_t *nib16, uint8_t scale) noexcept {
@@ -92,6 +95,104 @@ inline __m512i load_mxfp4_32(const uint8_t *nib16, uint8_t scale) noexcept {
 
 inline __m512 dpbf16_acc(__m512 acc, __m512i a, __m512i b) noexcept {
     return _mm512_dpbf16_ps(acc, reinterpret_cast<__m512bh>(a), reinterpret_cast<__m512bh>(b));
+}
+
+// Stage-12B: Decode one MXFP4 weight row ONCE into 64B-aligned L1D BF16 scratch for wide-N reuse (nr > 8).
+template <uint32_t KBlocks>
+inline void decode_mxfp4_row(const uint8_t *nib, const uint8_t *sc, uint16_t *dst) noexcept {
+    for (uint32_t k = 0u; k < KBlocks; ++k) {
+        if ((k & 3u) == 0u && k + 8u < KBlocks) {
+            _mm_prefetch(reinterpret_cast<const char *>(nib + (k + 8u) * 16u), _MM_HINT_NTA);
+        }
+        _mm512_store_si512(dst + k * 32u, load_mxfp4_32(nib + k * 16u, sc[k]));
+    }
+}
+
+// Stage-12B: Pure BF16 1-output-row x (w1 + w3) dot product over L1D-resident decoded weights (N = 1..8).
+template <uint32_t N, uint32_t KBlocks>
+inline void dot_p1_1row_bf16_n(const uint16_t *w1_bf16, const uint16_t *w3_bf16,
+                               const uint16_t *const *xs, float *g_out, float *u_out) noexcept {
+    __m512 ag[N], au[N];
+    for (uint32_t n = 0u; n < N; ++n) {
+        ag[n] = _mm512_setzero_ps();
+        au[n] = _mm512_setzero_ps();
+    }
+    for (uint32_t k = 0u; k < KBlocks; ++k) {
+        const __m512i wg = _mm512_load_si512(w1_bf16 + k * 32u);
+        const __m512i wu = _mm512_load_si512(w3_bf16 + k * 32u);
+        for (uint32_t n = 0u; n < N; ++n) {
+            const __m512i xv = _mm512_loadu_si512(xs[n] + k * 32u);
+            ag[n] = dpbf16_acc(ag[n], wg, xv);
+            au[n] = dpbf16_acc(au[n], wu, xv);
+        }
+    }
+    for (uint32_t n = 0u; n < N; ++n) {
+        g_out[n] = _mm512_reduce_add_ps(ag[n]);
+        u_out[n] = _mm512_reduce_add_ps(au[n]);
+    }
+}
+
+template <uint32_t KBlocks>
+inline void dot_p1_1row_bf16_dispatch(const uint16_t *w1_bf16, const uint16_t *w3_bf16,
+                                      const uint16_t *const *xs, uint32_t n_rows,
+                                      float *g_out, float *u_out) noexcept {
+    switch (n_rows) {
+        case 1u: dot_p1_1row_bf16_n<1u, KBlocks>(w1_bf16, w3_bf16, xs, g_out, u_out); break;
+        case 2u: dot_p1_1row_bf16_n<2u, KBlocks>(w1_bf16, w3_bf16, xs, g_out, u_out); break;
+        case 3u: dot_p1_1row_bf16_n<3u, KBlocks>(w1_bf16, w3_bf16, xs, g_out, u_out); break;
+        case 4u: dot_p1_1row_bf16_n<4u, KBlocks>(w1_bf16, w3_bf16, xs, g_out, u_out); break;
+        case 5u: dot_p1_1row_bf16_n<5u, KBlocks>(w1_bf16, w3_bf16, xs, g_out, u_out); break;
+        case 6u: dot_p1_1row_bf16_n<6u, KBlocks>(w1_bf16, w3_bf16, xs, g_out, u_out); break;
+        case 7u: dot_p1_1row_bf16_n<7u, KBlocks>(w1_bf16, w3_bf16, xs, g_out, u_out); break;
+        default: dot_p1_1row_bf16_n<8u, KBlocks>(w1_bf16, w3_bf16, xs, g_out, u_out); break;
+    }
+}
+
+// Stage-12B: Pure BF16 4-output-row dot product over L1D-resident decoded w2 weights (N = 1..4, <=16 ZMMs).
+template <uint32_t N, uint32_t KBlocks>
+inline void dot_row4_bf16_n(const uint16_t *w0_bf16, const uint16_t *w1_bf16,
+                            const uint16_t *w2_bf16, const uint16_t *w3_bf16,
+                            const uint16_t *const *xs, float *out0, float *out1,
+                            float *out2, float *out3) noexcept {
+    __m512 a0[N], a1[N], a2[N], a3[N];
+    for (uint32_t n = 0u; n < N; ++n) {
+        a0[n] = _mm512_setzero_ps();
+        a1[n] = _mm512_setzero_ps();
+        a2[n] = _mm512_setzero_ps();
+        a3[n] = _mm512_setzero_ps();
+    }
+    for (uint32_t k = 0u; k < KBlocks; ++k) {
+        const __m512i w0 = _mm512_load_si512(w0_bf16 + k * 32u);
+        const __m512i w1 = _mm512_load_si512(w1_bf16 + k * 32u);
+        const __m512i w2 = _mm512_load_si512(w2_bf16 + k * 32u);
+        const __m512i w3 = _mm512_load_si512(w3_bf16 + k * 32u);
+        for (uint32_t n = 0u; n < N; ++n) {
+            const __m512i xv = _mm512_loadu_si512(xs[n] + k * 32u);
+            a0[n] = dpbf16_acc(a0[n], w0, xv);
+            a1[n] = dpbf16_acc(a1[n], w1, xv);
+            a2[n] = dpbf16_acc(a2[n], w2, xv);
+            a3[n] = dpbf16_acc(a3[n], w3, xv);
+        }
+    }
+    for (uint32_t n = 0u; n < N; ++n) {
+        out0[n] = _mm512_reduce_add_ps(a0[n]);
+        out1[n] = _mm512_reduce_add_ps(a1[n]);
+        out2[n] = _mm512_reduce_add_ps(a2[n]);
+        out3[n] = _mm512_reduce_add_ps(a3[n]);
+    }
+}
+
+template <uint32_t KBlocks>
+inline void dot_row4_bf16_dispatch(const uint16_t *w0_bf16, const uint16_t *w1_bf16,
+                                   const uint16_t *w2_bf16, const uint16_t *w3_bf16,
+                                   const uint16_t *const *xs, uint32_t n_rows, float *out0,
+                                   float *out1, float *out2, float *out3) noexcept {
+    switch (n_rows) {
+        case 1u: dot_row4_bf16_n<1u, KBlocks>(w0_bf16, w1_bf16, w2_bf16, w3_bf16, xs, out0, out1, out2, out3); break;
+        case 2u: dot_row4_bf16_n<2u, KBlocks>(w0_bf16, w1_bf16, w2_bf16, w3_bf16, xs, out0, out1, out2, out3); break;
+        case 3u: dot_row4_bf16_n<3u, KBlocks>(w0_bf16, w1_bf16, w2_bf16, w3_bf16, xs, out0, out1, out2, out3); break;
+        default: dot_row4_bf16_n<4u, KBlocks>(w0_bf16, w1_bf16, w2_bf16, w3_bf16, xs, out0, out1, out2, out3); break;
+    }
 }
 
 // Fused 2-output-row x (w1 + w3) = 4 weight rows per xs[n] load!
@@ -343,33 +444,42 @@ void run_p1_chunk(const JobState &job, uint32_t chunk_global, WorkerScratch &sc)
     float *g1 = sc.tmp4[1];
     float *u0 = sc.tmp4[2];
     float *u1 = sc.tmp4[3];
-    for (uint32_t j = 0u; j < kP1Chunk; j += 2u) {
-        const uint32_t o = o0 + j;
-        if (nr <= 8u) {
+    if (nr <= 8u) {
+        for (uint32_t j = 0u; j < kP1Chunk; j += 2u) {
+            const uint32_t o = o0 + j;
             dot_p1_2rows_dispatch<kWidthSc>(
                 task.ptrs.w1_nib + size_t(o) * kWidthNib, task.ptrs.w1_sc + size_t(o) * kWidthSc,
                 task.ptrs.w1_nib + size_t(o + 1u) * kWidthNib, task.ptrs.w1_sc + size_t(o + 1u) * kWidthSc,
                 task.ptrs.w3_nib + size_t(o) * kWidthNib, task.ptrs.w3_sc + size_t(o) * kWidthSc,
                 task.ptrs.w3_nib + size_t(o + 1u) * kWidthNib, task.ptrs.w3_sc + size_t(o + 1u) * kWidthSc,
                 xs, nr, g0, g1, u0, u1);
-        } else {
-            for (uint32_t r_base = 0u; r_base < nr; r_base += 8u) {
-                const uint32_t sub_nr = std::min(8u, nr - r_base);
-                dot_p1_2rows_dispatch<kWidthSc>(
-                    task.ptrs.w1_nib + size_t(o) * kWidthNib, task.ptrs.w1_sc + size_t(o) * kWidthSc,
-                    task.ptrs.w1_nib + size_t(o + 1u) * kWidthNib, task.ptrs.w1_sc + size_t(o + 1u) * kWidthSc,
-                    task.ptrs.w3_nib + size_t(o) * kWidthNib, task.ptrs.w3_sc + size_t(o) * kWidthSc,
-                    task.ptrs.w3_nib + size_t(o + 1u) * kWidthNib, task.ptrs.w3_sc + size_t(o + 1u) * kWidthSc,
-                    xs + r_base, sub_nr, g0 + r_base, g1 + r_base, u0 + r_base, u1 + r_base);
+            for (uint32_t n = 0u; n < nr; ++n) {
+                const float gv0 = std::min(g0[n], DS_SWIGLU_LIMIT);
+                const float uv0 = std::clamp(u0[n], -DS_SWIGLU_LIMIT, DS_SWIGLU_LIMIT);
+                h_tmp[size_t(n) * kP1Chunk + j] = f32_silu(gv0) * uv0 * task.row_w[n];
+                const float gv1 = std::min(g1[n], DS_SWIGLU_LIMIT);
+                const float uv1 = std::clamp(u1[n], -DS_SWIGLU_LIMIT, DS_SWIGLU_LIMIT);
+                h_tmp[size_t(n) * kP1Chunk + j + 1u] = f32_silu(gv1) * uv1 * task.row_w[n];
             }
         }
-        for (uint32_t n = 0u; n < nr; ++n) {
-            const float gv0 = std::min(g0[n], DS_SWIGLU_LIMIT);
-            const float uv0 = std::clamp(u0[n], -DS_SWIGLU_LIMIT, DS_SWIGLU_LIMIT);
-            h_tmp[size_t(n) * kP1Chunk + j] = f32_silu(gv0) * uv0 * task.row_w[n];
-            const float gv1 = std::min(g1[n], DS_SWIGLU_LIMIT);
-            const float uv1 = std::clamp(u1[n], -DS_SWIGLU_LIMIT, DS_SWIGLU_LIMIT);
-            h_tmp[size_t(n) * kP1Chunk + j + 1u] = f32_silu(gv1) * uv1 * task.row_w[n];
+    } else {
+        // Stage-12B: Decode w1[o] + w3[o] (20 KiB total, 100% L1D-resident) ONCE, then stream all nr rows!
+        for (uint32_t j = 0u; j < kP1Chunk; ++j) {
+            const uint32_t o = o0 + j;
+            decode_mxfp4_row<kWidthSc>(task.ptrs.w1_nib + size_t(o) * kWidthNib,
+                                       task.ptrs.w1_sc + size_t(o) * kWidthSc, sc.w1_dec);
+            decode_mxfp4_row<kWidthSc>(task.ptrs.w3_nib + size_t(o) * kWidthNib,
+                                       task.ptrs.w3_sc + size_t(o) * kWidthSc, sc.w3_dec);
+            for (uint32_t r_base = 0u; r_base < nr; r_base += 8u) {
+                const uint32_t sub_nr = std::min(8u, nr - r_base);
+                dot_p1_1row_bf16_dispatch<kWidthSc>(sc.w1_dec, sc.w3_dec, xs + r_base, sub_nr,
+                                                    g0 + r_base, u0 + r_base);
+            }
+            for (uint32_t n = 0u; n < nr; ++n) {
+                const float gv = std::min(g0[n], DS_SWIGLU_LIMIT);
+                const float uv = std::clamp(u0[n], -DS_SWIGLU_LIMIT, DS_SWIGLU_LIMIT);
+                h_tmp[size_t(n) * kP1Chunk + j] = f32_silu(gv) * uv * task.row_w[n];
+            }
         }
     }
 
@@ -407,12 +517,16 @@ void run_p2_chunk(const JobState &job, uint32_t chunk_idx, WorkerScratch &sc) no
                                             task.ptrs.w2_sc + size_t(o) * kInnerSc, kInnerNib, kInnerSc, hs, nr,
                                             y0, y1, y2, y3);
             } else {
-                for (uint32_t r_base = 0u; r_base < nr; r_base += 8u) {
-                    const uint32_t sub_nr = std::min(8u, nr - r_base);
-                    dot_row4_dispatch<kInnerSc>(task.ptrs.w2_nib + size_t(o) * kInnerNib,
-                                                task.ptrs.w2_sc + size_t(o) * kInnerSc, kInnerNib, kInnerSc,
-                                                hs + r_base, sub_nr, y0 + r_base, y1 + r_base, y2 + r_base,
-                                                y3 + r_base);
+                // Stage-12B: Decode w2[o..o+3] (18 KiB total, 100% L1D-resident) ONCE, then stream all nr rows!
+                for (uint32_t r4 = 0u; r4 < 4u; ++r4) {
+                    decode_mxfp4_row<kInnerSc>(task.ptrs.w2_nib + size_t(o + r4) * kInnerNib,
+                                               task.ptrs.w2_sc + size_t(o + r4) * kInnerSc, sc.w2_dec[r4]);
+                }
+                for (uint32_t r_base = 0u; r_base < nr; r_base += 4u) {
+                    const uint32_t sub_nr = std::min(4u, nr - r_base);
+                    dot_row4_bf16_dispatch<kInnerSc>(sc.w2_dec[0], sc.w2_dec[1], sc.w2_dec[2], sc.w2_dec[3],
+                                                     hs + r_base, sub_nr, y0 + r_base, y1 + r_base, y2 + r_base,
+                                                     y3 + r_base);
                 }
             }
             for (uint32_t n = 0u; n < nr; ++n) {
