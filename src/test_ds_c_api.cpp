@@ -225,19 +225,93 @@ void test_sim_lifecycle(const char *sim_path) {
                 pf_tps, n_acc, dec_tps);
 }
 
+void test_silicon_kv_cache() {
+    std::printf("[test-ds-c-api] Running 4-chip silicon Host-RAM KV Prefix Cache + Warm Boot test...\n");
+    ds_engine_config_t cfg{};
+    cfg.checkpoint_dir = "/home/ttuser/work/models/DeepSeek-V4.1-Flash-1214";
+    cfg.packed_experts_path = "/home/ttuser/work/scratch/deepseek_packed/experts.bin";
+    cfg.num_chips = 4u;
+    cfg.max_context = 4096u;
+    cfg.use_sim = 0u;
+    cfg.enable_engram = 1u;
+    cfg.enable_dspark = 1u;
+    cfg.weight_cache_dir = nullptr; // default NVMe warm cache (~24 s)
+    cfg.prefill_mode = DS_PREFILL_MODE_EXACT;
+    cfg.max_kv_slots = 4;
+
+    ds_engine_t *eng = nullptr;
+    CHECK(ds_engine_create(&cfg, &eng) == DS_OK);
+    CHECK(eng != nullptr);
+    if (eng == nullptr) return;
+
+    // Build a deterministic 272-token prompt (256-token shared system prefix + 16-token user suffix)
+    const int n_prefix = 256;
+    const int n_suffix = 16;
+    const int n_total = n_prefix + n_suffix;
+    std::vector<int32_t> prompt(static_cast<size_t>(n_total));
+    prompt[0] = 0; // BOS
+    for (int i = 1; i < n_total; ++i) {
+        prompt[static_cast<size_t>(i)] = 1000 + ((i * 73) % 4000);
+    }
+
+    // 1. Cold prefill of 256-token prefix + save to Host-RAM KV slot 0
+    int cached0 = -1;
+    DsStepStats st_cold{};
+    int tok_prefix = ds_engine_prefill_cached(eng, 0, prompt.data(), n_prefix, 1, &cached0, &st_cold);
+    CHECK(tok_prefix >= 0);
+    CHECK(cached0 == 0);
+    std::printf("[silicon-kv] Cold 256-tok prefix: tok=%d wall=%.2f ms (%.2f tok/s)\n",
+                tok_prefix, st_cold.wall_ms, st_cold.tokens_per_sec);
+
+    // 2. Continue directly with 16 suffix tokens (reference without reset)
+    std::vector<float> ref_logits(129280u, 0.0f);
+    CHECK(ds_engine_prefill(eng, prompt.data() + n_prefix, static_cast<size_t>(n_suffix),
+                            ref_logits.data(), ref_logits.size()) == DS_OK);
+    int ref_tok = 0;
+    for (size_t i = 1; i < ref_logits.size(); ++i) {
+        if (ref_logits[i] > ref_logits[static_cast<size_t>(ref_tok)]) ref_tok = static_cast<int>(i);
+    }
+
+    // 3. Reset & clobber chip DRAM KV with a completely different prompt
+    CHECK(ds_engine_reset(eng) == DS_OK);
+    int32_t clobber[8] = {0, 42, 43, 44, 45, 46, 47, 48};
+    CHECK(ds_engine_prefill(eng, clobber, 8u, nullptr, 0u) == DS_OK);
+
+    // 4. Warm prefill_cached with full 272-token prompt: should restore 256 tokens from Host-RAM KV slot 0
+    //    and only compute the 16-token suffix!
+    int cached1 = -1;
+    DsStepStats st_warm{};
+    int warm_tok = ds_engine_prefill_cached(eng, 0, prompt.data(), n_total, 0, &cached1, &st_warm);
+    CHECK(cached1 == n_prefix);
+    CHECK(st_warm.computed_tokens == n_suffix);
+    CHECK(warm_tok == ref_tok);
+    double eff_tps = (st_warm.wall_ms > 0.0) ? (static_cast<double>(n_total) * 1000.0 / st_warm.wall_ms) : 0.0;
+    std::printf("[PASS] Silicon Host-RAM KV Prefix Cache: cached=%d/%d, computed=%d, ref_tok=%d warm_tok=%d | "
+                "warm TTFT=%.2f ms (effective %.1f tok/s!)\n",
+                cached1, n_total, st_warm.computed_tokens, ref_tok, warm_tok, st_warm.wall_ms, eff_tps);
+
+    ds_engine_destroy(eng);
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
     const char *sim_path = nullptr;
+    bool run_silicon = false;
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--sim") == 0 && i + 1 < argc) {
             sim_path = argv[++i];
+        } else if (std::strcmp(argv[i], "--silicon") == 0) {
+            run_silicon = true;
         }
     }
 
     test_status_and_invalid_args();
     if (sim_path != nullptr) {
         test_sim_lifecycle(sim_path);
+    }
+    if (run_silicon) {
+        test_silicon_kv_cache();
     }
 
     if (g_failures != 0) {
