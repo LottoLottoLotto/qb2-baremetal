@@ -775,7 +775,7 @@ int main(int argc, char **argv) {
         std::printf("[PASS] Zen-5 AVX-512 DsCpuExperts initialized (%u threads, 15,360 experts indexed in %.1f ms)\n",
                     cpu_experts.num_threads(), cpu_init_ms);
 
-        // 4. Preload ALL 5,738 hottest experts into GDDR6 as permanently pinned (ZERO eviction, ZERO runtime DMA!)
+        // 4. Stage-7C: Preload 4,906 hottest experts as permanently pinned + 512 dynamic LRU slots in GDDR6!
         ds::DsExpertStore store;
         if (!store.init(4u, plan.expert_pool_num_slots, plan.expert_pool_dram_addr, plan.expert_slot_stride, false,
                         &err)) {
@@ -789,22 +789,24 @@ int main(int argc, char **argv) {
         if (!ds::ds_load_expert_use_npy(kExpertUsePath, expert_counts, nullptr, &err)) {
             throw std::runtime_error("ds_load_expert_use_npy failed: " + err);
         }
+        const size_t hot_pinned =
+            (plan.expert_pool_num_slots > 512u) ? (plan.expert_pool_num_slots - 512u) : plan.expert_pool_num_slots;
         const auto t_pre0 = std::chrono::steady_clock::now();
         const size_t n_preloaded = store.preload_hot_experts(
-            expert_counts, plan.expert_pool_num_slots, true, &err, plan.expert_pool_num_slots);
+            expert_counts, hot_pinned, true, &err, plan.expert_pool_num_slots);
         const double pre_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_pre0).count();
-        std::printf("[PASS] Preloaded %zu/%u hottest experts permanently pinned in GDDR6 in %.1f s (Stage-5E zero-eviction)\n",
-                    n_preloaded, plan.expert_pool_num_slots, pre_sec);
+        std::printf("[PASS] Preloaded %zu/%u hottest experts in GDDR6 (%u fixed + %zu dynamic LRU) in %.1f s (Stage-7C)\n",
+                    n_preloaded, plan.expert_pool_num_slots, store.fixed_count(),
+                    n_preloaded - size_t(store.fixed_count()), pre_sec);
 
-        // 5. Stage-5G: Release 476 GB safetensors page cache & pin ALL 9,622 cold experts in DDR5 hugepage arena!
+        // 5. Stage-5G/7C: Release 476 GB safetensors page cache & pin ALL non-fixed experts (cold + 512 LRU) in DDR5!
         st.release_page_cache();
         {
             const auto ranked = ds::ds_rank_experts_by_use(expert_counts);
-            const auto &stbl = store.slot_table();
             std::vector<std::pair<uint16_t, uint16_t>> cold_order;
             cold_order.reserve(ranked.size());
             for (const auto &ek : ranked) {
-                if (stbl[ek.layer][ek.expert] == 0u) {
+                if (!store.is_fixed(ek.layer, ek.expert)) {
                     cold_order.emplace_back(ek.layer, ek.expert);
                 }
             }
@@ -814,7 +816,7 @@ int main(int argc, char **argv) {
             }
             st.release_page_cache();
             const double pin_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_pin0).count();
-            std::printf("[PASS] Pinned %zu/%zu cold experts in DDR5 hugepage arena (%.2f GiB) in %.1f s (safetensors page cache released)\n",
+            std::printf("[PASS] Pinned %zu/%zu non-fixed experts in DDR5 hugepage arena (%.2f GiB) in %.1f s (safetensors page cache released)\n",
                         cpu_experts.pinned_expert_count(), cold_order.size(),
                         double(cpu_experts.pinned_arena_bytes()) / double(1ull << 30), pin_sec);
         }
@@ -849,11 +851,82 @@ int main(int argc, char **argv) {
             double rd_ms = 0.0;
             double cpu_ms = 0.0;
             double wr_ms = 0.0;
+            uint64_t promoted_count = 0u;
+            double promote_ms = 0.0;
             void add(const CpuMissTiming &o) {
                 total_ms += o.total_ms;
                 rd_ms += o.rd_ms;
                 cpu_ms += o.cpu_ms;
                 wr_ms += o.wr_ms;
+                promoted_count += o.promoted_count;
+                promote_ms += o.promote_ms;
+            }
+        };
+
+        // Stage-7C: Lightweight deduplicated FIFO queue for attn-overlapped DDR5 -> GDDR6 LRU promotion.
+        constexpr size_t kPromoteQueueCap = 512u;
+        struct PromoteQueue {
+            std::array<ds::DsExpertKey, kPromoteQueueCap> ring{};
+            size_t head = 0u;
+            size_t tail = 0u;
+            size_t count = 0u;
+            uint8_t in_queue[DS_NUM_LAYERS][ds::DS_NUM_ROUTED_EXPERTS]{};
+
+            void clear() noexcept {
+                head = 0u;
+                tail = 0u;
+                count = 0u;
+                std::memset(in_queue, 0, sizeof(in_queue));
+            }
+
+            void push(uint16_t l, uint16_t e) noexcept {
+                if (l >= DS_NUM_LAYERS || e >= ds::DS_NUM_ROUTED_EXPERTS) return;
+                if (in_queue[l][e] != 0u || count >= kPromoteQueueCap) return;
+                ring[tail] = ds::DsExpertKey{l, e};
+                tail = (tail + 1u) % kPromoteQueueCap;
+                ++count;
+                in_queue[l][e] = 1u;
+            }
+
+            bool pop_other_layer(uint32_t avoid_layer, ds::DsExpertKey &out) noexcept {
+                const size_t n = count;
+                for (size_t i = 0u; i < n; ++i) {
+                    const ds::DsExpertKey k = ring[head];
+                    head = (head + 1u) % kPromoteQueueCap;
+                    --count;
+                    if (k.layer != avoid_layer) {
+                        in_queue[k.layer][k.expert] = 0u;
+                        out = k;
+                        return true;
+                    }
+                    ring[tail] = k;
+                    tail = (tail + 1u) % kPromoteQueueCap;
+                    ++count;
+                }
+                return false;
+            }
+        };
+        PromoteQueue promote_queue{};
+
+        auto promote_during_attn = [&](uint32_t cur_layer, uint32_t budget, CpuMissTiming &timing_out) {
+            const auto &slot_tbl = store.slot_table();
+            for (uint32_t p = 0u; p < budget; ++p) {
+                ds::DsExpertKey pk{};
+                if (!promote_queue.pop_other_layer(cur_layer, pk)) break;
+                if (slot_tbl[pk.layer][pk.expert] != 0u) {
+                    store.touch_lru(pk.layer, pk.expert);
+                    continue;
+                }
+                ds::DsCpuExpertRawPtrs raw{};
+                if (!cpu_experts.get_expert_raw_ptrs(pk.layer, pk.expert, raw)) continue;
+                const auto t_p0 = std::chrono::steady_clock::now();
+                if (!store.promote_from_raw_ptrs(pk.layer, pk.expert, raw.w1_nib, raw.w1_sc,
+                                                 raw.w3_nib, raw.w3_sc, raw.w2_nib, raw.w2_sc, &err)) {
+                    throw std::runtime_error("promote_from_raw_ptrs failed: " + err);
+                }
+                timing_out.promote_ms +=
+                    std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_p0).count();
+                ++timing_out.promoted_count;
             }
         };
 
@@ -867,6 +940,12 @@ int main(int argc, char **argv) {
             alignas(16) uint8_t rtr_buf[kRtrEnd - kRtrOff]{};
 
             for (uint32_t l = 0u; l < DS_NUM_LAYERS; ++l) {
+                // Stage-7C: Promote queued cold experts during the idle attn window right before wait_router_seq!
+                const uint32_t budget = (m_rows >= 4u) ? 1u : (((l & 1u) == 0u) ? 1u : 0u);
+                if (budget > 0u) {
+                    promote_during_attn(l, budget, cpu_timing_out);
+                }
+
                 ++rseq;
                 if (!wait_router_seq(sess, lead, 4u, rseq, 10000)) {
                     throw std::runtime_error("Timeout waiting for router_seq at pos=" + std::to_string(pos_dbg) +
@@ -895,8 +974,10 @@ int main(int argc, char **argv) {
                     slot_addrs[u] = addr;
                     if (addr != 0u) {
                         ++hits_out;
+                        store.touch_lru(uint16_t(l), eid);
                     } else {
                         ++cpu_misses_out;
+                        promote_queue.push(uint16_t(l), eid);
                         ds::DsCpuExpertTask &ct = cold_tasks[num_cold++];
                         ct.expert_id = eid;
                         for (uint32_t r = 0u; r < m_rows; ++r) {
@@ -1093,6 +1174,13 @@ int main(int argc, char **argv) {
             const bool parallel = ds::ds_session_parallel_dram_safe(sess);
 
             for (uint32_t l = 0u; l < DS_NUM_LAYERS; ++l) {
+                // Stage-7C: Promote up to 2 queued cold experts during the 8-12 ms pf32 attn window!
+                const uint32_t budget =
+                    (m_rows >= 8u) ? 2u : ((m_rows >= 4u) ? 1u : (((l & 1u) == 0u) ? 1u : 0u));
+                if (budget > 0u) {
+                    promote_during_attn(l, budget, cpu_timing_out);
+                }
+
                 ++rseq;
                 if (!wait_router_seq(sess, lead, 4u, rseq, 15000)) {
                     throw std::runtime_error("Timeout waiting for pf32 router_seq at pos=" + std::to_string(pos_dbg) +
@@ -1121,8 +1209,10 @@ int main(int argc, char **argv) {
                     sin.slot_addrs[u] = addr;
                     if (addr != 0u) {
                         ++hits_out;
+                        store.touch_lru(uint16_t(l), eid);
                     } else {
                         ++cpu_misses_out;
+                        promote_queue.push(uint16_t(l), eid);
                         ds::DsCpuExpertTask &ct = cold_tasks[num_cold++];
                         ct.expert_id = eid;
                         for (uint32_t r = 0u; r < m_rows; ++r) {
@@ -1289,6 +1379,7 @@ int main(int argc, char **argv) {
 
         auto run_spec_generation = [&](const char *tag, const std::vector<uint32_t> &prompt_ids,
                                        uint32_t limit_tokens) -> std::vector<uint32_t> {
+            promote_queue.clear();
             std::printf("\n====================================================================\n");
             std::printf("[ds-stage5-spec:%s] 6-Row Batched Prefill (%zu prompt tokens, adaptive=%s thresh=%.2f ngram=%s)...\n",
                         tag, prompt_ids.size(), fixed_depth ? "OFF" : "ON", double(conf_thresh),
@@ -1476,8 +1567,11 @@ int main(int argc, char **argv) {
                 std::printf("  cpu_miss breakdown: rd=%.2f cpu=%.2f wr=%.2f ms/step\n",
                             vfy_cpu_timing.rd_ms * inv, vfy_cpu_timing.cpu_ms * inv, vfy_cpu_timing.wr_ms * inv);
             }
-            std::printf("  Expert cache (pinned GDDR6): hits=%llu cpu_misses=%llu (%.1f%% GDDR6 hit rate, 0 evictions)\n",
-                        static_cast<unsigned long long>(dhits), static_cast<unsigned long long>(cpu_miss_count), hit_pct);
+            std::printf("  Expert cache (GDDR6 %u fixed + %u LRU): hits=%llu cpu_misses=%llu (%.1f%% GDDR6 hit rate) | "
+                        "promoted=%llu (%.1f ms overlapped with attn)\n",
+                        store.fixed_count(), store.card_slots() - store.fixed_count(),
+                        static_cast<unsigned long long>(dhits), static_cast<unsigned long long>(cpu_miss_count), hit_pct,
+                        static_cast<unsigned long long>(cpu_miss_timing.promoted_count), cpu_miss_timing.promote_ms);
             std::printf("  >>> EFFECTIVE THROUGHPUT: %.2f tok/s <<<\n", eff_tps);
             std::printf("  Generated text: %s\n", tables.decode_tokens(generated).c_str());
             return generated;
@@ -1538,6 +1632,7 @@ int main(int argc, char **argv) {
                 }
                 pf256.push_back(128804u);
                 pf256.push_back(128822u);
+                promote_queue.clear();
                 uint64_t pf_hits = 0u, pf_misses = 0u;
                 CpuMissTiming pf_cpu_t{};
                 StepProfMs pf_prof{};
@@ -1546,9 +1641,11 @@ int main(int argc, char **argv) {
                 const double pf_hit_pct =
                     (pf_hits + pf_misses > 0u) ? (100.0 * double(pf_hits) / double(pf_hits + pf_misses)) : 100.0;
                 std::printf("  [prefill-256] first_tok=%u | hits=%llu cpu_misses=%llu (%.1f%% GDDR6 hit rate) | "
+                            "promoted=%llu (%.1f ms overlapped with attn) | "
                             "cpu_miss=%.1f ms (rd=%.1f cpu=%.1f wr=%.1f)\n",
                             next_tok, static_cast<unsigned long long>(pf_hits),
                             static_cast<unsigned long long>(pf_misses), pf_hit_pct,
+                            static_cast<unsigned long long>(pf_cpu_t.promoted_count), pf_cpu_t.promote_ms,
                             pf_cpu_t.total_ms, pf_cpu_t.rd_ms, pf_cpu_t.cpu_ms, pf_cpu_t.wr_ms);
             }
         }

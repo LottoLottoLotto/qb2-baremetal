@@ -27,6 +27,16 @@ struct DsCpuExpertTask {
     float weights[DS_CPU_MAX_ROWS]{}; // per-row routing weights (0.0f => row inactive for this expert)
 };
 
+// Read-only view of one routed MXFP4 expert's DDR5-pinned (or safetensors) weight & scale pointers.
+struct DsCpuExpertRawPtrs {
+    const uint8_t *w1_nib = nullptr;
+    const uint8_t *w1_sc = nullptr;
+    const uint8_t *w3_nib = nullptr;
+    const uint8_t *w3_sc = nullptr;
+    const uint8_t *w2_nib = nullptr;
+    const uint8_t *w2_sc = nullptr;
+};
+
 class DsCpuExperts {
   public:
     DsCpuExperts();
@@ -50,6 +60,9 @@ class DsCpuExperts {
     uint32_t num_threads() const noexcept;
     size_t pinned_expert_count() const noexcept;
     size_t pinned_arena_bytes() const noexcept;
+
+    // Returns the internal (DDR5-pinned or mmapped) raw MXFP4 pointers for (layer, expert_id) with zero I/O.
+    bool get_expert_raw_ptrs(uint32_t layer, uint32_t expert_id, DsCpuExpertRawPtrs &out) const noexcept;
 
     // Computes the sum of `num_tasks` cold-miss routed experts in `layer` for `m_rows` (1..8) rows:
     //   h = bf16(silu(min(x @ w1^T, 10)) * clamp(x @ w3^T, -10, 10) * weight)

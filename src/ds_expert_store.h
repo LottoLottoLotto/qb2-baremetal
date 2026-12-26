@@ -37,6 +37,13 @@ bool ds_pack_expert_from_safetensors(const DsSafetensors &sf, uint16_t layer, ui
                                      uint8_t *chip_dsts[DS_NUM_CHIPS], std::string *err = nullptr,
                                      const char *stack = "layers");
 
+// Packs one routed MXFP4 expert directly from 6 raw DDR5-pinned weight/scale pointers into 4 chip shards
+// (540 * 8,704 B each), bit-exact with ds_pack_expert_from_safetensors / experts.bin (zero NVMe I/O).
+bool ds_pack_expert_from_raw_ptrs(const uint8_t *w1_nib, const uint8_t *w1_sc,
+                                  const uint8_t *w3_nib, const uint8_t *w3_sc,
+                                  const uint8_t *w2_nib, const uint8_t *w2_sc,
+                                  uint8_t *chip_dsts[DS_NUM_CHIPS]) noexcept;
+
 // 2 MiB hugepage-aligned anonymous host memory (MAP_PRIVATE | MAP_ANONYMOUS, MADV_HUGEPAGE, MADV_DONTFORK).
 // Never backed by a file (avoids kernel 7.0 KMD pin hang on file-backed pages).
 class DsHugeBuffer {
@@ -198,6 +205,10 @@ inline void ds_upload_expert_to_slot(SessionT &session, uint64_t slot_dram_addr,
             const size_t bytes = ds_expert_bank_pages(ch) * DS_EXPERT_DRAM_PAGE;
             session.write_dram(chip, ch, slot_dram_addr, chip_staging + size_t(ch) * DS_EXPERT_BANK_STRIDE, bytes);
         }
+        if constexpr (requires(uint32_t &f) { session.read_dram(chip, 0u, slot_dram_addr, &f, sizeof(f)); }) {
+            uint32_t fence_u32 = 0u;
+            session.read_dram(chip, 0u, slot_dram_addr, &fence_u32, sizeof(fence_u32));
+        }
     });
 }
 
@@ -260,6 +271,21 @@ class DsExpertStore {
     // Releases leases acquired by `require`.
     void release(uint16_t layer, const uint16_t *experts, size_t count) noexcept;
 
+    // Stage-7C: Promotes a DDR5-pinned cold expert directly into a dynamic (non-fixed) GDDR6 LRU slot.
+    // Packs all 4 chips in parallel from raw pointers into a persistent staging buffer and uploads via upload_fn_.
+    // If already resident in GDDR6, touches its LRU position (if non-fixed) and returns true immediately.
+    bool promote_from_raw_ptrs(uint16_t layer, uint16_t expert,
+                               const uint8_t *w1_nib, const uint8_t *w1_sc,
+                               const uint8_t *w3_nib, const uint8_t *w3_sc,
+                               const uint8_t *w2_nib, const uint8_t *w2_sc,
+                               std::string *err = nullptr);
+
+    // Moves a non-fixed resident expert to the MRU end of the card LRU list (no-op if fixed or absent).
+    void touch_lru(uint16_t layer, uint16_t expert) noexcept;
+
+    // Returns true if (layer, expert) is currently pinned in a fixed (non-evictable) on-card slot.
+    bool is_fixed(uint16_t layer, uint16_t expert) const noexcept;
+
     // Direct access to the [40][384] DRAM address table (0 = not on cards; non-zero = slot DRAM address).
     const uint32_t (&slot_table() const noexcept)[DS_NUM_LAYERS][DS_NUM_ROUTED_EXPERTS] {
         return ds_slot_table_;
@@ -312,6 +338,7 @@ class DsExpertStore {
 
     DsHugeBuffer host_pool_;
     size_t host_chip_stride_ = 0u;
+    DsHugeBuffer promote_buf_;
 
     const DsPackedExpertsFile *packed_ = nullptr;
     const DsSafetensors *sf_ = nullptr;

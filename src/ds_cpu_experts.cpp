@@ -674,6 +674,23 @@ size_t DsCpuExperts::pinned_arena_bytes() const noexcept {
     return impl_ ? impl_->pinned_arena_bytes : 0u;
 }
 
+bool DsCpuExperts::get_expert_raw_ptrs(uint32_t layer, uint32_t expert_id, DsCpuExpertRawPtrs &out) const noexcept {
+    if (!impl_ || !impl_->ready || layer >= DS_NUM_LAYERS || expert_id >= DS_NUM_ROUTED_EXPERTS) {
+        return false;
+    }
+    const ExpertPtrs &ep = impl_->experts[layer][expert_id];
+    if (!ep.w1_nib || !ep.w1_sc || !ep.w3_nib || !ep.w3_sc || !ep.w2_nib || !ep.w2_sc) {
+        return false;
+    }
+    out.w1_nib = ep.w1_nib;
+    out.w1_sc = ep.w1_sc;
+    out.w3_nib = ep.w3_nib;
+    out.w3_sc = ep.w3_sc;
+    out.w2_nib = ep.w2_nib;
+    out.w2_sc = ep.w2_sc;
+    return true;
+}
+
 void DsCpuExperts::compute_layer(uint32_t layer, const uint16_t *h_norm_bf16, uint32_t m_rows,
                                  const DsCpuExpertTask *tasks, uint32_t num_tasks, float *out_f32) const {
     if (!impl_ || !impl_->ready || layer >= DS_NUM_LAYERS || m_rows == 0u || m_rows > kMaxRows) {

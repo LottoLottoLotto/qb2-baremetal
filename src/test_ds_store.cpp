@@ -489,6 +489,103 @@ void test_cpu_experts_avx512(const ds::DsSafetensors &st) {
                 "bit-exact PCC=%.6f (max_diff=%.6f) | 20-exp DDR5(6-row)=%.3f ms (%.3f ms/exp, %.1f GB/s)\n",
                 kPinCount, double(cpu.pinned_arena_bytes()) / double(1ull << 20), pin_ms, pinned_pcc, p_max_diff,
                 ms_20exp, ms_per_exp, gbps);
+
+    // 6. Stage-7C: Verify ds_pack_expert_from_raw_ptrs is bit-identical to ds_pack_expert_from_safetensors,
+    //    and verify DsExpertStore::promote_from_raw_ptrs + touch_lru + is_fixed!
+    {
+        ds::DsCpuExpertRawPtrs raw{};
+        if (!cpu.get_expert_raw_ptrs(0u, 102u, raw)) {
+            fail("get_expert_raw_ptrs(0, 102) failed");
+        }
+        ds::DsHugeBuffer sf_buf, raw_buf;
+        if (!sf_buf.allocate(ds::DS_EXPERT_BYTES, false, &err) ||
+            !raw_buf.allocate(ds::DS_EXPERT_BYTES, false, &err)) {
+            fail("allocate failed for raw_ptrs bit-exactness test: " + err);
+        }
+        uint8_t *sf_ptrs[ds::DS_NUM_CHIPS];
+        uint8_t *raw_ptrs[ds::DS_NUM_CHIPS];
+        for (uint32_t c = 0u; c < ds::DS_NUM_CHIPS; ++c) {
+            sf_ptrs[c] = sf_buf.data() + c * ds::DS_EXPERT_PIECE;
+            raw_ptrs[c] = raw_buf.data() + c * ds::DS_EXPERT_PIECE;
+        }
+        if (!ds::ds_pack_expert_from_safetensors(st, 0u, 102u, sf_ptrs, &err)) {
+            fail("ds_pack_expert_from_safetensors(0, 102) failed: " + err);
+        }
+        if (!ds::ds_pack_expert_from_raw_ptrs(raw.w1_nib, raw.w1_sc, raw.w3_nib, raw.w3_sc,
+                                              raw.w2_nib, raw.w2_sc, raw_ptrs)) {
+            fail("ds_pack_expert_from_raw_ptrs(0, 102) failed");
+        }
+        for (uint32_t c = 0u; c < ds::DS_NUM_CHIPS; ++c) {
+            if (std::memcmp(sf_ptrs[c], raw_ptrs[c], ds::DS_EXPERT_PIECE) != 0) {
+                fail("ds_pack_expert_from_raw_ptrs diverged from ds_pack_expert_from_safetensors on chip " +
+                     std::to_string(c));
+            }
+        }
+
+        // Test promote_from_raw_ptrs with 2 fixed + 2 dynamic LRU slots
+        uint32_t counts[ds::DS_NUM_LAYERS][ds::DS_NUM_ROUTED_EXPERTS]{};
+        counts[1][10] = 1000u; // fixed #1
+        counts[1][11] = 900u;  // fixed #2
+        counts[1][12] = 800u;  // dynamic LRU (MRU)
+        counts[1][13] = 700u;  // dynamic LRU (LRU -> evicted first unless touched)
+
+        ds::DsExpertStore pstore;
+        if (!pstore.init(/*host_slots=*/0u, /*card_slots=*/4u, /*slot_dram_base=*/0x10000000ull,
+                         /*slot_dram_stride=*/ds::DS_EXPERT_BANK_STRIDE, false, &err)) {
+            fail("pstore.init failed: " + err);
+        }
+        size_t p_uploads = 0u;
+        bool upload_bit_exact = false;
+        pstore.set_upload_callback([&](uint32_t /*slot*/, uint64_t dram_addr,
+                                       const uint8_t *const chip_ptrs[ds::DS_NUM_CHIPS]) {
+            if (dram_addr == 0u) fail("promote_from_raw_ptrs passed zero dram_addr");
+            ++p_uploads;
+            upload_bit_exact = true;
+            for (uint32_t c = 0u; c < ds::DS_NUM_CHIPS; ++c) {
+                if (std::memcmp(chip_ptrs[c], sf_ptrs[c], ds::DS_EXPERT_PIECE) != 0) {
+                    upload_bit_exact = false;
+                }
+            }
+        });
+
+        const size_t n_pre = pstore.preload_hot_experts(counts, /*hot_slots=*/2u, /*load_bytes=*/false, &err,
+                                                        /*fill_total_slots=*/4u);
+        if (n_pre != 4u || pstore.fixed_count() != 2u ||
+            !pstore.is_fixed(1u, 10u) || !pstore.is_fixed(1u, 11u) ||
+            pstore.is_fixed(1u, 12u) || pstore.is_fixed(1u, 13u)) {
+            fail("pstore preload fixed/dynamic split mismatch");
+        }
+
+        // Touch (1, 13) so (1, 12) becomes the LRU victim!
+        pstore.touch_lru(1u, 13u);
+        if (!pstore.promote_from_raw_ptrs(0u, 102u, raw.w1_nib, raw.w1_sc, raw.w3_nib, raw.w3_sc,
+                                          raw.w2_nib, raw.w2_sc, &err)) {
+            fail("promote_from_raw_ptrs(0, 102) failed: " + err);
+        }
+        if (p_uploads != 1u || !upload_bit_exact) {
+            fail("promote_from_raw_ptrs upload count or bit-exactness check failed");
+        }
+        if (pstore.slot_table()[0][102] == 0u || pstore.slot_of(0u, 102u) < 0) {
+            fail("promote_from_raw_ptrs did not publish (0, 102) in slot_table");
+        }
+        if (pstore.slot_table()[1][12] != 0u || pstore.slot_of(1u, 12u) >= 0) {
+            fail("promote_from_raw_ptrs did not evict untouched LRU victim (1, 12)");
+        }
+        if (pstore.slot_table()[1][13] == 0u || !pstore.is_fixed(1u, 10u) || !pstore.is_fixed(1u, 11u)) {
+            fail("promote_from_raw_ptrs evicted touched or fixed slot!");
+        }
+        // Re-promoting already resident (0, 102) must be a fast no-op (no extra upload/eviction).
+        const uint64_t ev_before = pstore.stats().evictions;
+        if (!pstore.promote_from_raw_ptrs(0u, 102u, raw.w1_nib, raw.w1_sc, raw.w3_nib, raw.w3_sc,
+                                          raw.w2_nib, raw.w2_sc, &err)) {
+            fail("promote_from_raw_ptrs(0, 102) second call failed: " + err);
+        }
+        if (p_uploads != 1u || pstore.stats().evictions != ev_before) {
+            fail("promote_from_raw_ptrs re-uploaded already resident expert");
+        }
+        std::printf("[PASS] Stage-7C raw_ptrs packer & promote_from_raw_ptrs: bit-exact across all 4 chips, "
+                    "LRU touch/evict & fixed-slot protection verified\n");
+    }
 }
 
 } // namespace

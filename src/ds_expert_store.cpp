@@ -165,7 +165,40 @@ const DsMxfp4PackLayout &mxfp4_pack_layout() {
     return layout;
 }
 
+inline void pack_expert_chip_from_raw_ptrs(uint32_t chip,
+                                           const uint8_t *w1_nib, const uint8_t *w1_sc,
+                                           const uint8_t *w3_nib, const uint8_t *w3_sc,
+                                           const uint8_t *w2_nib, const uint8_t *w2_sc,
+                                           uint8_t *chip_dst) noexcept {
+    const DsMxfp4PackLayout &lay = mxfp4_pack_layout();
+    const auto *w1_u64 = reinterpret_cast<const uint64_t *>(w1_nib);
+    const auto *w2_u64 = reinterpret_cast<const uint64_t *>(w2_nib);
+    const auto *w3_u64 = reinterpret_cast<const uint64_t *>(w3_nib);
+    ds_ttmx_pack(w1_u64, w1_sc, lay.w13_from[chip].data(), lay.w13_sfrom[chip].data(),
+                 chip_dst + 0u * DS_EXPERT_PAGE, 180u);
+    ds_ttmx_pack(w3_u64, w3_sc, lay.w13_from[chip].data(), lay.w13_sfrom[chip].data(),
+                 chip_dst + 180u * DS_EXPERT_PAGE, 180u);
+    ds_ttmx_pack(w2_u64, w2_sc, lay.w2_from[chip].data(), lay.w2_sfrom[chip].data(),
+                 chip_dst + 360u * DS_EXPERT_PAGE, 180u);
+}
+
 } // namespace
+
+bool ds_pack_expert_from_raw_ptrs(const uint8_t *w1_nib, const uint8_t *w1_sc,
+                                  const uint8_t *w3_nib, const uint8_t *w3_sc,
+                                  const uint8_t *w2_nib, const uint8_t *w2_sc,
+                                  uint8_t *chip_dsts[DS_NUM_CHIPS]) noexcept {
+    if (!w1_nib || !w1_sc || !w3_nib || !w3_sc || !w2_nib || !w2_sc || chip_dsts == nullptr) {
+        return false;
+    }
+    for (uint32_t chip = 0u; chip < DS_NUM_CHIPS; ++chip) {
+        if (chip_dsts[chip] == nullptr) return false;
+    }
+    for (uint32_t chip = 0u; chip < DS_NUM_CHIPS; ++chip) {
+        pack_expert_chip_from_raw_ptrs(chip, w1_nib, w1_sc, w3_nib, w3_sc, w2_nib, w2_sc, chip_dsts[chip]);
+    }
+    return true;
+}
 
 bool ds_pack_expert_from_safetensors(const DsSafetensors &sf, uint16_t layer, uint16_t expert,
                                      uint8_t *chip_dsts[DS_NUM_CHIPS], std::string *err, const char *stack) {
@@ -195,22 +228,9 @@ bool ds_pack_expert_from_safetensors(const DsSafetensors &sf, uint16_t layer, ui
         return false;
     }
 
-    const DsMxfp4PackLayout &lay = mxfp4_pack_layout();
-    const auto *w1_u64 = reinterpret_cast<const uint64_t *>(w1->data);
-    const auto *w2_u64 = reinterpret_cast<const uint64_t *>(w2->data);
-    const auto *w3_u64 = reinterpret_cast<const uint64_t *>(w3->data);
-
-    for (uint32_t chip = 0u; chip < DS_NUM_CHIPS; ++chip) {
-        if (chip_dsts[chip] == nullptr) {
-            if (err) *err = "ds_pack_expert_from_safetensors: null chip_dsts entry";
-            return false;
-        }
-        ds_ttmx_pack(w1_u64, s1->data, lay.w13_from[chip].data(), lay.w13_sfrom[chip].data(),
-                     chip_dsts[chip] + 0u * DS_EXPERT_PAGE, 180u);
-        ds_ttmx_pack(w3_u64, s3->data, lay.w13_from[chip].data(), lay.w13_sfrom[chip].data(),
-                     chip_dsts[chip] + 180u * DS_EXPERT_PAGE, 180u);
-        ds_ttmx_pack(w2_u64, s2->data, lay.w2_from[chip].data(), lay.w2_sfrom[chip].data(),
-                     chip_dsts[chip] + 360u * DS_EXPERT_PAGE, 180u);
+    if (!ds_pack_expert_from_raw_ptrs(w1->data, s1->data, w3->data, s3->data, w2->data, s2->data, chip_dsts)) {
+        if (err) *err = "ds_pack_expert_from_safetensors: null chip_dsts entry";
+        return false;
     }
     return true;
 }
@@ -1475,6 +1495,92 @@ void DsExpertStore::release(uint16_t layer, const uint16_t *experts, size_t coun
             card_meta_[static_cast<size_t>(s)].lease_count--;
         }
     }
+}
+
+void DsExpertStore::touch_lru(uint16_t layer, uint16_t expert) noexcept {
+    if (layer >= DS_NUM_LAYERS || expert >= DS_NUM_ROUTED_EXPERTS) return;
+    const int32_t s = slot_of_[layer][expert];
+    if (s >= 0 && !card_meta_[static_cast<size_t>(s)].fixed) {
+        card_lru_remove(static_cast<uint32_t>(s));
+        card_lru_push_mru(static_cast<uint32_t>(s));
+    }
+}
+
+bool DsExpertStore::is_fixed(uint16_t layer, uint16_t expert) const noexcept {
+    if (layer >= DS_NUM_LAYERS || expert >= DS_NUM_ROUTED_EXPERTS) return false;
+    const int32_t s = slot_of_[layer][expert];
+    return s >= 0 && card_meta_[static_cast<size_t>(s)].fixed;
+}
+
+bool DsExpertStore::promote_from_raw_ptrs(uint16_t layer, uint16_t expert,
+                                          const uint8_t *w1_nib, const uint8_t *w1_sc,
+                                          const uint8_t *w3_nib, const uint8_t *w3_sc,
+                                          const uint8_t *w2_nib, const uint8_t *w2_sc,
+                                          std::string *err) {
+    if (layer >= DS_NUM_LAYERS || expert >= DS_NUM_ROUTED_EXPERTS ||
+        !w1_nib || !w1_sc || !w3_nib || !w3_sc || !w2_nib || !w2_sc) {
+        if (err) *err = "promote_from_raw_ptrs: invalid arguments";
+        return false;
+    }
+
+    // Already resident in GDDR6 -> just touch LRU (if non-fixed) and return immediately.
+    if (slot_of_[layer][expert] >= 0) {
+        touch_lru(layer, expert);
+        return true;
+    }
+
+    // Ensure persistent pre-allocated staging buffer (allocated once, never per call).
+    if (promote_buf_.empty()) {
+        if (!promote_buf_.allocate(size_t(DS_NUM_CHIPS) * DS_EXPERT_STEP, false, err)) {
+            return false;
+        }
+    }
+
+    // Pop a free card slot or evict the LRU non-fixed slot (never evicting fixed slots).
+    uint32_t slot = 0u;
+    if (!card_free_.empty()) {
+        slot = card_free_.back();
+        card_free_.pop_back();
+    } else {
+        const int32_t victim = card_evict_lru();
+        if (victim < 0) {
+            if (err) *err = "promote_from_raw_ptrs: no evictable non-fixed card slots";
+            return false;
+        }
+        slot = static_cast<uint32_t>(victim);
+    }
+
+    // Pack all 4 chips in parallel directly from DDR5 raw pointers (~0.4 ms).
+    uint8_t *ptrs[DS_NUM_CHIPS];
+    for (uint32_t c = 0u; c < DS_NUM_CHIPS; ++c) {
+        ptrs[c] = promote_buf_.data() + size_t(c) * DS_EXPERT_STEP;
+    }
+    const auto t_pack0 = std::chrono::steady_clock::now();
+    ds_pack_thread_pool().parallel_for(DS_NUM_CHIPS, DS_NUM_CHIPS, [&](size_t c) {
+        pack_expert_chip_from_raw_ptrs(uint32_t(c), w1_nib, w1_sc, w3_nib, w3_sc, w2_nib, w2_sc, ptrs[c]);
+    });
+    stats_.pack_ns += uint64_t(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t_pack0).count());
+
+    // Upload all 4 chips in parallel (stages 9,216 B BFP4_b pages + 8 bank writes + ch0 read fence).
+    if (upload_fn_) {
+        const uint8_t *cptrs[DS_NUM_CHIPS] = {ptrs[0], ptrs[1], ptrs[2], ptrs[3]};
+        const auto t_dma0 = std::chrono::steady_clock::now();
+        upload_fn_(slot, slot_dram_address(slot), cptrs);
+        stats_.dma_ns += uint64_t(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t_dma0).count());
+        stats_.uploads++;
+    }
+
+    // Publish slot metadata and push to MRU.
+    card_meta_[slot].key = DsExpertKey{layer, expert};
+    card_meta_[slot].occupied = true;
+    card_meta_[slot].fixed = false;
+    card_meta_[slot].lease_count = 0u;
+    slot_of_[layer][expert] = static_cast<int32_t>(slot);
+    ds_slot_table_[layer][expert] = static_cast<uint32_t>(slot_dram_address(slot));
+    card_lru_push_mru(slot);
+    return true;
 }
 
 } // namespace ds
