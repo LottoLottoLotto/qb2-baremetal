@@ -266,7 +266,7 @@ constexpr uint32_t kDspXUntiledL1  = DS_L1_Y_ADDR + 0x40000u; // 80 KiB untiled 
                 for (uint32_t i = 0u; i < rn; ++i) {
                     const uint32_t p = rem_start + done + i;
                     const auto *kv_raw = (const float *)(DS_L1_SCRATCH_ADDR + i * DS_HEAD_DIM * 4u);
-                    auto *kv_f32 = (float *)DS_L1_FFN_ACC_ADDR;
+                    auto *kv_f32 = (float *)kDspXUntiledL1;
                     float sq = 0.0f;
                     for (uint32_t d = 0u; d < DS_HEAD_DIM; ++d) {
                         const float v = ds_math::bf16_to_f32(ds_math::f32_to_bf16(kv_raw[d]));
@@ -280,14 +280,14 @@ constexpr uint32_t kDspXUntiledL1  = DS_L1_Y_ADDR + 0x40000u; // 80 KiB untiled 
                     float c32[32], s32[32];
                     compute_rope_sincos(p, false, c32, s32);
                     apply_rope_64(kv_f32 + 448u, c32, s32, false);
-                    auto *stg = (uint16_t *)DS_L1_H_NORM_ADDR;
+                    auto *stg = (uint16_t *)(kDspXUntiledL1 + 0x1000u);
                     for (uint32_t d = 0u; d < DS_HEAD_DIM; ++d) {
                         stg[d] = ds_math::f32_to_bf16(kv_f32[d]);
                     }
                     FENCE();
                     const uint32_t slot = p % DS_SWA_RING;
-                    noc0_write_sync(c.dram_noc0[slot & 7u], ld.swa_ring_addr + (slot >> 3) * 1024u, DS_L1_H_NORM_ADDR,
-                                    1024u);
+                    noc0_write_sync(c.dram_noc0[slot & 7u], ld.swa_ring_addr + (slot >> 3) * 1024u,
+                                    kDspXUntiledL1 + 0x1000u, 1024u);
                 }
             }
             sync_chip();
@@ -726,6 +726,7 @@ constexpr uint32_t kDspXUntiledL1  = DS_L1_Y_ADDR + 0x40000u; // 80 KiB untiled 
         cur_pre[b][3] = 0.0f;
     }
 
+    float dbg_probes[16]{};
     // 3. Execute 3 DSpark Layers (mtp.0, mtp.1, mtp.2)
     for (uint32_t m = 0u; m < DS_DSPARK_LAYERS; ++m) {
         if (rank == 0u) { mb.host_wait_cycles = 30u + m * 10u; FENCE(); }
@@ -751,9 +752,16 @@ constexpr uint32_t kDspXUntiledL1  = DS_L1_Y_ADDR + 0x40000u; // 80 KiB untiled 
         }
 
         // 3b. Bidirectional SWA-128 MLA Attention + 4-chip AR -> DS_L1_SCRATCH_ADDR ([5, 5120] FP32)
+        if (rank == 0u && m == 1u) {
+            noc0_read_sync(c.dram_noc0[0], scr + kDspScrHNorm, DS_L1_H_NORM_ADDR, 16u);
+            dbg_probes[0] = ds_math::bf16_to_f32(*(const uint16_t *)DS_L1_H_NORM_ADDR);
+        }
         if (rank == 0u) { mb.host_wait_cycles = 31u + m * 10u; FENCE(); }
         dspark_run_layer_attn(m, pos_base);
         if (rank == 0u) { mb.host_wait_cycles = 32u + m * 10u; FENCE(); }
+        if (rank == 0u && m == 1u) {
+            dbg_probes[1] = *(const float *)DS_L1_SCRATCH_ADDR;
+        }
 
         // 3c. Post-Attention Sinkhorn update for all 5 tokens
         for (uint32_t b = 0u; b < DS_DSPARK_BLOCK_SIZE; ++b) {
@@ -772,6 +780,10 @@ constexpr uint32_t kDspXUntiledL1  = DS_L1_Y_ADDR + 0x40000u; // 80 KiB untiled 
         }
 
         // 3d. Pre-FFN Sinkhorn + RMSNorm for all 5 tokens
+        if (rank == 0u && m == 1u) {
+            noc0_read_sync(c.dram_noc0[0], scr + kDspScrXStreams, DS_L1_H_NORM_ADDR, 16u);
+            dbg_probes[2] = ds_math::bf16_to_f32(*(const uint16_t *)DS_L1_H_NORM_ADDR);
+        }
         for (uint32_t b = 0u; b < DS_DSPARK_BLOCK_SIZE; ++b) {
             if (rank == 0u) {
                 noc0_read_sync(c.dram_noc0[b], scr + kDspScrXStreams, DS_L1_X_STREAMS_ADDR, 4u * DS_DIM * 2u);
@@ -904,6 +916,11 @@ constexpr uint32_t kDspXUntiledL1  = DS_L1_Y_ADDR + 0x40000u; // 80 KiB untiled 
             for (uint32_t b = 0u; b < DS_DSPARK_BLOCK_SIZE; ++b) {
                 noc0_write_sync(c.dram_noc0[b], scr + kDspScrFfnAcc, DS_L1_SCRATCH_ADDR + b * DS_DIM * 4u, DS_DIM * 4u);
             }
+            if (m == 1u) {
+                noc0_read_sync(c.dram_noc0[0], scr + kDspScrHNorm, DS_L1_H_NORM_ADDR, 16u);
+                dbg_probes[3] = ds_math::bf16_to_f32(*(const uint16_t *)DS_L1_H_NORM_ADDR);
+                dbg_probes[4] = *(const float *)DS_L1_SCRATCH_ADDR;
+            }
         }
         sync_chip();
 
@@ -943,9 +960,11 @@ constexpr uint32_t kDspXUntiledL1  = DS_L1_Y_ADDR + 0x40000u; // 80 KiB untiled 
             for (uint32_t b = 0u; b < DS_DSPARK_BLOCK_SIZE; ++b) {
                 noc0_read_sync(c.dram_noc0[b], scr + kDspScrFfnAcc, DS_L1_SCRATCH_ADDR + b * DS_DIM * 4u, DS_DIM * 4u);
             }
+            if (m == 1u) dbg_probes[5] = *(const float *)DS_L1_SCRATCH_ADDR;
             if (c.num_chips > 1u) {
                 erisc_all_reduce_f32_lead(DS_L1_SCRATCH_ADDR, DS_DSPARK_BLOCK_SIZE * DS_DIM);
             }
+            if (m == 1u) dbg_probes[6] = *(const float *)DS_L1_SCRATCH_ADDR;
         }
         sync_chip();
 
@@ -965,6 +984,10 @@ constexpr uint32_t kDspXUntiledL1  = DS_L1_Y_ADDR + 0x40000u; // 80 KiB untiled 
                 cur_pre[b][i] = ffn_pre[b][i];
             }
             sync_chip();
+        }
+        if (rank == 0u) {
+            noc0_read_sync(c.dram_noc0[0], scr + kDspScrXStreams, DS_L1_H_NORM_ADDR, 16u);
+            dbg_probes[7u + m] = ds_math::bf16_to_f32(*(const uint16_t *)DS_L1_H_NORM_ADDR);
         }
     }
 
@@ -1205,6 +1228,9 @@ constexpr uint32_t kDspXUntiledL1  = DS_L1_Y_ADDR + 0x40000u; // 80 KiB untiled 
         mb.eth_cycles = g_eth_cycles;
         mb.host_wait_cycles = 0u;
         mb.compute_cycles = (tot > g_eth_cycles) ? (tot - g_eth_cycles) : 0u;
+        memcpy((void *)DS_L1_H_NORM_ADDR, (const void *)dbg_probes, sizeof(dbg_probes));
+        FENCE();
+        noc0_write_sync(c.dram_noc0[0], scr + 0x070000u, DS_L1_H_NORM_ADDR, sizeof(dbg_probes));
         FENCE();
     }
     sync_chip();

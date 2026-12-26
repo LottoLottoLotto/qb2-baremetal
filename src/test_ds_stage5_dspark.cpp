@@ -288,7 +288,7 @@ int main(int argc, char **argv) {
         sess.hold_all_brisc();
         for (size_t r = 0; r < nchips; ++r) {
             const auto &g = sess.grid(r);
-            const size_t use_cores = sim_path ? 1u : g.coords.size();
+            const size_t use_cores = g.coords.size();
             lead[r] = g.coords[0];
             core_coords[r].assign(g.coords.begin(), g.coords.begin() + ptrdiff_t(use_cores));
             per_chip_cfgs[r].resize(use_cores * sizeof(DsDecodeConfig), 0u);
@@ -425,6 +425,37 @@ int main(int argc, char **argv) {
         std::printf("  4-chip bare-metal conf     : [%.4f, %.4f, %.4f, %.4f, %.4f]\n",
                     dev_out.confidences[0], dev_out.confidences[1], dev_out.confidences[2],
                     dev_out.confidences[3], dev_out.confidences[4]);
+        {
+            auto read_f32_ch0 = [&](uint32_t off) {
+                float v[4]{};
+                sess.read_dram(0, 0, plan.scratch_dram_addr + off, reinterpret_cast<uint8_t *>(v), sizeof(v));
+                return std::array<float, 4>{v[0], v[1], v[2], v[3]};
+            };
+            auto read_bf16_ch0 = [&](uint32_t off) {
+                uint16_t raw[4]{};
+                sess.read_dram(0, 0, plan.scratch_dram_addr + off, reinterpret_cast<uint8_t *>(raw), sizeof(raw));
+                std::array<float, 4> v{};
+                for (size_t i = 0; i < 4; ++i) {
+                    uint32_t u = uint32_t(raw[i]) << 16;
+                    std::memcpy(&v[i], &u, 4);
+                }
+                return v;
+            };
+            auto rem = read_f32_ch0(0x060000u);
+            auto xst = read_bf16_ch0(0x000000u);
+            auto ffn = read_f32_ch0(0x010000u);
+            auto col = read_bf16_ch0(0x020000u);
+            auto hnm = read_bf16_ch0(0x030000u);
+            std::printf("  [diag] remAcc[0..3]=%.4f %.4f %.4f %.4f\n", rem[0], rem[1], rem[2], rem[3]);
+            std::printf("  [diag] xStrm0[0..3]=%.4f %.4f %.4f %.4f\n", xst[0], xst[1], xst[2], xst[3]);
+            std::printf("  [diag] ffnAcc[0..3]=%.4f %.4f %.4f %.4f\n", ffn[0], ffn[1], ffn[2], ffn[3]);
+            std::printf("  [diag] outCol[0..3]=%.4f %.4f %.4f %.4f\n", col[0], col[1], col[2], col[3]);
+            std::printf("  [diag] hNorm0[0..3]=%.4f %.4f %.4f %.4f\n", hnm[0], hnm[1], hnm[2], hnm[3]);
+            float pr[16]{};
+            sess.read_dram(0, 0, plan.scratch_dram_addr + 0x070000u, reinterpret_cast<uint8_t *>(pr), sizeof(pr));
+            std::printf("  [probes] L0: hNormA=%.4f attnOut=%.4f xPostA=%.4f hNormF=%.4f shOut=%.4f mxAcc=%.4f ffnAR=%.4f | xL0=%.4f xL1=%.4f xL2=%.4f\n",
+                        pr[0], pr[1], pr[2], pr[3], pr[4], pr[5], pr[6], pr[7], pr[8], pr[9]);
+        }
 
         if (sim_path) {
             std::printf("SIM MODE DS_OP_STEP_DSPARK COMPLETED WITHOUT STALL!\n");
