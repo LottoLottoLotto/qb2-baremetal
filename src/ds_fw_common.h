@@ -1,0 +1,426 @@
+// SPDX-FileCopyrightText: 2026 Tenstorrent USA, Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// Shared host/device ABI, L1 memory map, DRAM descriptors, and zero-fdiv/zero-fsqrt FP32 math
+// primitives for the DeepSeek-V4.1-Flash 4-chip Blackhole persistent decode overlay.
+//
+// Compiles cleanly under both x86_64 g++ (-std=gnu++20 -Wall -Wextra -Wpedantic -Wconversion -Wshadow -Werror)
+// and SFPI riscv-tt-elf-g++ (-mcpu=tt-bh -Wall -Wextra -Werror).
+#pragma once
+
+#include <stddef.h>
+#include <stdint.h>
+
+// ============================================================================
+// DeepSeek-V4.1-Flash Model Constants (4-chip Blackhole p300c, 120 cores/chip)
+// ============================================================================
+#define DS_NUM_LAYERS 40u
+#define DS_DSPARK_LAYERS 3u
+#define DS_TOTAL_LAYERS (DS_NUM_LAYERS + DS_DSPARK_LAYERS) // 40 main + 3 DSpark (mtp.0..2)
+
+#define DS_DIM 5120u                  // hidden_size (160 tiles of 32)
+#define DS_DIM_TILES 160u             // 5120 / 32
+#define DS_HC_MULT 4u                 // 4-stream Sinkhorn hyper-connections
+#define DS_VOCAB 129280u              // total vocab size
+#define DS_VOCAB_CHIP 32320u          // 129280 / 4 chips (1,010 tiles/chip)
+#define DS_MAX_CORES 140u             // up to 140 cores (120 on 12-col p300c QB2, 8 on ttsim)
+#define DS_MAX_CHIPS 4u               // 4-chip QB2 ring
+#define DS_MAX_ROWS 8u                // up to 8 decode rows (B=1 plain, 6-row DSpark block_size=5 verify)
+
+// MLA / DSA Attention Constants
+#define DS_ATTN_HEADS 64u             // 16 heads/chip
+#define DS_ATTN_HEADS_CHIP 16u
+#define DS_HEAD_DIM 512u              // shared latent KV vector width
+#define DS_SWA_WINDOW 128u            // sliding window size
+#define DS_SWA_RING 160u              // ring capacity (128 window + 32 speculative rollback margin)
+#define DS_FAR_CHOSEN 512u            // top-512 far KV positions selected by DSA chooser
+#define DS_INDEX_HEADS 32u
+#define DS_INDEX_DIM 128u
+#define DS_MAX_CTX 8192u              // default single-token far-KV capacity (extensible to 32768)
+
+// MoE + MXFP4 Expert Constants (native 4-bit E2M1 + E8M0 scale/32 inputs)
+#define DS_NUM_EXPERTS 384u           // routed experts per main layer (40 * 384 = 15,360 total)
+#define DS_DSPARK_EXPERTS 128u        // routed experts per DSpark layer (3 * 128 = 384 total)
+#define DS_TOP_K 6u                   // active routed experts per token
+#define DS_DSPARK_TOP_K 3u            // active routed experts per DSpark token
+#define DS_MOE_HIDDEN 2304u           // total SwiGLU intermediate dim
+#define DS_MOE_HIDDEN_CHIP 576u       // 2304 / 4 chips (18 tiles of 32 per chip)
+#define DS_MOE_HIDDEN_TILES_CHIP 18u
+#define DS_MAX_UNIQUE_EXPERTS 48u     // max unique experts across DS_MAX_ROWS=8 tokens (8 * 6)
+
+// MXFP4 DRAM Page Layout (identical to deepseek_v41/store.py & mxfp4.h):
+//   16 tiles/page x (512 B E2M1 nibbles in face order + 32 B E8M0 scales) = 8,704 B/page.
+//   540 pages/chip/expert:
+//     pages   0..179 : w1 (18 out tiles x 10 pages of 16 K-tiles)
+//     pages 180..359 : w3 (18 out tiles x 10 pages of 16 K-tiles)
+//     pages 360..519 : w2 (160 out tiles, input tiles 0..15)
+//     pages 520..539 : w2 (20 pages x 8 out tiles, input tiles 16..17)
+#define DS_MXFP4_TILES_PER_PAGE 16u
+#define DS_MXFP4_NIBBLE_TILE_BYTES 512u
+#define DS_MXFP4_SCALE_TILE_BYTES 32u
+#define DS_MXFP4_TILE_BYTES 544u      // 512 + 32
+#define DS_MXFP4_PAGE_BYTES 8704u     // 16 * 544 B
+#define DS_MXFP4_SLOT_PAGES 540u
+#define DS_MXFP4_SLOT_BYTES (DS_MXFP4_SLOT_PAGES * DS_MXFP4_PAGE_BYTES) // 4,700,160 B (~4.4824 MiB/chip)
+#define DS_BFP4_STAGE_TILE_BYTES 576u // 64 B exponents (scale+1) + 512 B E2M1 nibbles
+#define DS_BFP8_TILE_BYTES 1088u      // 64 B exponents + 1024 B mantissas
+
+// ============================================================================
+// DeepSeek-V4.1-Flash Persistent Decode Overlay L1 Memory Map (1.5 MiB/core)
+//
+//   0x000000..0x02C000 (176 KiB): brisc_ds_dec code/data (ARC 0x10..0x1F reserved!)
+//   0x02C000..0x038000 ( 48 KiB): Reserved BRISC growth / stack headroom
+//   0x038000..0x038400 (  1 KiB): DsDecodeConfig (static per-core / per-chip config)
+//   0x038400..0x038C00 (  2 KiB): DsStepMailbox (host <-> BRISC root-L1 MMIO doorbell + router picks)
+//   0x038C00..0x03A000 (  5 KiB): DsLayerDesc[43] (43 * 112 B = 4,816 B <= 5,120 B)
+//   0x03A000..0x03A400 (  1 KiB): DsWorkerMailbox (5-RISC lockstep control)
+//   0x03A400..0x03B000 (  3 KiB): DsMxfp4OpDesc + DsHc4OpDesc + profiling counters
+//   0x03B000..0x03C000 (  4 KiB): Sync barrier (go/arr[140*16]) + ERISC1 done[4*16] + ERISC1 trig[4*32]
+//   0x03C000..0x040000 ( 16 KiB): Local Sinkhorn 4-stream shard + RMSNorm weights / partial sums
+//   0x040000..0x068000 (160 KiB): X_ACT_L1 (BF16 activations, up to 8 rows x 5120 = 80 KiB x2 ping-pong)
+//   0x068000..0x0C0000 (352 KiB): Y_L1 / ERISC1 4-chip collective buffer (4 chips x 80 KiB + 32 KiB pad)
+//   0x0C0000..0x0D4000 ( 80 KiB): MXFP4_PAGE_RING (double-buffered 8,704 B pages: 4 slots x 16 KiB + staging)
+//   0x0D4000..0x10C000 (224 KiB): MXFP4_EXPAND_L1 (expanded BFP8 weight tiles, up to 200 tiles x 1,088 B)
+//   0x10C000..0x11C000 ( 64 KiB): OUT_RING (4 slots x 16 KiB FP32 matmul outputs)
+//   0x11C000..0x157000 (236 KiB): SCRATCH_L1 (MLA/DSA SWA-128 KV/scores, router scores, top-64 heaps)
+//   0x157000..0x15C000 ( 20 KiB): NCRISC code/data
+//   0x15C000..0x163000 ( 28 KiB): TRISC0 code/data
+//   0x163000..0x170000 ( 52 KiB): TRISC1 code/data
+//   0x170000..0x177000 ( 28 KiB): TRISC2 code/data
+//   0x177000..0x17F000 ( 32 KiB): Reserved / extra staging
+//   0x17F000..0x180000 (  4 KiB): Resident nc_tramp (UNTOUCHED!)
+// ============================================================================
+#define DS_L1_CFG_ADDR         0x038000u // 1,024 B: DsDecodeConfig
+#define DS_L1_STEP_MB_ADDR     0x038400u // 2,048 B: DsStepMailbox (host MMIO on Lead Core 0)
+#define DS_L1_LAYERS_ADDR      0x038C00u // 5,120 B: DsLayerDesc[43]
+#define DS_L1_WORKER_MB_ADDR   0x03A000u // 1,024 B: DsWorkerMailbox
+#define DS_L1_MXFP4_DESC_ADDR  0x03A400u //   256 B: DsMxfp4OpDesc
+#define DS_L1_HC4_DESC_ADDR    0x03A500u //   256 B: DsHc4OpDesc
+#define DS_L1_PROF_ADDR        0x03A800u //   256 B: 32 x uint64_t cycle counters
+#define DS_L1_SYNC_GO_ADDR     0x03B000u //    64 B: barrier go epoch
+#define DS_L1_ETH_DONE_ADDR    0x03B040u //    64 B: 4 x 16 B ERISC1 completion slots
+#define DS_L1_ETH_TRIG_ADDR    0x03B080u //   128 B: 4 x 32 B ERISC1 trigger staging
+#define DS_L1_SYNC_ARR_ADDR    0x03B100u // 2,240 B: 140 x 16 B barrier arrival slots
+#define DS_L1_SCALAR_ADDR      0x03BA00u // 1,536 B: inv_rms[8], partial_sq[140], flags
+#define DS_L1_HC4_STREAMS_ADDR 0x03C000u // 16 KiB: local 4-stream shard + norm weight slice
+#define DS_L1_X_ACT_ADDR       0x040000u // 160 KiB: BF16 activation buffer
+#define DS_L1_Y_ADDR           0x068000u // 352 KiB: ERISC1 4-chip collective buffer (4 x 88 KiB)
+#define DS_L1_MXFP4_RING_ADDR  0x0C0000u //  80 KiB: double-buffered MXFP4 8,704 B page ring + BFP4_b staging
+#define DS_L1_MXFP4_EXP_ADDR   0x0D4000u // 224 KiB: expanded BFP8/FP32 weight tiles
+#define DS_L1_OUT_RING_ADDR    0x10C000u //  64 KiB: 4 x 16 KiB FP32 output ring
+#define DS_L1_SCRATCH_ADDR     0x11C000u // 236 KiB: MLA/DSA KV/scores & general scratch
+
+#define DS_L1_NCRISC_ADDR      0x157000u // 20 KiB
+#define DS_L1_TRISC0_ADDR      0x15C000u // 28 KiB
+#define DS_L1_TRISC1_ADDR      0x163000u // 52 KiB
+#define DS_L1_TRISC2_ADDR      0x170000u // 28 KiB
+#define DS_L1_TRAMP_ADDR       0x17F000u //  4 KiB (resident nc_tramp)
+
+// MXFP4 L1 double-buffer layout inside DS_L1_MXFP4_RING_ADDR (80 KiB):
+//   +0x00000 .. +0x04800 (18 KiB): Raw DRAM page slot 0 (8,704 B, 64B aligned, padded to 9 KiB)
+//   +0x04800 .. +0x09000 (18 KiB): Raw DRAM page slot 1 (8,704 B, 64B aligned, padded to 9 KiB)
+//   +0x09000 .. +0x0D800 (18 KiB): Staged BFP4_b tile slot 0 (16 x 576 B = 9,216 B)
+//   +0x0D800 .. +0x12000 (18 KiB): Staged BFP4_b tile slot 1 (16 x 576 B = 9,216 B)
+//   +0x12000 .. +0x14000 ( 8 KiB): Aux staging / tile index metadata
+#define DS_MXFP4_RAW_SLOT_STRIDE   0x004800u // 18,432 B (>= 8,704 B)
+#define DS_MXFP4_STAGE_BASE_OFF    0x009000u
+#define DS_MXFP4_STAGE_SLOT_STRIDE 0x004800u // 18,432 B (>= 16 * 576 = 9,216 B)
+#define DS_OUT_RING_SLOTS          4u
+#define DS_OUT_RING_STRIDE         0x004000u // 16,384 B
+
+// Boot sentinel written to DsStepMailbox::done on Lead Core 0 after all 120 cores + 4 workers are ready.
+#define DS_BOOT_READY_MAGIC 0xB007D541u
+
+// Worker RISC IDs (compiled via -DDS_WORKER_RISC=1|2|3|4)
+#define DS_RISC_NCRISC 1u
+#define DS_RISC_TRISC0 2u
+#define DS_RISC_TRISC1 3u
+#define DS_RISC_TRISC2 4u
+
+// Tensix internal semaphores (used by TRISC0/1/2 lockstep pipelines)
+#define DS_SEM_EMPTY  (1u << 1)
+#define DS_SEM_FILLED (1u << 2)
+#define DS_SEM_STAGE  (1u << 3)
+
+// Host -> BRISC top-level opcodes (DsStepMailbox::op)
+#define DS_OP_STOP                 0xFFFFFFFFu
+#define DS_OP_TRAMPOLINE           0xFFFFFFFEu
+#define DS_OP_STEP_DECODE          1u // Autonomous 40-layer decode (B=1 or DSpark 6-row verify)
+#define DS_OP_STEP_DSPARK          2u // 3-layer DSpark draft (block_size=5 + Markov head)
+#define DS_OP_UNIT_HC4_RMSNORM_AR  10u // Stage-1 unit test: 4-chip hc_mult=4 RMSNorm + ERISC1 AllReduce
+#define DS_OP_UNIT_MXFP4_TILE      11u // Stage-1 unit test: MXFP4 8,704 B page unpack + FPU matmul
+
+// BRISC -> 4-RISC Worker opcodes (DsWorkerMailbox::cmd)
+#define DS_WCMD_STOP                0xFFFFFFFFu
+#define DS_WCMD_HC4_RMSNORM         1u // hc_mult=4 Sinkhorn pre-combine + RMSNorm (phase 0=sumsq, 1=norm)
+#define DS_WCMD_AR_SUM_F32          2u // 4-chip FP32 reduction sum over ERISC1 All-Gather slots
+#define DS_WCMD_MXFP4_UNPACK_MATMUL 3u // 182-cycle MXFP4 SFPU unpack + Tensix FPU MVMUL
+
+// Layer flags in DsLayerDesc::flags
+#define DS_LAYER_FLAG_HAS_FAR_SRC   (1u << 0) // Source layer (2, 8, 14, 20)
+#define DS_LAYER_FLAG_HAS_FAR_CHOOS (1u << 1) // Chooser layer (2, 8, 14, 20, 24, 28, 32, 36)
+#define DS_LAYER_FLAG_FAR_RATIO2    (1u << 2) // 2:1 token pooling (layers 2, 8, 14)
+#define DS_LAYER_FLAG_HAS_ENGRAM    (1u << 3) // Engram residual injection (layers 1, 14)
+#define DS_LAYER_FLAG_DSPARK        (1u << 4) // DSpark drafter layer (mtp.0..2)
+
+// ============================================================================
+// Shared Host/Device ABI Structs
+// ============================================================================
+
+// Static per-core / per-chip configuration written at DS_L1_CFG_ADDR by fast_boot_image.
+struct alignas(16) DsDecodeConfig {
+    uint32_t core_rank;          // 0 .. num_cores-1
+    uint32_t num_cores;          // 120 (p300c QB2), 140 (native), or 8 (ttsim)
+    uint32_t chip_rank;          // 0 .. 3 (ring-ordered)
+    uint32_t num_chips;          // 1 or 4
+    uint32_t my_coord;           // NOC0 coord x | (y << 6)
+    uint32_t lead_coord;         // Core 0 NOC0 coord
+    uint32_t lead_noc1_coord;    // Core 0 NOC1 coord (for ERISC1)
+    uint32_t is_silicon;         // 1 on silicon, 0 on ttsim
+
+    uint32_t dram_noc0[8];       // balanced NOC0 coords for GDDR6 channels 0..7
+    uint32_t dram_noc1[8];       // NOC1 coords for GDDR6 channels 0..7
+    uint32_t eth_noc1[4];        // 4 local ERISC1 NOC1 coords (CW0, CW1, CCW0, CCW1)
+
+    uint32_t num_rects;          // <= 4 harvested NOC0 multicast rectangles
+    uint32_t rects[4][4];        // {x0, y0, x1, y1}
+
+    // Global DRAM base addresses (32-bit byte offset per GDDR6 channel; channels 0..7 striped):
+    uint32_t expert_pool_dram_addr;   // base of on-card MXFP4 expert slot pool
+    uint32_t expert_pool_num_slots;   // resident slots (e.g. 5,710 with DSpark, 6,280 plain)
+    uint32_t expert_table_dram_addr;  // DsExpertSlotTable[DS_NUM_LAYERS] in DRAM ch0
+    uint32_t lm_head_dram_addr;       // [32320, 5120] BFP8/BF16 target LM head (8-ch striped)
+    uint32_t draft_lm_head_dram_addr; // [32320, 5120] BFP4 DSpark LM head (8-ch striped)
+    uint32_t final_norm_dram_addr;    // FP32[5120] final RMSNorm weight
+    uint32_t embed_in_dram_addr;      // [DS_MAX_ROWS, 5120] BF16 host-staged token embeddings
+    uint32_t logits_out_dram_addr;    // [DS_MAX_ROWS, 32320] FP32 per-chip logits (8-ch striped)
+    uint32_t scratch_dram_addr;       // 8-ch striped general decode scratch
+
+    uint32_t grid_row;
+    uint32_t grid_col;
+    uint32_t grid_rows;
+    uint32_t grid_cols;
+    uint32_t all_coords[DS_MAX_CORES]; // NOC0 coord of every active core
+};
+static_assert(sizeof(DsDecodeConfig) <= 1024u, "DsDecodeConfig exceeds 1 KiB L1 slot");
+
+// Per-layer DRAM layout descriptor (40 main layers + 3 DSpark layers = 43 entries at DS_L1_LAYERS_ADDR).
+struct alignas(16) DsLayerDesc {
+    uint32_t layer_idx;          // 0..39 main, 40..42 DSpark
+    uint32_t flags;              // DS_LAYER_FLAG_*
+    uint32_t num_experts;        // 384 (main) or 128 (DSpark)
+    uint32_t top_k;              // 6 (main) or 3 (DSpark)
+
+    // MLA / DSA Attention FP8 E4M3 weights (8-channel striped):
+    uint32_t attn_wq_a_addr;     // [1280, 5120] FP8
+    uint32_t attn_wkv_addr;      // [512, 5120] FP8
+    uint32_t attn_wq_b_addr;     // [8192, 1280] FP8 (chip quarter)
+    uint32_t attn_wo_a_addr;     // [2048, 4096] FP8 (2 groups/chip)
+    uint32_t attn_wo_b_addr;     // [5120, 2048] FP8 (RowParallel -> AllReduce)
+    uint32_t attn_meta_addr;     // q_norm[1280], kv_norm[512], attn_sink[64], scales
+
+    // KV Cache addresses (DRAM):
+    uint32_t swa_ring_addr;      // [160, 512] BF16 SWA-128 ring (160 KiB/layer)
+    uint32_t far_kv_addr;        // [capacity, 512] BF16 (0 if not a source layer)
+    uint32_t far_idx_addr;       // [capacity, 128] BF16 (0 if not a source layer)
+    uint32_t far_proj_addr;      // compressor + indexer weights (0 if neither src nor chooser)
+
+    // Sinkhorn hc_mult=4 hyper-connections + RMSNorm + Router:
+    uint32_t hc_attn_addr;       // fn[24, 20480] FP32 + scale[3] + base[24] + attn_norm[5120]
+    uint32_t hc_ffn_addr;        // fn[24, 20480] FP32 + scale[3] + base[24] + ffn_norm[5120]
+    uint32_t router_gate_addr;   // [768, 5120] BF16 (this layer's 384 + next layer's 384 lookahead!)
+    uint32_t router_bias_addr;   // [384] FP32
+
+    // Shared Expert (BFP8/FP8, 8-channel striped):
+    uint32_t shared_w1_addr;     // [576, 5120]
+    uint32_t shared_w3_addr;     // [576, 5120]
+    uint32_t shared_w2_addr;     // [5120, 576] (RowParallel -> AllReduce)
+
+    // Routed Expert Slot Table + optional Engram:
+    uint32_t expert_table_addr;  // DsExpertSlotTable for this layer (384 x uint32_t DRAM addrs)
+    uint32_t engram_wkv_addr;    // [25600, 6144] BFP8 (layers 1 & 14 only, else 0)
+    uint32_t engram_gate_addr;   // q_weight * k_weight [4, 5120] FP32
+    uint32_t _pad[4];
+};
+static_assert(sizeof(DsLayerDesc) == 112u, "DsLayerDesc must be 112 B");
+static_assert(DS_TOTAL_LAYERS * sizeof(DsLayerDesc) <= 5120u, "43 DsLayerDescs exceed 5 KiB L1 slot");
+
+// On-card MXFP4 Expert Slot Table for one layer (384 experts -> 1,536 B, 64B aligned).
+// slot_dram_addr[e] == 0 means expert e is NOT resident on card and must be DMA'd by host.
+// Non-zero value is the exact 8-channel striped DRAM base address of the 540-page MXFP4 slot.
+struct alignas(64) DsExpertSlotTable {
+    uint32_t slot_dram_addr[DS_NUM_EXPERTS]; // 384 * 4 = 1,536 B
+};
+static_assert(sizeof(DsExpertSlotTable) == 1536u, "DsExpertSlotTable must be 1,536 B");
+
+// Host <-> BRISC persistent root-L1 MMIO handshake mailbox at DS_L1_STEP_MB_ADDR (2 KiB).
+//
+// Autonomous 40-layer expert-streaming handshake:
+//   1. Host writes step params (op, m_rows, start_pos, max_layers, ...) and increments `go` LAST.
+//   2. For each layer l in [0..max_layers-1]:
+//      a. BRISC computes router top-6 picks (plus next-layer lookahead picks) and writes
+//         `router_layer = l`, `num_unique_experts`, `unique_expert_ids[]`, `router_picks[][]`,
+//         `router_weights[][]`, then increments `router_seq` (with FENCE).
+//      b. Host PCIe DMA feeder polls `router_seq` via BAR0 window-0 root L1 read, checks its
+//         LRU/LFU resident slot table, DMAs any missing MXFP4 experts (4.48 MiB/chip each) into
+//         evicted GDDR6 slots across all 4 chips in parallel, writes resolved `slot_addrs[0..N-1]`
+//         (and `missing_mask`), and sets `slots_ready_seq = router_seq`.
+//      c. While host DMAs missing experts, BRISC overlaps shared-expert SwiGLU + ERISC1 All-Reduce.
+//      d. Once `slots_ready_seq == router_seq`, BRISC executes fused MXFP4 SwiGLU on all 120 cores!
+//   3. After final layer + LM head, Lead Core 0 writes `done = go`.
+struct alignas(64) DsStepMailbox {
+    // Host -> Device doorbell (offset 0x000)
+    volatile uint32_t go;              // monotonic step sequence (host writes LAST)
+    volatile uint32_t done;            // Lead Core 0 writes DS_BOOT_READY_MAGIC on boot, then `go` on step end
+    uint32_t op;                       // DS_OP_*
+    uint32_t m_rows;                   // 1 (B=1 decode) .. 8 (DSpark block_size=5 => 6 rows verify)
+    uint32_t start_pos;                // absolute sequence position of row 0
+    uint32_t max_layers;               // 40 (or < 40 for debug)
+    uint32_t flags;                    // bit 0 = run_lm_head, bit 1 = host_dma_bypass (all resident/unit test)
+    uint32_t unit_arg0;                // unit test parameter (e.g., tile count or DRAM src addr)
+    uint32_t unit_arg1;                // unit test parameter (e.g., eps bits or page count)
+    uint32_t unit_arg2;                // unit test parameter
+    uint32_t unit_arg3;                // unit test parameter
+    uint32_t _pad_hdr[5];
+
+    // Device -> Host router-out stream (offset 0x040, 16B aligned)
+    volatile uint32_t router_seq;      // monotonic counter incremented by BRISC when picks are ready
+    uint32_t router_layer;             // current layer l (0..39)
+    uint32_t num_unique_experts;       // number of unique routed experts in [0..DS_MAX_UNIQUE_EXPERTS]
+    uint32_t next_layer_hint_cnt;      // lookahead guesses for layer l+1
+    uint16_t unique_expert_ids[DS_MAX_UNIQUE_EXPERTS]; // 96 B: sorted unique expert IDs for layer l
+    uint16_t next_layer_hint_ids[16];                  // 32 B: top lookahead expert IDs for layer l+1
+    uint16_t router_picks[DS_MAX_ROWS][DS_TOP_K];      // 96 B: [8][6] expert IDs per token
+    float router_weights[DS_MAX_ROWS][DS_TOP_K];       // 192 B: [8][6] normalized weights (x1.5 scale)
+
+    // Host -> Device expert-slots-ready ack (offset 0x1E0, aligned to 64B at 0x200)
+    uint32_t _pad_rtr[8];
+    volatile uint32_t slots_ready_seq; // host writes == router_seq once all missing experts are DMA'd
+    uint32_t missing_dma_count;        // telemetry: how many experts host DMA'd for this layer
+    uint32_t missing_mask;             // bit i = 1 if unique_expert_ids[i] could not be loaded (skip)
+    uint32_t _pad_ack;
+    uint32_t slot_addrs[DS_MAX_UNIQUE_EXPERTS]; // 192 B: resolved DRAM base addr for each unique expert
+
+    // Device -> Host cycle telemetry (offset 0x2D0)
+    uint32_t total_cycles;
+    uint32_t eth_cycles;
+    uint32_t host_wait_cycles;         // cycles BRISC waited for slots_ready_seq after shared-expert overlap
+    uint32_t compute_cycles;           // cycles spent in HC4/RMSNorm/MXFP4 compute
+};
+static_assert(sizeof(DsStepMailbox) <= 2048u, "DsStepMailbox exceeds 2 KiB L1 slot");
+
+// 5-RISC lockstep worker mailbox at DS_L1_WORKER_MB_ADDR (1 KiB).
+struct alignas(64) DsWorkerMailbox {
+    volatile uint32_t go;
+    uint32_t cmd;                      // DS_WCMD_*
+    uint32_t arg0;
+    uint32_t arg1;
+    uint32_t arg2;
+    uint32_t arg3;
+    uint32_t core_rank;
+    uint32_t num_cores;
+
+    alignas(16) volatile uint32_t w_ready;
+    uint32_t _p0[3];
+    alignas(16) volatile uint32_t w_free;
+    uint32_t _p1[3];
+    alignas(16) volatile uint32_t out_ready;
+    uint32_t _p2[3];
+    alignas(16) volatile uint32_t out_free;
+    uint32_t _p3[3];
+    alignas(16) volatile uint32_t sem_init_done;
+    uint32_t _p4[3];
+    alignas(16) volatile uint32_t done[5];      // indexed by DS_RISC_* (1..4)
+    uint32_t _p5[3];
+    alignas(16) volatile uint32_t heartbeat[5]; // indexed by DS_RISC_* (1..4)
+    uint32_t _p6[3];
+};
+static_assert(sizeof(DsWorkerMailbox) <= 1024u, "DsWorkerMailbox exceeds 1 KiB L1 slot");
+
+// Descriptor for DS_WCMD_HC4_RMSNORM at DS_L1_HC4_DESC_ADDR (256 B).
+struct alignas(64) DsHc4OpDesc {
+    uint32_t phase;          // 0 = combine 4 streams + local sum_sq; 1 = scale by inv_rms * weight
+    uint32_t n_elems;        // elements owned by this core (e.g. 48 or 64, multiple of 4)
+    uint32_t streams_l1;     // base of 4-stream BF16 shard [4][n_elems]
+    uint32_t weight_l1;      // FP32 RMSNorm weight slice [n_elems]
+    uint32_t out_bf16_l1;    // output normalized BF16 slice [n_elems]
+    uint32_t tmp_f32_l1;     // FP32 pre-combined vector [n_elems]
+    uint32_t pre_bits[DS_HC_MULT]; // FP32 bit patterns of Sinkhorn pre[0..3]
+    uint32_t inv_rms_bits;   // FP32 bit pattern of 1 / sqrt(mean_sq + eps)
+    volatile uint32_t sum_sq_bits; // output: FP32 bit pattern of this core's partial sum of squares
+    uint32_t _pad[4];
+};
+static_assert(sizeof(DsHc4OpDesc) <= 256u, "DsHc4OpDesc exceeds 256 B");
+
+// Descriptor for DS_WCMD_MXFP4_UNPACK_MATMUL at DS_L1_MXFP4_DESC_ADDR (256 B).
+struct alignas(64) DsMxfp4OpDesc {
+    uint32_t num_pages;      // number of 8,704 B MXFP4 pages to stream (16 tiles/page)
+    uint32_t tiles_per_page; // 16 (or fewer for unit tests, multiple of 4)
+    uint32_t do_matmul;      // 0 = unpack-only (BFP4->FP32/BFP8), 1 = unpack + FPU MVMUL
+    uint32_t from_dram;      // 0 = pages already in DS_L1_MXFP4_RING_ADDR, 1 = NCRISC reads DRAM
+    uint32_t dram_noc1;      // DRAM channel NOC1 coord (when from_dram==1)
+    uint32_t dram_base_addr; // DRAM base address of first 8,704 B page
+    uint32_t x_act_l1;       // BF16 activation vector in L1 (tiled)
+    uint32_t exp_out_l1;     // L1 destination for expanded weight tiles (DS_L1_MXFP4_EXP_ADDR)
+    uint32_t mm_out_l1;      // L1 destination for FP32 matmul output (DS_L1_OUT_RING_ADDR)
+    uint32_t k_tiles;        // K tiles for MVMUL (multiple of 4)
+    uint32_t _pad[6];
+};
+static_assert(sizeof(DsMxfp4OpDesc) <= 256u, "DsMxfp4OpDesc exceeds 256 B");
+
+// ============================================================================
+// Exact Zero-fdiv / Zero-fsqrt FP32 Device Math Primitives
+// (Bit-identical on RISC-V firmware and x86_64 host)
+// ============================================================================
+namespace ds_math {
+
+static inline uint32_t f2u(float x) {
+    union {
+        float f;
+        uint32_t u;
+    } v = {x};
+    return v.u;
+}
+
+static inline float u2f(uint32_t u) {
+    union {
+        uint32_t u;
+        float f;
+    } v = {u};
+    return v.f;
+}
+
+static inline float bf16_to_f32(uint16_t b) {
+    return u2f(uint32_t(b) << 16);
+}
+
+static inline uint16_t f32_to_bf16(float x) {
+    uint32_t u = f2u(x);
+    const uint32_t lsb = (u >> 16) & 1u;
+    u += 0x7FFFu + lsb;
+    return uint16_t(u >> 16);
+}
+
+// Exact FP32 reciprocal 1/x (3 NR iterations, < 1e-7 rel error, ZERO fdiv!)
+static inline float fast_rcp(float x) {
+    const uint32_t ux = f2u(x);
+    const uint32_t sgn = ux & 0x80000000u;
+    const float a = u2f(ux & 0x7FFFFFFFu);
+    float y = u2f(0x7EF311C3u - (ux & 0x7FFFFFFFu));
+    y = y * (2.0f - a * y);
+    y = y * (2.0f - a * y);
+    y = y * (2.0f - a * y);
+    return u2f(f2u(y) | sgn);
+}
+
+// Exact FP32 inverse square root 1/sqrt(x) for x > 0 (3 NR iterations, < 1e-7 rel error, ZERO fsqrt/fdiv!)
+static inline float fast_rsqrt(float x) {
+    const float half_x = 0.5f * x;
+    float y = u2f(0x5F375A86u - (f2u(x) >> 1));
+    y = y * (1.5f - half_x * y * y);
+    y = y * (1.5f - half_x * y * y);
+    y = y * (1.5f - half_x * y * y);
+    return y;
+}
+
+} // namespace ds_math
