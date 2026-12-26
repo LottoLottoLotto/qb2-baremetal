@@ -98,6 +98,117 @@ void ds_ttmx_pack(const uint64_t *weights, const uint8_t *scales, const int32_t 
     }
 }
 
+namespace {
+
+// Cached exact store.py::layout() index tables (per-matrix offsets starting at 0 so each matrix
+// can be packed directly from its safetensors mmap view with zero extra 18 MiB concatenation).
+struct DsMxfp4PackLayout {
+    std::array<std::vector<int32_t>, DS_NUM_CHIPS> w13_from;  // 180 * 1024
+    std::array<std::vector<int32_t>, DS_NUM_CHIPS> w13_sfrom; // 180 * 512
+    std::array<std::vector<int32_t>, DS_NUM_CHIPS> w2_from;   // 180 * 1024 (160 + 20)
+    std::array<std::vector<int32_t>, DS_NUM_CHIPS> w2_sfrom;  // 180 * 512
+
+    DsMxfp4PackLayout() {
+        auto fill_tile = [](std::vector<int32_t> &vf, std::vector<int32_t> &sf, size_t page, uint32_t t,
+                            uint32_t out_tile, uint32_t in_tile, uint32_t width_bytes, uint32_t scale_cols) {
+            const size_t vbase = page * 1024u + size_t(t) * 64u;
+            for (uint32_t face = 0u; face < 4u; ++face) {
+                for (uint32_t row = 0u; row < 16u; ++row) {
+                    const uint32_t line = 32u * out_tile + 16u * (face >> 1u) + row;
+                    const uint32_t byte_off = line * width_bytes + 16u * in_tile + 8u * (face & 1u);
+                    vf[vbase + size_t(face) * 16u + row] = static_cast<int32_t>(byte_off / 8u);
+                }
+            }
+            const size_t sbase = page * 512u + size_t(t) * 32u;
+            for (uint32_t row32 = 0u; row32 < 32u; ++row32) {
+                sf[sbase + row32] = static_cast<int32_t>((32u * out_tile + row32) * scale_cols + in_tile);
+            }
+        };
+
+        for (uint32_t chip = 0u; chip < DS_NUM_CHIPS; ++chip) {
+            w13_from[chip].resize(180u * 1024u);
+            w13_sfrom[chip].resize(180u * 512u);
+            w2_from[chip].resize(180u * 1024u);
+            w2_sfrom[chip].resize(180u * 512u);
+
+            // w1 / w3: 180 pages (18 out_tiles x 10 pages of 16 in_tiles), shape [2304, 2560] B, scale [2304, 160]
+            for (uint32_t p = 0u; p < 180u; ++p) {
+                const uint32_t out_tile = 18u * chip + (p / 10u);
+                const uint32_t in_base = 16u * (p % 10u);
+                for (uint32_t t = 0u; t < 16u; ++t) {
+                    fill_tile(w13_from[chip], w13_sfrom[chip], p, t, out_tile, in_base + t, 2560u, 160u);
+                }
+            }
+
+            // w2 part 1: 160 pages (out_tile = q, in_tile = 18*chip + t), shape [5120, 1152] B, scale [5120, 72]
+            for (uint32_t q = 0u; q < 160u; ++q) {
+                for (uint32_t t = 0u; t < 16u; ++t) {
+                    fill_tile(w2_from[chip], w2_sfrom[chip], q, t, q, 18u * chip + t, 1152u, 72u);
+                }
+            }
+
+            // w2 part 2: 20 pages (out_tile = 8*r + t/2, in_tile = 18*chip + 16 + t%2)
+            for (uint32_t r = 0u; r < 20u; ++r) {
+                for (uint32_t t = 0u; t < 16u; ++t) {
+                    fill_tile(w2_from[chip], w2_sfrom[chip], 160u + r, t, 8u * r + (t >> 1u),
+                              18u * chip + 16u + (t & 1u), 1152u, 72u);
+                }
+            }
+        }
+    }
+};
+
+const DsMxfp4PackLayout &mxfp4_pack_layout() {
+    static const DsMxfp4PackLayout layout;
+    return layout;
+}
+
+} // namespace
+
+bool ds_pack_expert_from_safetensors(const DsSafetensors &sf, uint16_t layer, uint16_t expert,
+                                     uint8_t *chip_dsts[DS_NUM_CHIPS], std::string *err) {
+    if (layer >= DS_NUM_LAYERS || expert >= DS_NUM_ROUTED_EXPERTS || chip_dsts == nullptr) {
+        if (err) *err = "ds_pack_expert_from_safetensors: invalid arguments";
+        return false;
+    }
+    const std::string base = "layers." + std::to_string(layer) + ".ffn.experts." + std::to_string(expert) + ".";
+    const DsTensorView *w1 = sf.find(base + "w1.weight");
+    const DsTensorView *s1 = sf.find(base + "w1.scale");
+    const DsTensorView *w2 = sf.find(base + "w2.weight");
+    const DsTensorView *s2 = sf.find(base + "w2.scale");
+    const DsTensorView *w3 = sf.find(base + "w3.weight");
+    const DsTensorView *s3 = sf.find(base + "w3.scale");
+    if (!w1 || !s1 || !w2 || !s2 || !w3 || !s3) {
+        if (err) *err = "ds_pack_expert_from_safetensors: missing tensor(s) under " + base;
+        return false;
+    }
+    if (w1->nbytes != DS_EXPERT_WEIGHT_BYTES || w2->nbytes != DS_EXPERT_WEIGHT_BYTES ||
+        w3->nbytes != DS_EXPERT_WEIGHT_BYTES || s1->nbytes != DS_EXPERT_SCALE_BYTES ||
+        s2->nbytes != DS_EXPERT_SCALE_BYTES || s3->nbytes != DS_EXPERT_SCALE_BYTES) {
+        if (err) *err = "ds_pack_expert_from_safetensors: unexpected tensor size under " + base;
+        return false;
+    }
+
+    const DsMxfp4PackLayout &lay = mxfp4_pack_layout();
+    const auto *w1_u64 = reinterpret_cast<const uint64_t *>(w1->data);
+    const auto *w2_u64 = reinterpret_cast<const uint64_t *>(w2->data);
+    const auto *w3_u64 = reinterpret_cast<const uint64_t *>(w3->data);
+
+    for (uint32_t chip = 0u; chip < DS_NUM_CHIPS; ++chip) {
+        if (chip_dsts[chip] == nullptr) {
+            if (err) *err = "ds_pack_expert_from_safetensors: null chip_dsts entry";
+            return false;
+        }
+        ds_ttmx_pack(w1_u64, s1->data, lay.w13_from[chip].data(), lay.w13_sfrom[chip].data(),
+                     chip_dsts[chip] + 0u * DS_EXPERT_PAGE, 180u);
+        ds_ttmx_pack(w3_u64, s3->data, lay.w13_from[chip].data(), lay.w13_sfrom[chip].data(),
+                     chip_dsts[chip] + 180u * DS_EXPERT_PAGE, 180u);
+        ds_ttmx_pack(w2_u64, s2->data, lay.w2_from[chip].data(), lay.w2_sfrom[chip].data(),
+                     chip_dsts[chip] + 360u * DS_EXPERT_PAGE, 180u);
+    }
+    return true;
+}
+
 // --- DsHugeBuffer ---
 
 DsHugeBuffer::~DsHugeBuffer() {
@@ -861,6 +972,14 @@ int32_t DsExpertStore::ensure_in_host(uint16_t layer, uint16_t expert, std::stri
             return -1;
         }
         stats_.disk_reads++;
+    } else if (sf_ != nullptr) {
+        uint8_t *ptrs[DS_NUM_CHIPS];
+        host_slot_ptrs(hslot, ptrs);
+        if (!ds_pack_expert_from_safetensors(*sf_, layer, expert, ptrs, err)) {
+            host_free_.push_back(hslot);
+            return -1;
+        }
+        stats_.disk_reads++;
     }
 
     host_meta_[hslot].key = DsExpertKey{layer, expert};
@@ -885,7 +1004,8 @@ size_t DsExpertStore::preload_hot_experts(const uint32_t counts[DS_NUM_LAYERS][D
         const uint32_t slot = card_free_.back();
         card_free_.pop_back();
 
-        if (load_bytes && packed_ != nullptr && packed_->contains(k.layer, k.expert)) {
+        const bool have_source = (packed_ != nullptr && packed_->contains(k.layer, k.expert)) || (sf_ != nullptr);
+        if (load_bytes && have_source) {
             const int32_t hslot = ensure_in_host(k.layer, k.expert, err);
             if (hslot < 0) {
                 card_free_.push_back(slot);
@@ -959,7 +1079,8 @@ bool DsExpertStore::require(uint16_t layer, const uint16_t *experts, size_t coun
             slot = static_cast<uint32_t>(victim);
         }
 
-        if (host_slots_ > 0u && packed_ != nullptr && packed_->contains(layer, e)) {
+        const bool have_source = (packed_ != nullptr && packed_->contains(layer, e)) || (sf_ != nullptr);
+        if (host_slots_ > 0u && have_source) {
             const int32_t hslot = ensure_in_host(layer, e, err);
             if (hslot < 0) {
                 card_free_.push_back(slot);

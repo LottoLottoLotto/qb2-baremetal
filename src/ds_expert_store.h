@@ -20,6 +20,8 @@ class TtQb2Session;
 
 namespace ds {
 
+class DsSafetensors;
+
 // Exact 64-bit checksum matching ttmx/models/deepseek_v41/expert_pack.c:ttmx_sum.
 // `words` must be a multiple of 8 (for one chip shard: DS_EXPERT_PIECE / 8 == 587,520).
 uint64_t ds_ttmx_sum(const uint64_t *data, size_t words) noexcept;
@@ -27,6 +29,11 @@ uint64_t ds_ttmx_sum(const uint64_t *data, size_t words) noexcept;
 // Exact 4-bit MXFP4 page packer matching expert_pack.c:ttmx_pack.
 void ds_ttmx_pack(const uint64_t *weights, const uint8_t *scales, const int32_t *from,
                   const int32_t *scale_from, uint8_t *to, size_t pages) noexcept;
+
+// Packs one routed MXFP4 expert directly from checkpoint safetensors into 4 chip shards
+// (540 * 8,704 B each), bit-exact with experts.bin / store.py::Packer.pack.
+bool ds_pack_expert_from_safetensors(const DsSafetensors &sf, uint16_t layer, uint16_t expert,
+                                     uint8_t *chip_dsts[DS_NUM_CHIPS], std::string *err = nullptr);
 
 // 2 MiB hugepage-aligned anonymous host memory (MAP_PRIVATE | MAP_ANONYMOUS, MADV_HUGEPAGE, MADV_DONTFORK).
 // Never backed by a file (avoids kernel 7.0 KMD pin hang on file-backed pages).
@@ -214,6 +221,7 @@ class DsExpertStore {
               uint64_t slot_dram_stride = 593920ull, bool populate_write = false, std::string *err = nullptr);
 
     void attach_packed_file(const DsPackedExpertsFile *packed) noexcept { packed_ = packed; }
+    void attach_safetensors(const DsSafetensors *sf) noexcept { sf_ = sf; }
     void set_upload_callback(UploadFn fn) { upload_fn_ = std::move(fn); }
 
     // Convenience: bind directly to a TtQb2Session via ds_upload_expert_to_slot.
@@ -293,6 +301,7 @@ class DsExpertStore {
     size_t host_chip_stride_ = 0u;
 
     const DsPackedExpertsFile *packed_ = nullptr;
+    const DsSafetensors *sf_ = nullptr;
     UploadFn upload_fn_;
 
     uint32_t ds_slot_table_[DS_NUM_LAYERS][DS_NUM_ROUTED_EXPERTS];

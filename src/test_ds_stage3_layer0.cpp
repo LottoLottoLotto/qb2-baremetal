@@ -494,8 +494,11 @@ static CpuLayer0RefResult run_cpu_layer0_ref(const ds::DsSafetensors &st, ds::Ds
     }
     const uint8_t *const c_ptrs[4] = {chip_ptrs[0], chip_ptrs[1], chip_ptrs[2], chip_ptrs[3]};
     for (uint32_t k = 0u; k < DS_TOP_K; ++k) {
-        if (!packed.read_expert(0u, res.top_ids[k], chip_ptrs, true, &err)) {
-            throw std::runtime_error("packed.read_expert failed: " + err);
+        const bool ok = packed.contains(0u, res.top_ids[k])
+                            ? packed.read_expert(0u, res.top_ids[k], chip_ptrs, true, &err)
+                            : ds::ds_pack_expert_from_safetensors(st, 0u, res.top_ids[k], chip_ptrs, &err);
+        if (!ok) {
+            throw std::runtime_error("load expert (" + std::to_string(res.top_ids[k]) + ") failed: " + err);
         }
         std::vector<float> ew1, ew3, ew2;
         unpack_expert_4chip_f32(c_ptrs, ew1, ew3, ew2);
@@ -635,6 +638,7 @@ int main() {
             throw std::runtime_error("store.init failed: " + err);
         }
         store.attach_packed_file(&packed);
+        store.attach_safetensors(&st);
         store.bind_session(sess);
 
         // Run Layer-0 decode twice: iter 0 = cold (DMAs 6 routed experts live via PCIe),

@@ -210,6 +210,30 @@ void test_packed_experts_and_store(const ds::DsSafetensors &st) {
                 "((%u,%u) & (%u,%u)) with all 8 chip checksums verified\n",
                 packed.num_experts(), e0.key.layer, e0.key.expert, e1.key.layer, e1.key.expert);
 
+    // Verify ds_pack_expert_from_safetensors is bit-exact with experts.bin on e0 (e.g. (0, 102)).
+    {
+        ds::DsHugeBuffer sf_buf;
+        if (!sf_buf.allocate(ds::DS_EXPERT_BYTES, false, &err)) {
+            fail("sf_buf allocate failed: " + err);
+        }
+        uint8_t *sf_ptrs[ds::DS_NUM_CHIPS];
+        for (uint32_t c = 0u; c < ds::DS_NUM_CHIPS; ++c) {
+            sf_ptrs[c] = sf_buf.data() + c * ds::DS_EXPERT_PIECE;
+        }
+        if (!ds::ds_pack_expert_from_safetensors(st, e0.key.layer, e0.key.expert, sf_ptrs, &err)) {
+            fail("ds_pack_expert_from_safetensors failed: " + err);
+        }
+        const size_t words = ds::DS_EXPERT_PIECE / sizeof(uint64_t);
+        for (uint32_t c = 0u; c < ds::DS_NUM_CHIPS; ++c) {
+            const uint64_t s = ds::ds_ttmx_sum(reinterpret_cast<const uint64_t *>(sf_ptrs[c]), words);
+            if (s != e0.sums[c]) {
+                fail("ds_pack_expert_from_safetensors checksum mismatch on chip " + std::to_string(c));
+            }
+        }
+        std::printf("[PASS] ds_pack_expert_from_safetensors(%u,%u): all 4 chip 64-bit ds_ttmx_sum checksums "
+                    "bit-exact with experts.bin\n", e0.key.layer, e0.key.expert);
+    }
+
     // Load expert_use.npy and test DsExpertStore LRU + hot preload + upload hook (CPU-only, no cards touched).
     uint32_t counts[ds::DS_NUM_LAYERS][ds::DS_NUM_ROUTED_EXPERTS];
     float share[ds::DS_NUM_LAYERS][ds::DS_NUM_ROUTED_EXPERTS];
@@ -223,6 +247,7 @@ void test_packed_experts_and_store(const ds::DsSafetensors &st) {
         fail("store.init failed: " + err);
     }
     store.attach_packed_file(&packed);
+    store.attach_safetensors(&st);
 
     size_t mock_uploads = 0u;
     store.set_upload_callback([&](uint32_t /*slot*/, uint64_t dram_addr,
