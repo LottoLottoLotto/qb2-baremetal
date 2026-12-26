@@ -245,17 +245,20 @@ void test_silicon_kv_cache() {
     CHECK(eng != nullptr);
     if (eng == nullptr) return;
 
-    // Build a deterministic 272-token prompt (256-token shared system prefix + 16-token user suffix)
+    // Build a realistic 272-token prompt (256-token repeated "The capital of France is" prefix + 16-token suffix)
     const int n_prefix = 256;
     const int n_suffix = 16;
     const int n_total = n_prefix + n_suffix;
+    static const int32_t kSeedToks[16] = {
+        0, 671, 6102, 294, 8760, 344, 11111, 16, 671, 6102, 294, 8760, 344, 11111, 16, 294
+    };
     std::vector<int32_t> prompt(static_cast<size_t>(n_total));
     prompt[0] = 0; // BOS
     for (int i = 1; i < n_total; ++i) {
-        prompt[static_cast<size_t>(i)] = 1000 + ((i * 73) % 4000);
+        prompt[static_cast<size_t>(i)] = kSeedToks[i % 16];
     }
 
-    // 1. Full continuous 272-token prefill (ground-truth reference next token)
+    // 1. Full continuous 272-token prefill (ground-truth reference) + 1 decode step for full 129280-logit PCC
     std::vector<float> ref_logits(129280u, 0.0f);
     CHECK(ds_engine_prefill(eng, prompt.data(), static_cast<size_t>(n_total),
                             ref_logits.data(), ref_logits.size()) == DS_OK);
@@ -286,11 +289,37 @@ void test_silicon_kv_cache() {
     int warm_tok = ds_engine_prefill_cached(eng, 0, prompt.data(), n_total, 0, &cached1, &st_warm);
     CHECK(cached1 == n_prefix);
     CHECK(st_warm.computed_tokens == n_suffix);
+
+    // Also run 1 decode step on BOTH paths (at pos = n_total) to measure full 129,280-logit PCC!
+    std::vector<float> warm_dec_logits(129280u, 0.0f);
+    CHECK(ds_engine_decode_step(eng, warm_tok, static_cast<uint32_t>(n_total),
+                                warm_dec_logits.data(), warm_dec_logits.size()) == DS_OK);
+
+    CHECK(ds_engine_reset(eng) == DS_OK);
+    CHECK(ds_engine_prefill(eng, prompt.data(), static_cast<size_t>(n_total), nullptr, 0u) == DS_OK);
+    std::vector<float> ref_dec_logits(129280u, 0.0f);
+    CHECK(ds_engine_decode_step(eng, warm_tok, static_cast<uint32_t>(n_total),
+                                ref_dec_logits.data(), ref_dec_logits.size()) == DS_OK);
+
+    double sum_x = 0.0, sum_y = 0.0, sum_xx = 0.0, sum_yy = 0.0, sum_xy = 0.0, max_diff = 0.0;
+    for (size_t i = 0; i < ref_dec_logits.size(); ++i) {
+        double a = ref_dec_logits[i], b = warm_dec_logits[i];
+        sum_x += a; sum_y += b; sum_xx += a * a; sum_yy += b * b; sum_xy += a * b;
+        double d = std::fabs(a - b);
+        if (d > max_diff) max_diff = d;
+    }
+    double n = static_cast<double>(ref_dec_logits.size());
+    double cov = sum_xy - (sum_x * sum_y) / n;
+    double vx = sum_xx - (sum_x * sum_x) / n;
+    double vy = sum_yy - (sum_y * sum_y) / n;
+    double pcc = (vx > 0.0 && vy > 0.0) ? (cov / std::sqrt(vx * vy)) : 0.0;
+
     CHECK(warm_tok == ref_tok);
+    CHECK(pcc >= 0.9999);
     double eff_tps = (st_warm.wall_ms > 0.0) ? (static_cast<double>(n_total) * 1000.0 / st_warm.wall_ms) : 0.0;
     std::printf("[PASS] Silicon Host-RAM KV Prefix Cache: cached=%d/%d, computed=%d, ref_tok=%d warm_tok=%d | "
-                "warm TTFT=%.2f ms (effective %.1f tok/s!)\n",
-                cached1, n_total, st_warm.computed_tokens, ref_tok, warm_tok, st_warm.wall_ms, eff_tps);
+                "decode_pcc=%.6f max_diff=%.4e | warm TTFT=%.2f ms (effective %.1f tok/s!)\n",
+                cached1, n_total, st_warm.computed_tokens, ref_tok, warm_tok, pcc, max_diff, st_warm.wall_ms, eff_tps);
 
     ds_engine_destroy(eng);
 }
