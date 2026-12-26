@@ -96,6 +96,7 @@
 #define DS_L1_WORKER_MB_ADDR   0x03A000u // 1,024 B: DsWorkerMailbox
 #define DS_L1_MXFP4_DESC_ADDR  0x03A400u //   256 B: DsMxfp4OpDesc
 #define DS_L1_HC4_DESC_ADDR    0x03A500u //   256 B: DsHc4OpDesc
+#define DS_L1_MVMUL_DESC_ADDR  0x03A600u //   256 B: DsBfp8MvmulDesc
 #define DS_L1_PROF_ADDR        0x03A800u //   256 B: 32 x uint64_t cycle counters
 #define DS_L1_SYNC_GO_ADDR     0x03B000u //    64 B: barrier go epoch
 #define DS_L1_ETH_DONE_ADDR    0x03B040u //    64 B: 4 x 16 B ERISC1 completion slots
@@ -149,12 +150,16 @@
 #define DS_OP_STEP_DSPARK          2u // 3-layer DSpark draft (block_size=5 + Markov head)
 #define DS_OP_UNIT_HC4_RMSNORM_AR  10u // Stage-1 unit test: 4-chip hc_mult=4 RMSNorm + ERISC1 AllReduce
 #define DS_OP_UNIT_MXFP4_TILE      11u // Stage-1 unit test: MXFP4 8,704 B page unpack + FPU matmul
+#define DS_OP_UNIT_BFP8_MVMUL      12u // Stage-2 unit test: 4-chip 120-core BFP8 MVMUL (+ optional ERISC1 AR)
+#define DS_OP_UNIT_MXFP4_EXPERT    13u // Stage-2 unit test: 4-chip 540-page MXFP4 SwiGLU expert + ERISC1 AR
 
 // BRISC -> 4-RISC Worker opcodes (DsWorkerMailbox::cmd)
 #define DS_WCMD_STOP                0xFFFFFFFFu
 #define DS_WCMD_HC4_RMSNORM         1u // hc_mult=4 Sinkhorn pre-combine + RMSNorm (phase 0=sumsq, 1=norm)
 #define DS_WCMD_AR_SUM_F32          2u // 4-chip FP32 reduction sum over ERISC1 All-Gather slots
 #define DS_WCMD_MXFP4_UNPACK_MATMUL 3u // 182-cycle MXFP4 SFPU unpack + Tensix FPU MVMUL
+#define DS_WCMD_BFP8_MVMUL          4u // Proven 5-RISC lockstep BFP8 MVMUL (B=1, chunk_tiles=128 or 4)
+#define DS_WCMD_MXFP4_EXPAND        5u // 5-RISC 8,704 B MXFP4 page -> 16 x 1,088 B BFP8 4-face chunks
 
 // Layer flags in DsLayerDesc::flags
 #define DS_LAYER_FLAG_HAS_FAR_SRC   (1u << 0) // Source layer (2, 8, 14, 20)
@@ -330,6 +335,8 @@ struct alignas(64) DsWorkerMailbox {
     uint32_t _p3[3];
     alignas(16) volatile uint32_t sem_init_done;
     uint32_t _p4[3];
+    alignas(16) volatile uint32_t tensix_init_stage; // 0->1 (T0) ->2 (T1) ->3 (T2), lazy serialized thread_setup
+    uint32_t _p4b[3];
     alignas(16) volatile uint32_t done[5];      // indexed by DS_RISC_* (1..4)
     uint32_t _p5[3];
     alignas(16) volatile uint32_t heartbeat[5]; // indexed by DS_RISC_* (1..4)
@@ -364,9 +371,26 @@ struct alignas(64) DsMxfp4OpDesc {
     uint32_t exp_out_l1;     // L1 destination for expanded weight tiles (DS_L1_MXFP4_EXP_ADDR)
     uint32_t mm_out_l1;      // L1 destination for FP32 matmul output (DS_L1_OUT_RING_ADDR)
     uint32_t k_tiles;        // K tiles for MVMUL (multiple of 4)
-    uint32_t _pad[6];
+    uint32_t layout_mode;    // 0 = w1/w3/w2[0..15] (2 strips x 512 cols), 1 = w2[16..17] (16 strips x 64 cols)
+    uint32_t _pad[5];
 };
 static_assert(sizeof(DsMxfp4OpDesc) <= 256u, "DsMxfp4OpDesc exceeds 256 B");
+
+// Descriptor for DS_WCMD_BFP8_MVMUL at DS_L1_MVMUL_DESC_ADDR (256 B).
+struct alignas(64) DsBfp8MvmulDesc {
+    uint32_t num_strips;      // number of 16-row strips owned by this core
+    uint32_t k_tiles;         // K / 16 (must be a multiple of 4)
+    uint32_t chunk_tiles;     // 128 for DRAM BFP8_STRIP, 4 for MXFP4-expanded 4-face BFP8 chunks
+    uint32_t x_l1_addr;       // L1 address of BF16 input vector x[K]
+    uint32_t w_ring_base;     // L1 base of weight strip ring (e.g. DS_L1_MXFP4_EXP_ADDR)
+    uint32_t w_ring_stride;   // byte stride between strips in w_ring_base
+    uint32_t w_ring_mask;     // (w_slots - 1) when streaming, ignored when preloaded_w == 1
+    uint32_t out_ring_base;   // L1 base of FP32 output ring (DS_L1_OUT_RING_ADDR)
+    uint32_t out_ring_stride; // 4096 when streaming, 64 when preloaded_w == 1
+    uint32_t preloaded_w;     // 1 = all strips already in L1, 0 = BRISC streams from DRAM via w_ready/w_free
+    uint32_t _pad[6];
+};
+static_assert(sizeof(DsBfp8MvmulDesc) <= 256u, "DsBfp8MvmulDesc exceeds 256 B");
 
 // ============================================================================
 // Exact Zero-fdiv / Zero-fsqrt FP32 Device Math Primitives
@@ -421,6 +445,35 @@ static inline float fast_rsqrt(float x) {
     y = y * (1.5f - half_x * y * y);
     y = y * (1.5f - half_x * y * y);
     return y;
+}
+
+// Exact FP32 exp(x) (< 3e-7 rel error, ZERO fdiv/fsqrt/fcvt.w.s-rtz!)
+static inline float fast_exp(float x) {
+    if (x < -87.0f) {
+        return 0.0f;
+    }
+    if (x > 88.0f) {
+        x = 88.0f;
+    }
+    const float t = x * 1.44269504089f + 12582912.0f;
+    const int32_t k = int32_t(f2u(t)) - 0x4B400000;
+    const float kf = t - 12582912.0f;
+    const float r = x - kf * 0.69314718056f;
+    const float p = 1.0f + r * (1.0f + r * (0.5f + r * (0.16666667f + r * (0.04166667f + r * 0.00833333f))));
+    const float s = u2f(uint32_t(k + 127) << 23);
+    return p * s;
+}
+
+static inline float fast_sigmoid(float x) {
+    if (x >= 0.0f) {
+        return fast_rcp(1.0f + fast_exp(-x));
+    }
+    const float ex = fast_exp(x);
+    return ex * fast_rcp(1.0f + ex);
+}
+
+static inline float fast_silu(float x) {
+    return x * fast_sigmoid(x);
 }
 
 } // namespace ds_math

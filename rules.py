@@ -369,6 +369,9 @@ def rules(ctx):
     ctx.rule('_out/test_ds_dec_stage1.o', ['src/test_ds_dec_stage1.cpp', *ds_fw_incs],
              cmd=['g++', *compile_opts, '-MMD', '-c', 'src/test_ds_dec_stage1.cpp', '-o', '_out/test_ds_dec_stage1.o'],
              depfile='_out/test_ds_dec_stage1.d')
+    ctx.rule('_out/test_ds_stage2_matmul.o', ['src/test_ds_stage2_matmul.cpp', *ds_fw_incs],
+             cmd=['g++', *compile_opts, '-MMD', '-c', 'src/test_ds_stage2_matmul.cpp', '-o', '_out/test_ds_stage2_matmul.o'],
+             depfile='_out/test_ds_stage2_matmul.d')
     ds_store_test_objs = ['_out/test_ds_store.o', '_out/ds_safetensors.o', '_out/ds_expert_store.o', '_out/yyjson.o']
     ctx.rule('_out/test-ds-store', ds_store_test_objs,
              cmd=['g++', *compile_opts, *ds_store_test_objs, '-o', '_out/test-ds-store', '-lpthread'])
@@ -377,4 +380,9 @@ def rules(ctx):
                       '_out/ds_safetensors.o', '_out/ds_expert_store.o', '_out/yyjson.o', '_out/json.o']
     ctx.rule('_out/test-ds-dec-stage1', ds_stage1_objs,
              cmd=['g++', *compile_opts, *ds_stage1_objs, '-o', '_out/test-ds-dec-stage1', '-ldl', '-lpthread'])
+    ds_stage2_objs = ['_out/test_ds_stage2_matmul.o', '_out/tt_backend.o', '_out/tensor.o', '_out/requant.o',
+                      '_out/unicode.o', '_out/tt_matvec_v3.o', '_out/tt_matvec_v4.o',
+                      '_out/ds_safetensors.o', '_out/ds_expert_store.o', '_out/yyjson.o', '_out/json.o']
+    ctx.rule('_out/test-ds-stage2-matmul', ds_stage2_objs,
+             cmd=['g++', *compile_opts, *ds_stage2_objs, '-o', '_out/test-ds-stage2-matmul', '-ldl', '-lpthread'])
     # --- /DEEPSEEK_V41_STORE ---

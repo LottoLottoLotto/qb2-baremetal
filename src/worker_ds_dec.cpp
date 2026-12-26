@@ -33,6 +33,10 @@ static inline volatile DsMxfp4OpDesc &mx_desc() {
     return *(volatile DsMxfp4OpDesc *)DS_L1_MXFP4_DESC_ADDR;
 }
 
+static inline volatile DsBfp8MvmulDesc &mm_desc() {
+    return *(volatile DsBfp8MvmulDesc *)DS_L1_MVMUL_DESC_ADDR;
+}
+
 static inline void disable_dcache_and_sg() {
     __asm__ volatile("csrrsi x0, 0x7c0, 0x2\n\t"
                      "fence rw, rw\n\t"
@@ -55,6 +59,11 @@ static inline void set_dma_reg(uint32_t value) {
 static inline void set_base_pipelined(L1Base base, uint32_t l1_addr) {
     set_dma_reg(l1_addr / 16u - 1u);
     tensix_instruction(TT_OP_WRCFG(0u, 0u, uint32_t(base)));
+}
+
+static inline void wrcfg_reg(uint32_t reg, uint32_t val) {
+    set_dma_reg(val);
+    tensix_instruction(TT_OP_WRCFG(0u, 0u, reg));
 }
 
 static inline void wait_tensix(uint32_t wait_mask) {
@@ -107,6 +116,43 @@ static inline void wait_tensix(uint32_t wait_mask) {
     TTI_SETADCXX(4u, 15u, 0u);
 #endif
     wait_tensix(WAIT_UNPACK0 | WAIT_UNPACK1 | WAIT_PACK | WAIT_FPU | WAIT_SFPU);
+}
+
+// Lazy serialized Tensix init (TRISC0 -> TRISC1 -> TRISC2) on first Tensix op:
+// eliminates boot-time THCON contention across 120 cores/chip.
+[[gnu::noinline, gnu::optimize("Os")]] static void ensure_tensix_inited() {
+    volatile DsWorkerMailbox &m = wmb();
+    if (m.tensix_init_stage >= 3u) {
+        return;
+    }
+#if DS_WORKER_RISC == DS_RISC_TRISC0
+    thread_setup();
+    FENCE();
+    m.tensix_init_stage = 1u;
+    FENCE();
+    while (m.tensix_init_stage < 3u) {
+        FENCE();
+    }
+#elif DS_WORKER_RISC == DS_RISC_TRISC1
+    while (m.tensix_init_stage < 1u) {
+        FENCE();
+    }
+    thread_setup();
+    FENCE();
+    m.tensix_init_stage = 2u;
+    FENCE();
+    while (m.tensix_init_stage < 3u) {
+        FENCE();
+    }
+#elif DS_WORKER_RISC == DS_RISC_TRISC2
+    while (m.tensix_init_stage < 2u) {
+        FENCE();
+    }
+    thread_setup();
+    FENCE();
+    m.tensix_init_stage = 3u;
+    FENCE();
+#endif
 }
 
 #endif
@@ -224,6 +270,76 @@ static void run_mxfp4_stage_ncrisc() {
     }
 }
 
+// ============================================================================
+// Primitive 5 (NCRISC): MXFP4 8,704 B Page -> 16 x 576 B BFP4_b 4-Face Staging
+//   layout_mode == 0 (w1/w3/w2[0..15]):
+//     staging[0..7]  = Strip 0 (out[0..15]), 8 chunks x 4 faces (64 cols) = 512 cols
+//     staging[8..15] = Strip 1 (out[16..31]), 8 chunks x 4 faces (64 cols) = 512 cols
+//   layout_mode == 1 (w2[16..17], pages 520..539):
+//     for j = 0..7 (8 out_tiles per page):
+//       staging[2*j + 0] = Strip 0 (out[0..15]) of out_tile 8*r+j (in_tiles 16..17 = 4 faces = 64 cols)
+//       staging[2*j + 1] = Strip 1 (out[16..31]) of out_tile 8*r+j (in_tiles 16..17 = 4 faces = 64 cols)
+// ============================================================================
+static inline void stage_mxfp4_pair(uint8_t *tile_dst, const uint32_t *raw_nib, const uint8_t *raw_scl,
+                                    uint32_t tile_a, uint32_t tile_b, bool upper_half) {
+    const uint32_t scl_off = upper_half ? 16u : 0u;
+    const uint32_t nib_word_off = upper_half ? 64u : 0u; // 256 B = 64 uint32_t (Faces 2+3 vs Faces 0+1)
+    const uint8_t *scl_a = raw_scl + tile_a * DS_MXFP4_SCALE_TILE_BYTES + scl_off;
+    const uint8_t *scl_b = raw_scl + tile_b * DS_MXFP4_SCALE_TILE_BYTES + scl_off;
+    for (uint32_t r = 0u; r < 16u; ++r) {
+        tile_dst[0u + r] = scl_a[r];
+        tile_dst[16u + r] = scl_a[r];
+        tile_dst[32u + r] = scl_b[r];
+        tile_dst[48u + r] = scl_b[r];
+    }
+    const uint32_t *src_a = raw_nib + tile_a * 128u + nib_word_off;
+    const uint32_t *src_b = raw_nib + tile_b * 128u + nib_word_off;
+    auto *dst_w = (uint32_t *)(tile_dst + 64u);
+    for (uint32_t w = 0u; w < 64u; w += 4u) {
+        dst_w[w + 0u] = src_a[w + 0u];
+        dst_w[w + 1u] = src_a[w + 1u];
+        dst_w[w + 2u] = src_a[w + 2u];
+        dst_w[w + 3u] = src_a[w + 3u];
+    }
+    dst_w += 64u;
+    for (uint32_t w = 0u; w < 64u; w += 4u) {
+        dst_w[w + 0u] = src_b[w + 0u];
+        dst_w[w + 1u] = src_b[w + 1u];
+        dst_w[w + 2u] = src_b[w + 2u];
+        dst_w[w + 3u] = src_b[w + 3u];
+    }
+}
+
+static void run_mxfp4_expand_ncrisc() {
+    volatile DsWorkerMailbox &m = wmb();
+    const volatile DsMxfp4OpDesc &d = mx_desc();
+    const uint32_t layout_mode = d.layout_mode;
+    const auto *raw_nib = (const uint32_t *)DS_L1_MXFP4_RING_ADDR;
+    const auto *raw_scl = (const uint8_t *)(DS_L1_MXFP4_RING_ADDR + DS_MXFP4_TILES_PER_PAGE * DS_MXFP4_NIBBLE_TILE_BYTES);
+    const uint32_t stg_base = DS_L1_MXFP4_RING_ADDR + DS_MXFP4_STAGE_BASE_OFF;
+
+    if (layout_mode == 0u) {
+        for (uint32_t g = 0u; g < 8u; ++g) {
+            stage_mxfp4_pair((uint8_t *)(stg_base + g * DS_BFP4_STAGE_TILE_BYTES),
+                             raw_nib, raw_scl, 2u * g, 2u * g + 1u, false);
+        }
+        for (uint32_t g = 0u; g < 8u; ++g) {
+            stage_mxfp4_pair((uint8_t *)(stg_base + (8u + g) * DS_BFP4_STAGE_TILE_BYTES),
+                             raw_nib, raw_scl, 2u * g, 2u * g + 1u, true);
+        }
+    } else {
+        for (uint32_t j = 0u; j < 8u; ++j) {
+            stage_mxfp4_pair((uint8_t *)(stg_base + (2u * j + 0u) * DS_BFP4_STAGE_TILE_BYTES),
+                             raw_nib, raw_scl, 2u * j, 2u * j + 1u, false);
+            stage_mxfp4_pair((uint8_t *)(stg_base + (2u * j + 1u) * DS_BFP4_STAGE_TILE_BYTES),
+                             raw_nib, raw_scl, 2u * j, 2u * j + 1u, true);
+        }
+    }
+    FENCE();
+    m.w_ready = 1u;
+    FENCE();
+}
+
 #elif DS_WORKER_RISC == DS_RISC_TRISC0
 
 // ============================================================================
@@ -231,6 +347,7 @@ static void run_mxfp4_stage_ncrisc() {
 //   and optional BF16 X_ACT + expanded BFP8 weights for MVMUL (Phase B).
 // ============================================================================
 static void run_mxfp4_trisc0() {
+    ensure_tensix_inited();
     volatile DsWorkerMailbox &m = wmb();
     const volatile DsMxfp4OpDesc &d = mx_desc();
     const uint32_t num_pages = d.num_pages;
@@ -290,6 +407,112 @@ static void run_mxfp4_trisc0() {
     }
 }
 
+// ============================================================================
+// Primitive 4 (TRISC0): Proven 5-RISC Lockstep BFP8 MVMUL (B=1, chunk_tiles=128 or 4)
+//   Exact match to worker_nc_dec.cpp run_trisc0() for m_rows == 1.
+// ============================================================================
+static void run_bfp8_mvmul_trisc0() {
+    ensure_tensix_inited();
+    volatile DsWorkerMailbox &m = wmb();
+    const volatile DsBfp8MvmulDesc &d = mm_desc();
+    const uint32_t total = d.num_strips;
+    const uint32_t k_tiles = d.k_tiles;
+    const uint32_t chunk_tiles = d.chunk_tiles;
+    const uint32_t x_base = d.x_l1_addr;
+    const uint32_t w_base = d.w_ring_base;
+    const uint32_t w_stride = d.w_ring_stride;
+    const uint32_t w_mask = d.w_ring_mask;
+    const bool preloaded = (d.preloaded_w != 0u);
+
+    TTI_SETC16(5u, 4u);
+    TTI_SETADCXY(3u, 0u, 0u, 0u, 0u, 15u);
+    TTI_SETADCZW(3u, 0u, 0u, 0u, 0u, 15u);
+    TTI_SETADCXX(1u, 1023u, 0u);
+    TTI_SETADCXX(2u, 63u, 0u);
+    TTI_ZEROSRC(0u, 0u, 1u, 3u);
+    tensix_instruction(TT_OP_SEMINIT(15u, 2u, DS_SEM_EMPTY));
+    tensix_instruction(TT_OP_SEMINIT(15u, 0u, DS_SEM_FILLED));
+    set_base_pipelined(L1Base::Unpack1, x_base);
+    TTI_NOP;
+    TTI_NOP;
+    TTI_NOP;
+    wait_tensix(WAIT_UNPACK0 | WAIT_UNPACK1);
+    m.sem_init_done = m.go;
+    FENCE();
+
+    for (uint32_t s = 0u; s < total; ++s) {
+        if (!preloaded) {
+            while (m.w_ready <= s) {
+                FENCE();
+            }
+        }
+        const uint32_t w_addr = preloaded ? (w_base + s * w_stride) : (w_base + (s & w_mask) * w_stride);
+
+        TTI_SETADCXY(3u, 0u, 0u, 0u, 0u, 10u);
+        TTI_SETADCZW(2u, 0u, 0u, 0u, 0u, 15u);
+
+        for (uint32_t first_t = 0u; first_t < k_tiles; first_t += chunk_tiles) {
+            const uint32_t rem = k_tiles - first_t;
+            const uint32_t ct = (rem < chunk_tiles) ? rem : chunk_tiles;
+            tensix_instruction(TT_OP_STALLWAIT(1u | STALL_CFG | STALL_THCON, WAIT_UNPACK0 | WAIT_UNPACK1));
+            set_dma_reg((ct << 16) | 16u);
+            tensix_instruction(TT_OP_WRCFG(0u, 0u, 65u));
+            set_base_pipelined(L1Base::Unpack0, w_addr + first_t * 272u);
+            TTI_NOP;
+            TTI_NOP;
+            TTI_NOP;
+            TTI_SETADCZW(1u, 0u, 0u, 0u, 0u, 5u);
+
+            for (uint32_t k = 0u; k < ct; k += 4u) {
+                TTI_UNPACR(0u, 0u, 0u, 0u, 0u, 1u, 1u, 0u, 0u, 0u, 0u, 0u, 1u);
+                TTI_INCADCZW(1u, 0u, 0u, 0u, 4u);
+                TTI_UNPACR(1u, 4u, 0u, 0u, 0u, 1u, 1u, 0u, 0u, 0u, 0u, 0u, 1u);
+            }
+        }
+        wait_tensix(WAIT_UNPACK0 | WAIT_UNPACK1);
+        if (!preloaded) {
+            m.w_free = s + 1u;
+            FENCE();
+        }
+    }
+}
+
+// ============================================================================
+// Primitive 5 (TRISC0): Unpack 16 x 576 B BFP4_b 4-Face Staging Tiles -> SrcA
+// ============================================================================
+static void run_mxfp4_expand_trisc0() {
+    ensure_tensix_inited();
+    volatile DsWorkerMailbox &m = wmb();
+    const uint32_t stg_base = DS_L1_MXFP4_RING_ADDR + DS_MXFP4_STAGE_BASE_OFF;
+
+    TTI_SETC16(5u, 4u);
+    TTI_SETADCXY(1u, 0u, 0u, 0u, 0u, 15u);
+    TTI_SETADCZW(1u, 0u, 0u, 0u, 0u, 15u);
+    TTI_SETADCXX(1u, 1023u, 0u);
+    TTI_ZEROSRC(0u, 0u, 1u, 3u);
+    tensix_instruction(TT_OP_SEMINIT(15u, 2u, DS_SEM_EMPTY));
+    tensix_instruction(TT_OP_SEMINIT(15u, 0u, DS_SEM_FILLED));
+    wait_tensix(WAIT_UNPACK0 | WAIT_UNPACK1);
+    m.sem_init_done = m.go;
+    FENCE();
+
+    while (m.w_ready == 0u) {
+        FENCE();
+    }
+
+    for (uint32_t t = 0u; t < DS_MXFP4_TILES_PER_PAGE; ++t) {
+        tensix_instruction(TT_OP_STALLWAIT(1u | STALL_CFG | STALL_THCON, WAIT_UNPACK0));
+        set_base_pipelined(L1Base::Unpack0, stg_base + t * DS_BFP4_STAGE_TILE_BYTES);
+        TTI_NOP;
+        TTI_NOP;
+        TTI_NOP;
+        TTI_SETADCXY(1u, 0u, 0u, 0u, 0u, 15u);
+        TTI_SETADCZW(1u, 0u, 0u, 0u, 0u, 15u);
+        TTI_UNPACR(0u, 0u, 0u, 0u, 0u, 1u, 1u, 0u, 0u, 0u, 0u, 0u, 1u);
+    }
+    wait_tensix(WAIT_UNPACK0);
+}
+
 #elif DS_WORKER_RISC == DS_RISC_TRISC1
 
 // ============================================================================
@@ -303,16 +526,21 @@ static void run_mxfp4_trisc0() {
 //   instructions per 32-lane vector (4 vectors interleaved = 20-inst replay buffer):
 //     SFPLOAD -> SFPAND(MASK=1<<21) -> SFPMUL24(THREE=3) -> SFPIADD -> SFPSTORE
 // ============================================================================
-static inline void mxfp4_sfpu_record_replay() {
-    // Load programmable SFPU constants: LREG12 = (1 << 21), LREG13 = 3
-    // Load 0x00200000 into LREG0 via upper-16 imm (0x0020) and copy to const reg 12 (vConstIntPrgm0)
-    TTI_SFPLOADI(0u, 2u, 0x0000u); // lo16 = 0
-    TTI_SFPLOADI(0u, 8u, 0x0020u); // hi16 = 0x0020 => 1 << 21
-    TTI_SFPCONFIG(0u, 12u, 0u);    // write LREG0 -> programmable const LREG12 (MASK)
-    TTI_SFPLOADI(0u, 2u, 3u);      // 3
-    TTI_SFPCONFIG(0u, 13u, 0u);    // write LREG0 -> programmable const LREG13 (THREE)
+static inline void sfpu_load_imm32(uint32_t reg, uint32_t bits) {
+    tensix_instruction(TT_OP_SFPLOADI(reg, 8u, bits >> 16));
+    tensix_instruction(TT_OP_SFPLOADI(reg, 10u, bits & 0xFFFFu));
+}
 
-    // Record 20-instruction replay program at slot 0 (4 vectors x 5 instructions, zero multiplier stalls!)
+static inline void mxfp4_sfpu_init_consts() {
+    sfpu_load_imm32(0u, 0x00200000u); // 1 << 21
+    TTI_SFPCONFIG(0u, 12u, 0u);       // LREG12 = MASK
+    sfpu_load_imm32(0u, 3u);          // 3
+    TTI_SFPCONFIG(0u, 13u, 0u);       // LREG13 = THREE
+}
+
+// Exact 20-inst/group MXFP4 SFPU fixup over 64 Dst rows (1024 FP32 elements) at Dst[db..db+63].
+// Uses addr_mode=0 (zero increment) and explicit Dst row offsets so SETC16 addr_mods are untouched!
+static inline void mxfp4_sfpu_fix_tile(uint32_t db) {
     constexpr uint32_t kInt32 = 4u;
     constexpr uint32_t kAndOfTwo = 1u;
     constexpr uint32_t kLow24 = 0u;
@@ -320,39 +548,41 @@ static inline void mxfp4_sfpu_record_replay() {
     constexpr uint32_t kMask = 12u;
     constexpr uint32_t kThree = 13u;
     constexpr uint32_t kZero = 9u;
-    constexpr uint32_t kLen = 20u;
 
-    tensix_instruction(TT_OP_REPLAY(0u, kLen, 0u, 1u));
-    TTI_SFPLOAD(0u, kInt32, 7u, 0u);
-    TTI_SFPLOAD(1u, kInt32, 7u, 2u);
-    TTI_SFPLOAD(2u, kInt32, 7u, 4u);
-    TTI_SFPLOAD(3u, kInt32, 7u, 6u);
-    TTI_SFPAND(kMask, 0u, 4u, kAndOfTwo);
-    TTI_SFPAND(kMask, 1u, 5u, kAndOfTwo);
-    TTI_SFPAND(kMask, 2u, 6u, kAndOfTwo);
-    TTI_SFPAND(kMask, 3u, 7u, kAndOfTwo);
-    TTI_SFPMUL24(4u, kThree, kZero, 4u, kLow24);
-    TTI_SFPMUL24(5u, kThree, kZero, 5u, kLow24);
-    TTI_SFPMUL24(6u, kThree, kZero, 6u, kLow24);
-    TTI_SFPMUL24(7u, kThree, kZero, 7u, kLow24);
-    TTI_SFPIADD(0u, 4u, 0u, kAdd);
-    TTI_SFPIADD(0u, 5u, 1u, kAdd);
-    TTI_SFPIADD(0u, 6u, 2u, kAdd);
-    TTI_SFPIADD(0u, 7u, 3u, kAdd);
-    TTI_SFPSTORE(0u, kInt32, 7u, 0u);
-    TTI_SFPSTORE(1u, kInt32, 7u, 2u);
-    TTI_SFPSTORE(2u, kInt32, 7u, 4u);
-    TTI_SFPSTORE(3u, kInt32, 6u, 6u);
+    for (uint32_t g = 0u; g < 8u; ++g) {
+        const uint32_t r = db + g * 8u;
+        tensix_instruction(TT_OP_SFPLOAD(0u, kInt32, 0u, r + 0u));
+        tensix_instruction(TT_OP_SFPLOAD(1u, kInt32, 0u, r + 2u));
+        tensix_instruction(TT_OP_SFPLOAD(2u, kInt32, 0u, r + 4u));
+        tensix_instruction(TT_OP_SFPLOAD(3u, kInt32, 0u, r + 6u));
+        TTI_SFPAND(kMask, 0u, 4u, kAndOfTwo);
+        TTI_SFPAND(kMask, 1u, 5u, kAndOfTwo);
+        TTI_SFPAND(kMask, 2u, 6u, kAndOfTwo);
+        TTI_SFPAND(kMask, 3u, 7u, kAndOfTwo);
+        TTI_SFPMUL24(4u, kThree, kZero, 4u, kLow24);
+        TTI_SFPMUL24(5u, kThree, kZero, 5u, kLow24);
+        TTI_SFPMUL24(6u, kThree, kZero, 6u, kLow24);
+        TTI_SFPMUL24(7u, kThree, kZero, 7u, kLow24);
+        TTI_SFPIADD(0u, 4u, 0u, kAdd);
+        TTI_SFPIADD(0u, 5u, 1u, kAdd);
+        TTI_SFPIADD(0u, 6u, 2u, kAdd);
+        TTI_SFPIADD(0u, 7u, 3u, kAdd);
+        tensix_instruction(TT_OP_SFPSTORE(0u, kInt32, 0u, r + 0u));
+        tensix_instruction(TT_OP_SFPSTORE(1u, kInt32, 0u, r + 2u));
+        tensix_instruction(TT_OP_SFPSTORE(2u, kInt32, 0u, r + 4u));
+        tensix_instruction(TT_OP_SFPSTORE(3u, kInt32, 0u, r + 6u));
+    }
 }
 
 static void run_mxfp4_trisc1() {
+    ensure_tensix_inited();
     volatile DsWorkerMailbox &m = wmb();
     const volatile DsMxfp4OpDesc &d = mx_desc();
     const uint32_t total_tiles = d.num_pages * d.tiles_per_page;
 
     TTI_SETRWC(0u, 0u, 0u, 0u, 0u, 15u);
     TTI_SFPENCC(0u, 0u, 0u, 10u);
-    mxfp4_sfpu_record_replay();
+    mxfp4_sfpu_init_consts();
     wait_tensix(WAIT_FPU | WAIT_SFPU);
 
     while (m.sem_init_done != m.go) {
@@ -363,19 +593,15 @@ static void run_mxfp4_trisc1() {
     uint32_t half = 0u;
     for (uint32_t t = 0u; t < total_tiles; ++t) {
         const uint32_t db = half ? 64u : 0u;
-        const uint32_t zb = half ? 4u : 0u;
         tensix_instruction(TT_OP_SEMWAIT(STALL_MATH | STALL_SYNC, DS_SEM_EMPTY, 1u));
         tensix_instruction(TT_OP_SEMGET(DS_SEM_EMPTY));
-        tensix_instruction(TT_OP_ZEROACC(1u, 1u, 0u, 0u, zb));
-        // Move SrcA (unpacked BFP4_b tile) into Dst[db..db+63] (4 faces x 16 rows)
+        TTI_SETRWC(0u, 0u, 0u, 0u, 0u, 15u);
         for (uint32_t r = 0u; r < 64u; r += 8u) {
-            tensix_instruction(TT_OP_MOVA2D(0u, r, 0u, 1u, db + r));
+            tensix_instruction(TT_OP_MOVA2D(0u, r, 0u, 2u, db + r));
         }
+        TTI_CLEARDVALID(1u, 0u);
         TTI_STALLWAIT(STALL_SFPU, WAIT_FPU);
-        // Replay 20-inst SFPU fixup across all 8 vector groups of 1 tile (8 * 4 * 32 = 1024 elements)
-        for (uint32_t g = 0u; g < 8u; ++g) {
-            tensix_instruction(TT_OP_REPLAY(0u, 20u, 0u, 0u));
-        }
+        mxfp4_sfpu_fix_tile(db);
         TTI_STALLWAIT(STALL_SYNC, WAIT_SFPU);
         tensix_instruction(TT_OP_SEMPOST(DS_SEM_FILLED));
         half ^= 1u;
@@ -409,6 +635,102 @@ static void run_mxfp4_trisc1() {
     wait_tensix(WAIT_FPU | WAIT_SFPU);
 }
 
+// ============================================================================
+// Primitive 4 (TRISC1): Proven 5-RISC Lockstep BFP8 MVMUL (B=1, 2-phase HiFi)
+//   Exact match to worker_nc_dec.cpp run_trisc1() for BFP8, m_rows == 1.
+// ============================================================================
+static void run_bfp8_mvmul_trisc1() {
+    ensure_tensix_inited();
+    volatile DsWorkerMailbox &m = wmb();
+    const volatile DsBfp8MvmulDesc &d = mm_desc();
+    const uint32_t total = d.num_strips;
+    const uint32_t quads = d.k_tiles >> 2;
+
+    TTI_SETRWC(0u, 0u, 0u, 0u, 0u, 15u);
+    for (uint32_t h = 0u; h < 2u; ++h) {
+        const uint32_t db = h ? 64u : 0u;
+        tensix_instruction(TT_OP_REPLAY(h ? 8u : 0u, 8u, 0u, 1u));
+        for (uint32_t p = 0u; p < 2u; ++p) {
+            const bool last = (p == 1u);
+            tensix_instruction(TT_OP_MVMUL(0u, 1u, 2u, db + 0u));
+            tensix_instruction(TT_OP_MVMUL(0u, 1u, 2u, db + 8u));
+            tensix_instruction(TT_OP_MVMUL(0u, 1u, 2u, db + 0u));
+            tensix_instruction(TT_OP_MVMUL(last ? 3u : 0u, 1u, last ? 7u : 4u, db + 8u));
+        }
+    }
+    TTI_SFPENCC(0u, 0u, 0u, 10u);
+    wait_tensix(WAIT_FPU | WAIT_SFPU);
+
+    while (m.sem_init_done != m.go) {
+        FENCE();
+    }
+    tensix_instruction(TT_OP_SETC16(14u, 0x0110u));
+
+    uint32_t half = 0u;
+    for (uint32_t pass = 0u; pass < total; ++pass) {
+        const uint32_t db = half ? 64u : 0u;
+        const uint32_t zb = half ? 4u : 0u;
+        const uint32_t rep_slot = half ? 8u : 0u;
+        tensix_instruction(TT_OP_SEMWAIT(STALL_MATH | STALL_SYNC, DS_SEM_EMPTY, 1u));
+        tensix_instruction(TT_OP_SEMGET(DS_SEM_EMPTY));
+        tensix_instruction(TT_OP_ZEROACC(1u, 1u, 0u, 0u, zb));
+        tensix_instruction(TT_OP_ZEROACC(1u, 1u, 0u, 0u, zb + 1u));
+        for (uint32_t q = 0u; q < quads; ++q) {
+            tensix_instruction(TT_OP_REPLAY(rep_slot, 8u, 0u, 0u));
+        }
+        TTI_STALLWAIT(STALL_SFPU, WAIT_FPU);
+        for (uint32_t eo = 0u; eo < 4u; eo += 2u) {
+            tensix_instruction(TT_OP_SFPLOAD(0u, 3u, 0u, db + eo));
+            tensix_instruction(TT_OP_SFPLOAD(2u, 3u, 0u, db + 8u + eo));
+            TTI_SFPADD(10u, 0u, 2u, 0u, 0u);
+            tensix_instruction(TT_OP_SFPSTORE(0u, 3u, 0u, db + eo));
+        }
+        TTI_STALLWAIT(STALL_SYNC, WAIT_SFPU);
+        tensix_instruction(TT_OP_SEMPOST(DS_SEM_FILLED));
+        half ^= 1u;
+    }
+    TTI_SETC16(14u, 0x0000u);
+    TTI_SFPENCC(0u, 0u, 0u, 10u);
+    wait_tensix(WAIT_FPU | WAIT_SFPU);
+}
+
+// ============================================================================
+// Primitive 5 (TRISC1): Expand 16 x 4-Face BFP4_b Tiles (MOVA2D + SFPU Fixup)
+// ============================================================================
+static void run_mxfp4_expand_trisc1() {
+    ensure_tensix_inited();
+    volatile DsWorkerMailbox &m = wmb();
+
+    TTI_SETRWC(0u, 0u, 0u, 0u, 0u, 15u);
+    TTI_SETC16(14u, 0x0000u);
+    TTI_SFPENCC(0u, 0u, 0u, 10u);
+    mxfp4_sfpu_init_consts();
+    wait_tensix(WAIT_FPU | WAIT_SFPU);
+
+    while (m.sem_init_done != m.go) {
+        FENCE();
+    }
+
+    uint32_t half = 0u;
+    for (uint32_t t = 0u; t < DS_MXFP4_TILES_PER_PAGE; ++t) {
+        const uint32_t db = half ? 64u : 0u;
+        tensix_instruction(TT_OP_SEMWAIT(STALL_MATH | STALL_SYNC, DS_SEM_EMPTY, 1u));
+        tensix_instruction(TT_OP_SEMGET(DS_SEM_EMPTY));
+        TTI_SETRWC(0u, 0u, 0u, 0u, 0u, 15u);
+        for (uint32_t r = 0u; r < 64u; r += 8u) {
+            tensix_instruction(TT_OP_MOVA2D(0u, r, 0u, 2u, db + r));
+        }
+        TTI_CLEARDVALID(1u, 0u);
+        TTI_STALLWAIT(STALL_SFPU, WAIT_FPU);
+        mxfp4_sfpu_fix_tile(db);
+        TTI_STALLWAIT(STALL_SYNC, WAIT_SFPU);
+        tensix_instruction(TT_OP_SEMPOST(DS_SEM_FILLED));
+        half ^= 1u;
+    }
+    TTI_SFPENCC(0u, 0u, 0u, 10u);
+    wait_tensix(WAIT_FPU | WAIT_SFPU);
+}
+
 #elif DS_WORKER_RISC == DS_RISC_TRISC2
 
 // ============================================================================
@@ -416,6 +738,7 @@ static void run_mxfp4_trisc1() {
 //   and optional FP32 matmul result to DS_L1_OUT_RING_ADDR (Phase B).
 // ============================================================================
 static void run_mxfp4_trisc2() {
+    ensure_tensix_inited();
     volatile DsWorkerMailbox &m = wmb();
     const volatile DsMxfp4OpDesc &d = mx_desc();
     const uint32_t total_tiles = d.num_pages * d.tiles_per_page;
@@ -459,6 +782,95 @@ static void run_mxfp4_trisc2() {
     wait_tensix(WAIT_PACK);
 }
 
+// ============================================================================
+// Primitive 4 (TRISC2): Pack B=1 FP32 MVMUL outputs (16 floats = 64 B / strip)
+// ============================================================================
+static void run_bfp8_mvmul_trisc2() {
+    ensure_tensix_inited();
+    volatile DsWorkerMailbox &m = wmb();
+    const volatile DsBfp8MvmulDesc &d = mm_desc();
+    const uint32_t total = d.num_strips;
+    const uint32_t out_base_all = d.out_ring_base;
+    const uint32_t out_stride = d.out_ring_stride;
+    const bool preloaded = (d.preloaded_w != 0u);
+
+    while (m.sem_init_done != m.go) {
+        FENCE();
+    }
+
+    uint32_t half = 0u;
+    for (uint32_t s = 0u; s < total; ++s) {
+        if (!preloaded) {
+            while (s >= DS_OUT_RING_SLOTS && m.out_free <= (s - DS_OUT_RING_SLOTS)) {
+                FENCE();
+            }
+        }
+        const uint32_t out_addr = preloaded ? (out_base_all + s * out_stride)
+                                            : (out_base_all + (s & (DS_OUT_RING_SLOTS - 1u)) * out_stride);
+        tensix_instruction(TT_OP_SEMWAIT(STALL_PACK | STALL_THCON | STALL_CFG | STALL_SYNC, DS_SEM_FILLED, 1u));
+        tensix_instruction(TT_OP_SEMGET(DS_SEM_FILLED));
+        tensix_instruction(TT_OP_STALLWAIT(STALL_CFG | STALL_THCON, WAIT_PACK));
+        set_base_pipelined(L1Base::Pack, out_addr);
+        tensix_instruction(TT_OP_SETADC(4u, 0u, 1u, half ? 64u : 0u));
+        TTI_NOP;
+        TTI_NOP;
+        TTI_NOP;
+        TTI_PACR(0u, 0u, 0u, 0u, 0u, 0u, 1u, 0u, 0u, 0u, 0u, 1u);
+        wait_tensix(WAIT_PACK);
+        tensix_instruction(TT_OP_SEMPOST(DS_SEM_EMPTY));
+        half ^= 1u;
+        if (!preloaded) {
+            m.out_ready = s + 1u;
+            FENCE();
+        }
+    }
+    wait_tensix(WAIT_PACK);
+}
+
+// ============================================================================
+// Primitive 5 (TRISC2): Pack 16 x 4-Face FP32 Dst Tiles -> BFP8_b (1,088 B each)
+// ============================================================================
+static void run_mxfp4_expand_trisc2() {
+    ensure_tensix_inited();
+    volatile DsWorkerMailbox &m = wmb();
+    const uint32_t exp_base = DS_L1_MXFP4_EXP_ADDR;
+
+    while (m.sem_init_done != m.go) {
+        FENCE();
+    }
+
+    TTI_STALLWAIT(STALL_CFG | STALL_THCON, WAIT_PACK);
+    wrcfg_reg(70u, 0x061u);     // In = FP32, Out = BFP8_b (hardware RNE)
+    wrcfg_reg(71u, 0u);         // acc = off
+    wrcfg_reg(12u, 64u << 16);
+    wrcfg_reg(68u, 4u << 16);   // exp_section_size = 4 faces x 16 B = 64 B
+
+    uint32_t half = 0u;
+    for (uint32_t t = 0u; t < DS_MXFP4_TILES_PER_PAGE; ++t) {
+        tensix_instruction(TT_OP_SEMWAIT(STALL_PACK | STALL_THCON | STALL_CFG | STALL_SYNC, DS_SEM_FILLED, 1u));
+        tensix_instruction(TT_OP_SEMGET(DS_SEM_FILLED));
+        tensix_instruction(TT_OP_STALLWAIT(STALL_CFG | STALL_THCON, WAIT_PACK));
+        set_base_pipelined(L1Base::Pack, exp_base + t * DS_BFP8_TILE_BYTES);
+        tensix_instruction(TT_OP_SETADC(4u, 0u, 1u, half ? 64u : 0u));
+        TTI_NOP;
+        TTI_NOP;
+        TTI_NOP;
+        for (uint32_t b = 1u; b < 16u; ++b) {
+            TTI_PACR(0u, 0u, 0u, 1u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u);
+        }
+        TTI_PACR(0u, 0u, 0u, 2u, 0u, 0u, 0xFu, 0u, 0u, 0u, 0u, 1u);
+        wait_tensix(WAIT_PACK);
+        tensix_instruction(TT_OP_SEMPOST(DS_SEM_EMPTY));
+        half ^= 1u;
+    }
+
+    // Restore default FP32 pack format & clear exp_section_size
+    TTI_STALLWAIT(STALL_CFG | STALL_THCON, WAIT_PACK);
+    wrcfg_reg(68u, 0u);
+    wrcfg_reg(70u, 0x001u);
+    wait_tensix(WAIT_PACK);
+}
+
 #endif
 
 } // namespace
@@ -499,6 +911,24 @@ extern "C" [[gnu::optimize("Os")]] void worker_5r_main() {
             run_mxfp4_trisc1();
 #elif DS_WORKER_RISC == DS_RISC_TRISC2
             run_mxfp4_trisc2();
+#endif
+        } else if (m.cmd == DS_WCMD_BFP8_MVMUL) {
+#if DS_WORKER_RISC == DS_RISC_TRISC0
+            run_bfp8_mvmul_trisc0();
+#elif DS_WORKER_RISC == DS_RISC_TRISC1
+            run_bfp8_mvmul_trisc1();
+#elif DS_WORKER_RISC == DS_RISC_TRISC2
+            run_bfp8_mvmul_trisc2();
+#endif
+        } else if (m.cmd == DS_WCMD_MXFP4_EXPAND) {
+#if DS_WORKER_RISC == DS_RISC_NCRISC
+            run_mxfp4_expand_ncrisc();
+#elif DS_WORKER_RISC == DS_RISC_TRISC0
+            run_mxfp4_expand_trisc0();
+#elif DS_WORKER_RISC == DS_RISC_TRISC1
+            run_mxfp4_expand_trisc1();
+#elif DS_WORKER_RISC == DS_RISC_TRISC2
+            run_mxfp4_expand_trisc2();
 #endif
         }
         FENCE();
