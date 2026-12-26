@@ -585,6 +585,41 @@ void test_cpu_experts_avx512(const ds::DsSafetensors &st) {
         }
         std::printf("[PASS] Stage-7C raw_ptrs packer & promote_from_raw_ptrs: bit-exact across all 4 chips, "
                     "LRU touch/evict & fixed-slot protection verified\n");
+
+        // Stage-13B: Verify 1-pass AVX2 ds_prepack_expert_all_chips_banks is 100% bit-exact with
+        // 2-pass (ds_pack_expert_from_raw_ptrs + ds_pack_expert_chip_banks) across all 4 chips x 8 banks!
+        const size_t all_banks_bytes = size_t(ds::DS_NUM_CHIPS) * ds::DS_EXPERT_CHIP_STAGING_BYTES;
+        ds::DsHugeBuffer ref_banks, fast_banks;
+        if (!ref_banks.allocate(all_banks_bytes, false, &err) ||
+            !fast_banks.allocate(all_banks_bytes, false, &err)) {
+            fail("allocate failed for Stage-13B 1-pass bank prepack test: " + err);
+        }
+        std::memset(ref_banks.data(), 0xA5, all_banks_bytes);
+        std::memset(fast_banks.data(), 0xA5, all_banks_bytes);
+        for (uint32_t c = 0u; c < ds::DS_NUM_CHIPS; ++c) {
+            ds::ds_pack_expert_chip_banks(sf_ptrs[c], ref_banks.data() + size_t(c) * ds::DS_EXPERT_CHIP_STAGING_BYTES);
+        }
+        const auto t_p0 = std::chrono::steady_clock::now();
+        if (!ds::ds_prepack_expert_all_chips_banks(raw.w1_nib, raw.w1_sc, raw.w3_nib, raw.w3_sc,
+                                                   raw.w2_nib, raw.w2_sc, nullptr, fast_banks.data())) {
+            fail("ds_prepack_expert_all_chips_banks(0, 102) failed");
+        }
+        const double prepack_ms =
+            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_p0).count();
+        for (uint32_t c = 0u; c < ds::DS_NUM_CHIPS; ++c) {
+            const uint8_t *rb = ref_banks.data() + size_t(c) * ds::DS_EXPERT_CHIP_STAGING_BYTES;
+            const uint8_t *fb = fast_banks.data() + size_t(c) * ds::DS_EXPERT_CHIP_STAGING_BYTES;
+            for (uint32_t ch = 0u; ch < ds::DS_DRAM_CHANNELS; ++ch) {
+                const size_t bytes = ds::ds_expert_bank_pages(ch) * ds::DS_EXPERT_DRAM_PAGE;
+                if (std::memcmp(rb + size_t(ch) * ds::DS_EXPERT_BANK_STRIDE,
+                                fb + size_t(ch) * ds::DS_EXPERT_BANK_STRIDE, bytes) != 0) {
+                    fail("Stage-13B ds_prepack_expert_all_chips_banks mismatch on chip " + std::to_string(c) +
+                         " ch " + std::to_string(ch));
+                }
+            }
+        }
+        std::printf("[PASS] Stage-13B 1-pass AVX2 ds_prepack_expert_all_chips_banks: bit-exact across all "
+                    "4 chips x 8 banks (%.3f ms/expert)\n", prepack_ms);
     }
 }
 

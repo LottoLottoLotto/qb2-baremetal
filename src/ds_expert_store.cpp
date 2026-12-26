@@ -28,6 +28,9 @@
 #include <sys/uio.h>
 #include <thread>
 #include <unistd.h>
+#if defined(__AVX2__)
+#include <immintrin.h>
+#endif
 
 namespace ds {
 
@@ -44,6 +47,20 @@ inline uint64_t pack_codes(uint64_t v) noexcept {
     const uint64_t swap = (v ^ (v >> 1u)) & (v >> 2u) & each_nibble(1u);
     return v ^ (swap * 3u);
 }
+
+#if defined(__AVX2__)
+inline __m256i pack_codes_avx2(__m256i v) noexcept {
+    const __m256i c77 = _mm256_set1_epi8(0x77);
+    const __m256i c11 = _mm256_set1_epi8(0x11);
+    const __m256i nz = _mm256_or_si256(_mm256_add_epi8(_mm256_and_si256(v, c77), c77), c77);
+    v = _mm256_and_si256(v, nz);
+    const __m256i s1 = _mm256_srli_epi16(v, 1);
+    const __m256i s2 = _mm256_srli_epi16(v, 2);
+    const __m256i swap = _mm256_and_si256(_mm256_and_si256(_mm256_xor_si256(v, s1), s2), c11);
+    const __m256i mask3 = _mm256_or_si256(swap, _mm256_add_epi8(swap, swap));
+    return _mm256_xor_si256(v, mask3);
+}
+#endif
 
 inline uint64_t load_le64(const uint8_t *p) noexcept {
     uint64_t v = 0u;
@@ -182,6 +199,125 @@ inline void pack_expert_chip_from_raw_ptrs(uint32_t chip,
                  chip_dst + 360u * DS_EXPERT_PAGE, 180u);
 }
 
+inline void pack_pair_direct(const uint8_t *w_nib, const uint8_t *w_sc,
+                             uint32_t line0, uint32_t in_tile_a,
+                             uint32_t width_bytes, uint32_t scale_cols,
+                             uint8_t *tile_dst) noexcept {
+    // 1. Scales: 16 rows x 2 contiguous bytes -> [sa(16) | sa(16) | sb(16) | sb(16)]
+    const uint8_t *sc_ptr = w_sc + size_t(line0) * scale_cols + in_tile_a;
+    uint8_t *sa_dst = tile_dst;
+    uint8_t *sb_dst = tile_dst + 32u;
+    for (uint32_t r = 0u; r < 16u; ++r, sc_ptr += scale_cols) {
+        sa_dst[r] = static_cast<uint8_t>(sc_ptr[0] + 1u);
+        sb_dst[r] = static_cast<uint8_t>(sc_ptr[1] + 1u);
+    }
+    std::memcpy(tile_dst + 16u, sa_dst, 16u);
+    std::memcpy(tile_dst + 48u, sb_dst, 16u);
+
+    // 2. Nibbles: 16 rows x 32 contiguous bytes -> 4 faces of 16 x 8B (a0, a1, b0, b1)
+    const uint8_t *nib_ptr = w_nib + size_t(line0) * width_bytes + size_t(in_tile_a) * 16u;
+    uint8_t *dst_a0 = tile_dst + 64u;
+    uint8_t *dst_a1 = tile_dst + 192u;
+    uint8_t *dst_b0 = tile_dst + 320u;
+    uint8_t *dst_b1 = tile_dst + 448u;
+#if defined(__AVX2__)
+    for (uint32_t r = 0u; r < 16u; r += 4u, nib_ptr += size_t(width_bytes) * 4u) {
+        const __m256i v0 = pack_codes_avx2(_mm256_loadu_si256(reinterpret_cast<const __m256i *>(nib_ptr)));
+        const __m256i v1 =
+            pack_codes_avx2(_mm256_loadu_si256(reinterpret_cast<const __m256i *>(nib_ptr + width_bytes)));
+        const __m256i v2 = pack_codes_avx2(
+            _mm256_loadu_si256(reinterpret_cast<const __m256i *>(nib_ptr + size_t(width_bytes) * 2u)));
+        const __m256i v3 = pack_codes_avx2(
+            _mm256_loadu_si256(reinterpret_cast<const __m256i *>(nib_ptr + size_t(width_bytes) * 3u)));
+        const __m256i t0 = _mm256_unpacklo_epi64(v0, v1);
+        const __m256i t1 = _mm256_unpackhi_epi64(v0, v1);
+        const __m256i t2 = _mm256_unpacklo_epi64(v2, v3);
+        const __m256i t3 = _mm256_unpackhi_epi64(v2, v3);
+        _mm256_storeu_si256(reinterpret_cast<__m256i *>(dst_a0 + r * 8u), _mm256_permute2x128_si256(t0, t2, 0x20));
+        _mm256_storeu_si256(reinterpret_cast<__m256i *>(dst_a1 + r * 8u), _mm256_permute2x128_si256(t1, t3, 0x20));
+        _mm256_storeu_si256(reinterpret_cast<__m256i *>(dst_b0 + r * 8u), _mm256_permute2x128_si256(t0, t2, 0x31));
+        _mm256_storeu_si256(reinterpret_cast<__m256i *>(dst_b1 + r * 8u), _mm256_permute2x128_si256(t1, t3, 0x31));
+    }
+#else
+    auto *a0_64 = reinterpret_cast<uint64_t *>(dst_a0);
+    auto *a1_64 = reinterpret_cast<uint64_t *>(dst_a1);
+    auto *b0_64 = reinterpret_cast<uint64_t *>(dst_b0);
+    auto *b1_64 = reinterpret_cast<uint64_t *>(dst_b1);
+    for (uint32_t r = 0u; r < 16u; ++r, nib_ptr += width_bytes) {
+        a0_64[r] = pack_codes(load_le64(nib_ptr + 0u));
+        a1_64[r] = pack_codes(load_le64(nib_ptr + 8u));
+        b0_64[r] = pack_codes(load_le64(nib_ptr + 16u));
+        b1_64[r] = pack_codes(load_le64(nib_ptr + 24u));
+    }
+#endif
+}
+
+// Stage-13B: Direct 1-pass AVX2 packer from raw DDR5 weight/scale pointers directly into
+// 8-channel bank-striped pre-staged BFP4_b pages (eliminates 20 MB raw intermediate write+read!).
+inline void pack_expert_chip_to_banks(uint32_t chip,
+                                      const uint8_t *w1_nib, const uint8_t *w1_sc,
+                                      const uint8_t *w3_nib, const uint8_t *w3_sc,
+                                      const uint8_t *w2_nib, const uint8_t *w2_sc,
+                                      uint8_t *banks_c) noexcept {
+    constexpr size_t kTileBytes = 576u;
+    auto bank_page_dst = [banks_c](size_t p) noexcept -> uint8_t * {
+        const size_t ch = p & (DS_DRAM_CHANNELS - 1u);
+        const size_t bank_idx = p >> 3u;
+        return banks_c + ch * DS_EXPERT_BANK_STRIDE + bank_idx * DS_EXPERT_DRAM_PAGE;
+    };
+
+    // w1: pages 0..179 (layout_mode1 = false)
+    for (uint32_t p = 0u; p < 180u; ++p) {
+        uint8_t *dst = bank_page_dst(p);
+        const uint32_t out_tile = 18u * chip + (p / 10u);
+        const uint32_t in_base = 16u * (p % 10u);
+        const uint32_t line_lo = 32u * out_tile;
+        const uint32_t line_hi = line_lo + 16u;
+        for (uint32_t g = 0u; g < 8u; ++g) {
+            pack_pair_direct(w1_nib, w1_sc, line_lo, in_base + 2u * g, 2560u, 160u, dst + size_t(g) * kTileBytes);
+            pack_pair_direct(w1_nib, w1_sc, line_hi, in_base + 2u * g, 2560u, 160u, dst + size_t(8u + g) * kTileBytes);
+        }
+    }
+
+    // w3: pages 180..359 (layout_mode1 = false)
+    for (uint32_t p = 0u; p < 180u; ++p) {
+        uint8_t *dst = bank_page_dst(180u + p);
+        const uint32_t out_tile = 18u * chip + (p / 10u);
+        const uint32_t in_base = 16u * (p % 10u);
+        const uint32_t line_lo = 32u * out_tile;
+        const uint32_t line_hi = line_lo + 16u;
+        for (uint32_t g = 0u; g < 8u; ++g) {
+            pack_pair_direct(w3_nib, w3_sc, line_lo, in_base + 2u * g, 2560u, 160u, dst + size_t(g) * kTileBytes);
+            pack_pair_direct(w3_nib, w3_sc, line_hi, in_base + 2u * g, 2560u, 160u, dst + size_t(8u + g) * kTileBytes);
+        }
+    }
+
+    // w2 part 1: pages 360..519 (layout_mode1 = false)
+    const uint32_t w2_in_base = 18u * chip;
+    for (uint32_t q = 0u; q < 160u; ++q) {
+        uint8_t *dst = bank_page_dst(360u + q);
+        const uint32_t line_lo = 32u * q;
+        const uint32_t line_hi = line_lo + 16u;
+        for (uint32_t g = 0u; g < 8u; ++g) {
+            pack_pair_direct(w2_nib, w2_sc, line_lo, w2_in_base + 2u * g, 1152u, 72u, dst + size_t(g) * kTileBytes);
+            pack_pair_direct(w2_nib, w2_sc, line_hi, w2_in_base + 2u * g, 1152u, 72u,
+                             dst + size_t(8u + g) * kTileBytes);
+        }
+    }
+
+    // w2 part 2: pages 520..539 (layout_mode1 = true)
+    const uint32_t w2_in_tail = 18u * chip + 16u;
+    for (uint32_t r = 0u; r < 20u; ++r) {
+        uint8_t *dst = bank_page_dst(520u + r);
+        for (uint32_t j = 0u; j < 8u; ++j) {
+            const uint32_t line_lo = 32u * (8u * r + j);
+            pack_pair_direct(w2_nib, w2_sc, line_lo, w2_in_tail, 1152u, 72u, dst + size_t(2u * j + 0u) * kTileBytes);
+            pack_pair_direct(w2_nib, w2_sc, line_lo + 16u, w2_in_tail, 1152u, 72u,
+                             dst + size_t(2u * j + 1u) * kTileBytes);
+        }
+    }
+}
+
 } // namespace
 
 bool ds_pack_expert_from_raw_ptrs(const uint8_t *w1_nib, const uint8_t *w1_sc,
@@ -203,17 +339,14 @@ bool ds_pack_expert_from_raw_ptrs(const uint8_t *w1_nib, const uint8_t *w1_sc,
 bool ds_prepack_expert_all_chips_banks(const uint8_t *w1_nib, const uint8_t *w1_sc,
                                        const uint8_t *w3_nib, const uint8_t *w3_sc,
                                        const uint8_t *w2_nib, const uint8_t *w2_sc,
-                                       uint8_t *raw_scratch_4chip,
+                                       uint8_t * /*raw_scratch_4chip*/,
                                        uint8_t *banks_out_4chip) noexcept {
-    if (!w1_nib || !w1_sc || !w3_nib || !w3_sc || !w2_nib || !w2_sc ||
-        !raw_scratch_4chip || !banks_out_4chip) {
+    if (!w1_nib || !w1_sc || !w3_nib || !w3_sc || !w2_nib || !w2_sc || !banks_out_4chip) {
         return false;
     }
     for (uint32_t chip = 0u; chip < DS_NUM_CHIPS; ++chip) {
-        uint8_t *raw_c = raw_scratch_4chip + size_t(chip) * DS_EXPERT_STEP;
         uint8_t *banks_c = banks_out_4chip + size_t(chip) * DS_EXPERT_CHIP_STAGING_BYTES;
-        pack_expert_chip_from_raw_ptrs(chip, w1_nib, w1_sc, w3_nib, w3_sc, w2_nib, w2_sc, raw_c);
-        ds_pack_expert_chip_banks(raw_c, banks_c);
+        pack_expert_chip_to_banks(chip, w1_nib, w1_sc, w3_nib, w3_sc, w2_nib, w2_sc, banks_c);
     }
     return true;
 }

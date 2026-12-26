@@ -2996,38 +2996,45 @@ static_assert(64u + kPf256MaxBatchAct * 2u + kPf256MaxBatchAct * 4u <= 16384u,
         sync_chip();
     }
 
-    // Pack & tile h_u[na, 576] in 8-row groups (parallel across batch_n cores!) -> DRAM DS_PF256_H_U_OFF
-    if (rank < batch_n) {
-        const uint32_t u = rank;
+    // Stage-13B: Pack & tile h_u[na, 576] in 8-row groups -> DRAM DS_PF256_H_U_OFF.
+    // On >= batch_n*18 cores (120-core silicon), use 18 cores per expert (up to 108 cores) in parallel!
+    // Each core (u, ot) handles disjoint groups g = ot, ot + 18, ... with zero races (up to 18x faster).
+    const bool parallel_hu = (nc >= p1_tasks);
+    if (parallel_hu ? (rank < p1_tasks) : (rank < batch_n)) {
+        const uint32_t u = parallel_hu ? (rank / DS_MOE_HIDDEN_TILES_CHIP) : rank;
+        const uint32_t g_start = parallel_hu ? (rank - u * DS_MOE_HIDDEN_TILES_CHIP) : 0u;
+        const uint32_t g_step = parallel_hu ? DS_MOE_HIDDEN_TILES_CHIP : 1u;
         const uint32_t na = uint32_t(bp.n_act[u]);
         if (na == 1u) {
-            uint32_t rd_i = PHYS_RD32(kNoc0RdResp);
-            for (uint32_t ot = 0u; ot < DS_MOE_HIDDEN_TILES_CHIP; ++ot) {
-                noc0_read_chunked(c.dram_noc0[u], scr + DS_PF256_AUX_OFF + ot * 131072u, kPf256L1ActWork + ot * 64u, 64u,
-                                  0u, vc, rd_i);
+            if (g_start == 0u) {
+                uint32_t rd_i = PHYS_RD32(kNoc0RdResp);
+                for (uint32_t tile = 0u; tile < DS_MOE_HIDDEN_TILES_CHIP; ++tile) {
+                    noc0_read_chunked(c.dram_noc0[u], scr + DS_PF256_AUX_OFF + tile * 131072u,
+                                      kPf256L1ActWork + tile * 64u, 64u, 0u, vc, rd_i);
+                }
+                while ((int32_t)(PHYS_RD32(kNoc0RdResp) - rd_i) < 0 || !noc_id_idle(kNoc0, 0u)) {
+                }
+                FENCE();
+                noc0_write_sync(c.dram_noc0[u], scr + DS_PF256_H_U_OFF, kPf256L1ActWork, 1152u);
             }
-            while ((int32_t)(PHYS_RD32(kNoc0RdResp) - rd_i) < 0 || !noc_id_idle(kNoc0, 0u)) {
-            }
-            FENCE();
-            noc0_write_sync(c.dram_noc0[u], scr + DS_PF256_H_U_OFF, kPf256L1ActWork, 1152u);
         } else if (na > 1u) {
             const uint32_t rg_u = (na + 7u) >> 3;
-            for (uint32_t g = 0u; g < rg_u; ++g) {
+            for (uint32_t g = g_start; g < rg_u; g += g_step) {
                 const uint32_t n0 = g << 3;
                 const uint32_t g_rows = ((na - n0) > 8u) ? 8u : (na - n0);
                 uint32_t rd_i = PHYS_RD32(kNoc0RdResp);
-                for (uint32_t ot = 0u; ot < DS_MOE_HIDDEN_TILES_CHIP; ++ot) {
-                    noc0_read_chunked(c.dram_noc0[u], scr + DS_PF256_AUX_OFF + ot * 131072u + n0 * 64u,
-                                      DS_L1_SCRATCH_ADDR + ot * 512u, g_rows * 64u, 0u, vc, rd_i);
+                for (uint32_t tile = 0u; tile < DS_MOE_HIDDEN_TILES_CHIP; ++tile) {
+                    noc0_read_chunked(c.dram_noc0[u], scr + DS_PF256_AUX_OFF + tile * 131072u + n0 * 64u,
+                                      DS_L1_SCRATCH_ADDR + tile * 512u, g_rows * 64u, 0u, vc, rd_i);
                 }
                 while ((int32_t)(PHYS_RD32(kNoc0RdResp) - rd_i) < 0 || !noc_id_idle(kNoc0, 0u)) {
                 }
                 FENCE();
                 const uint32_t rm_base = DS_L1_SCRATCH_ADDR + 0x4000u;
-                for (uint32_t ot = 0u; ot < DS_MOE_HIDDEN_TILES_CHIP; ++ot) {
-                    const auto *src = (const uint16_t *)(DS_L1_SCRATCH_ADDR + ot * 512u);
+                for (uint32_t tile = 0u; tile < DS_MOE_HIDDEN_TILES_CHIP; ++tile) {
+                    const auto *src = (const uint16_t *)(DS_L1_SCRATCH_ADDR + tile * 512u);
                     for (uint32_t n = 0u; n < g_rows; ++n) {
-                        memcpy((void *)(rm_base + (n * DS_MOE_HIDDEN_CHIP + ot * 32u) * 2u),
+                        memcpy((void *)(rm_base + (n * DS_MOE_HIDDEN_CHIP + tile * 32u) * 2u),
                                (const void *)(src + n * 32u), 64u);
                     }
                 }
@@ -3044,6 +3051,10 @@ static_assert(64u + kPf256MaxBatchAct * 2u + kPf256MaxBatchAct * 4u <= 16384u,
     // Processes active rows in <=32-row slices so 6 x 32 KiB = 192 KiB fits cleanly in DS_L1_SCRATCH_ADDR (236 KiB)!
     if (nc >= 20u) {
         const uint32_t max_u_wave = nc / 20u;
+        // Stage-13B: kPf256L1HStg (16 KiB) is dead during Phase 2; initialize row_slot[2048] = 0xFF once per batch!
+        if (use_dram_acc && rank < 20u) {
+            memset((void *)kPf256L1HStg, 0xFF, DS_PF256_MAX_ROWS);
+        }
         for (uint32_t u_base = 0u; u_base < batch_n; u_base += max_u_wave) {
             const uint32_t rem_u = batch_n - u_base;
             const uint32_t u_wave = (rem_u > max_u_wave) ? max_u_wave : rem_u;
@@ -3113,38 +3124,61 @@ static_assert(64u + kPf256MaxBatchAct * 2u + kPf256MaxBatchAct * 4u <= 16384u,
                         }
                         FENCE();
                     } else {
-                        // Banded DRAM accumulation: kPf256L1FfnChunkAcc is free, use it as <=32-row RMW staging!
+                        // Stage-13B: Coalesced wave DRAM RMW! kPf256L1FfnChunkAcc (256 KiB = 256 rows) is free.
+                        // Deduplicate unique rows across u_local = 0..u_wave-1 (n_uniq <= 6 * 32 = 192 <= 255):
+                        // 1 batched read + 1 wait, all L1 adds, 1 batched throttled write + 1 wait!
+                        auto *row_slot = (uint8_t *)kPf256L1HStg;
+                        auto *uniq_rows = (uint16_t *)(kPf256L1HStg + DS_PF256_MAX_ROWS);
+                        uint32_t n_uniq = 0u;
                         for (uint32_t u_local = 0u; u_local < u_wave; ++u_local) {
                             const uint32_t u = u_base + u_local;
                             const uint32_t na = uint32_t(bp.n_act[u]);
                             if (n0 >= na) continue;
                             const uint32_t sub = ((na - n0) > 32u) ? 32u : (na - n0);
-                            const auto *s = (const float *)(DS_L1_SCRATCH_ADDR + u_local * 32768u);
                             const uint16_t *u_rows = batch_rows + bp.csr_off[u] + n0;
-                            uint32_t rd_i = PHYS_RD32(kNoc0RdResp);
                             for (uint32_t n = 0u; n < sub; ++n) {
                                 const uint32_t row = uint32_t(u_rows[n]);
+                                if (row_slot[row] == 0xFFu) {
+                                    row_slot[row] = uint8_t(n_uniq);
+                                    uniq_rows[n_uniq++] = uint16_t(row);
+                                }
+                            }
+                        }
+                        if (n_uniq > 0u) {
+                            uint32_t rd_i = PHYS_RD32(kNoc0RdResp);
+                            for (uint32_t i = 0u; i < n_uniq; ++i) {
+                                const uint32_t row = uint32_t(uniq_rows[i]);
                                 noc0_read_chunked(c.dram_noc0[row & 7u],
                                                   scr + DS_PF256_FFN_ACC_OFF + (row >> 3) * (DS_DIM * 4u) +
                                                       rank * 1024u,
-                                                  kPf256L1FfnChunkAcc + n * 1024u, 1024u, 0u, vc, rd_i);
+                                                  kPf256L1FfnChunkAcc + i * 1024u, 1024u, 0u, vc, rd_i);
                             }
                             while ((int32_t)(PHYS_RD32(kNoc0RdResp) - rd_i) < 0 || !noc_id_idle(kNoc0, 0u)) {
                             }
                             FENCE();
-                            for (uint32_t n = 0u; n < sub; ++n) {
-                                add_f32_256_o2((float *)(kPf256L1FfnChunkAcc + n * 1024u), s + n * 256u);
+                            for (uint32_t u_local = 0u; u_local < u_wave; ++u_local) {
+                                const uint32_t u = u_base + u_local;
+                                const uint32_t na = uint32_t(bp.n_act[u]);
+                                if (n0 >= na) continue;
+                                const uint32_t sub = ((na - n0) > 32u) ? 32u : (na - n0);
+                                const auto *s = (const float *)(DS_L1_SCRATCH_ADDR + u_local * 32768u);
+                                const uint16_t *u_rows = batch_rows + bp.csr_off[u] + n0;
+                                for (uint32_t n = 0u; n < sub; ++n) {
+                                    const uint32_t slot = uint32_t(row_slot[u_rows[n]]);
+                                    add_f32_256_o2((float *)(kPf256L1FfnChunkAcc + slot * 1024u), s + n * 256u);
+                                }
                             }
                             FENCE();
                             uint32_t wr_i = PHYS_RD32(kNoc0WrAck);
-                            for (uint32_t n = 0u; n < sub; ++n) {
+                            for (uint32_t i = 0u; i < n_uniq; ++i) {
                                 while ((int32_t)(wr_i - PHYS_RD32(kNoc0WrAck)) >= 8) {
                                 }
-                                const uint32_t row = uint32_t(u_rows[n]);
+                                const uint32_t row = uint32_t(uniq_rows[i]);
                                 noc0_write_async(c.dram_noc0[row & 7u],
                                                  scr + DS_PF256_FFN_ACC_OFF + (row >> 3) * (DS_DIM * 4u) + rank * 1024u,
-                                                 kPf256L1FfnChunkAcc + n * 1024u, 1024u, 9u);
+                                                 kPf256L1FfnChunkAcc + i * 1024u, 1024u, 9u);
                                 ++wr_i;
+                                row_slot[row] = 0xFFu;
                             }
                             noc0_wait_wr_ack(wr_i, 9u);
                         }
