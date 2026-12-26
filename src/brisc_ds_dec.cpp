@@ -172,7 +172,7 @@ static inline void noc0_read_chunked(uint32_t src_coord, uint32_t src_addr, uint
     constexpr uint32_t kMaxChunk = 16384u;
     uint32_t off = 0u;
     while (off < bytes) {
-        while ((uint32_t)(rd_issued - PHYS_RD32(kNoc0RdResp)) >= 6u) {
+        while ((int32_t)(rd_issued - PHYS_RD32(kNoc0RdResp)) >= 6) {
         }
         const uint32_t rem = bytes - off;
         const uint32_t c = (rem > kMaxChunk) ? kMaxChunk : rem;

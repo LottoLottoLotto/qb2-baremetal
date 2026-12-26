@@ -1180,6 +1180,15 @@ int main(int argc, char **argv) {
             for (uint32_t l = 0u; l < DS_NUM_LAYERS; ++l) {
                 ++rseq;
                 if (!wait_router_seq(sess, lead, 4u, rseq, 15000)) {
+                    for (size_t chp = 0; chp < 4; ++chp) {
+                        DsStepMailbox dmb{};
+                        sess.read_l1(chp, lead[chp], DS_L1_STEP_MB_ADDR, &dmb, sizeof(dmb));
+                        std::fprintf(stderr,
+                                     "  [diag chip %zu] want_rseq=%u router_seq=%u router_layer=%u slots_ready=%u "
+                                     "cpu_miss_seq=%u done=%u\n",
+                                     chp, rseq, dmb.router_seq, dmb.router_layer, dmb.slots_ready_seq,
+                                     dmb.cpu_miss_seq, dmb.done);
+                    }
                     throw std::runtime_error("Timeout waiting for pf32 router_seq at pos=" + std::to_string(pos_dbg) +
                                              " layer=" + std::to_string(l));
                 }
