@@ -1241,6 +1241,15 @@ static_assert(sizeof(Pf32BatchPlan) <= 1536u, "Pf32BatchPlan fits in DS_L1_SCALA
             // 9..32 active rows: sub-chunks of up to 16 rows (rg <= 2 -> 160 KiB in DS_L1_SCRATCH_ADDR)
             for (uint32_t n0 = 0u; n0 < na; n0 += 16u) {
                 const uint32_t sub = ((na - n0) > 16u) ? 16u : (na - n0);
+                if (sub == 1u) {
+                    const uint32_t x_row_l1 = kPf32L1HNormBase + uint32_t(bp.act_rows[u][n0]) * DS_DIM * 2u;
+                    run_mxfp4_pages_mvmul_batched(slot_addr, ot * 10u, 10u, 0u, x_row_l1, DS_L1_OUT_RING_ADDR, 1u);
+                    run_mxfp4_pages_mvmul_batched(slot_addr, 180u + ot * 10u, 10u, 0u, x_row_l1,
+                                                  DS_L1_OUT_RING_ADDR + 128u, 1u);
+                    mxfp4_swiglu_b1_o2(h_stg + n0 * 32u, (const float *)DS_L1_OUT_RING_ADDR,
+                                       (const float *)(DS_L1_OUT_RING_ADDR + 128u), bp.act_w[u][n0]);
+                    continue;
+                }
                 const uint32_t sub_rg = (sub + 7u) >> 3;
                 for (uint32_t g = 0u; g < sub_rg; ++g) {
                     const uint32_t g_rows = ((sub - g * 8u) > 8u) ? 8u : (sub - g * 8u);
