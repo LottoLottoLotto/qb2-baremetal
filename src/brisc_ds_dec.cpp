@@ -280,7 +280,7 @@ static inline void noc0_read_chunked(uint32_t src_coord, uint32_t src_addr, uint
         PHYS_WR32(base + NOC_RET_ADDR_MID, hi);
         PHYS_WR32(base + NOC_RET_ADDR_HI, dst_coord);
         PHYS_WR32(base + NOC_PACKET_TAG, 9u << 10);
-        PHYS_WR32(base + NOC_CTRL, 0x02u | 0x10u | 0x80u | (1u << 13));
+        PHYS_WR32(base + NOC_CTRL, 0x02u | 0x10u | 0x80u | (3u << 13));
         PHYS_WR32(base + NOC_AT_LEN_BE, c);
         PHYS_WR32(base + NOC_CMD_CTRL, 1u);
         while (PHYS_RD32(base + NOC_CMD_CTRL) != 0u) {
@@ -309,7 +309,7 @@ static inline void noc0_read_chunked(uint32_t src_coord, uint32_t src_addr, uint
 }
 
 static inline void noc0_write_async(uint32_t dst_coord, uint32_t dst_addr, uint32_t src_l1, uint32_t bytes,
-                                    uint32_t id = 9u) {
+                                    uint32_t id = 9u, uint32_t vc = 2u) {
     const uint32_t base = kNoc0 + 1u * NOC_CMD_BUF_OFFSET;
     g_noc0_active |= (1u << id);
     while (PHYS_RD32(base + NOC_CMD_CTRL) != 0u) {
@@ -321,7 +321,7 @@ static inline void noc0_write_async(uint32_t dst_coord, uint32_t dst_addr, uint3
     PHYS_WR32(base + NOC_RET_ADDR_MID, 0u);
     PHYS_WR32(base + NOC_RET_ADDR_HI, dst_coord);
     PHYS_WR32(base + NOC_PACKET_TAG, id << 10);
-    PHYS_WR32(base + NOC_CTRL, 0x02u | 0x10u | 0x80u | (1u << 13));
+    PHYS_WR32(base + NOC_CTRL, 0x02u | 0x10u | 0x80u | ((vc & 3u) << 13));
     PHYS_WR32(base + NOC_AT_LEN_BE, bytes);
     PHYS_WR32(base + NOC_CMD_CTRL, 1u);
 }

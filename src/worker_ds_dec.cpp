@@ -688,11 +688,12 @@ static void run_bfp8_mvmul_trisc1() {
         const uint32_t db = h ? 64u : 0u;
         tensix_instruction(TT_OP_REPLAY(h ? 8u : 0u, rep_len, 0u, 1u));
         for (uint32_t p = 0u; p < n_ph; ++p) {
+            const uint32_t pb = db + p * 32u;
             const bool last = (p + 1u == n_ph);
-            tensix_instruction(TT_OP_MVMUL(0u, bc, 2u, db + 0u));
-            tensix_instruction(TT_OP_MVMUL(0u, bc, 2u, db + 8u));
-            tensix_instruction(TT_OP_MVMUL(0u, bc, 2u, db + 0u));
-            tensix_instruction(TT_OP_MVMUL(last ? 3u : 0u, bc, last ? 7u : 4u, db + 8u));
+            tensix_instruction(TT_OP_MVMUL(0u, bc, 2u, pb + 0u));
+            tensix_instruction(TT_OP_MVMUL(0u, bc, 2u, pb + 8u));
+            tensix_instruction(TT_OP_MVMUL(0u, bc, 2u, pb + 16u));
+            tensix_instruction(TT_OP_MVMUL(last ? 3u : 0u, bc, last ? 7u : 4u, pb + 24u));
         }
     }
     TTI_SFPENCC(0u, 0u, 0u, 10u);
@@ -702,6 +703,7 @@ static void run_bfp8_mvmul_trisc1() {
         FENCE();
     }
 
+    const uint32_t z_cnt = n_ph * 2u;
     uint32_t half = 0u;
     for (uint32_t pass = 0u; pass < total; ++pass) {
         const uint32_t db = half ? 64u : 0u;
@@ -709,16 +711,33 @@ static void run_bfp8_mvmul_trisc1() {
         const uint32_t rep_slot = half ? 8u : 0u;
         tensix_instruction(TT_OP_SEMWAIT(STALL_MATH | STALL_SYNC, DS_SEM_EMPTY, 1u));
         tensix_instruction(TT_OP_SEMGET(DS_SEM_EMPTY));
-        tensix_instruction(TT_OP_ZEROACC(1u, 1u, 0u, 0u, zb));
-        tensix_instruction(TT_OP_ZEROACC(1u, 1u, 0u, 0u, zb + 1u));
+        for (uint32_t z = 0u; z < z_cnt; ++z) {
+            tensix_instruction(TT_OP_ZEROACC(1u, 1u, 0u, 0u, zb + z));
+        }
         for (uint32_t q = 0u; q < quads; ++q) {
             tensix_instruction(TT_OP_REPLAY(rep_slot, rep_len, 0u, 0u));
         }
         TTI_STALLWAIT(STALL_SFPU, WAIT_FPU);
         for (uint32_t eo = 0u; eo < lim; eo += 2u) {
             tensix_instruction(TT_OP_SFPLOAD(0u, 3u, 0u, db + eo));
-            tensix_instruction(TT_OP_SFPLOAD(2u, 3u, 0u, db + 8u + eo));
-            TTI_SFPADD(10u, 0u, 2u, 0u, 0u);
+            tensix_instruction(TT_OP_SFPLOAD(1u, 3u, 0u, db + 8u + eo));
+            tensix_instruction(TT_OP_SFPLOAD(2u, 3u, 0u, db + 16u + eo));
+            tensix_instruction(TT_OP_SFPLOAD(3u, 3u, 0u, db + 24u + eo));
+            TTI_SFPADD(10u, 0u, 1u, 0u, 0u);
+            TTI_SFPADD(10u, 2u, 3u, 2u, 0u);
+            if (!lofi) {
+                tensix_instruction(TT_OP_SFPLOAD(1u, 3u, 0u, db + 32u + eo));
+                tensix_instruction(TT_OP_SFPLOAD(3u, 3u, 0u, db + 40u + eo));
+                TTI_SFPADD(10u, 0u, 2u, 0u, 0u);
+                TTI_SFPADD(10u, 1u, 3u, 1u, 0u);
+                tensix_instruction(TT_OP_SFPLOAD(2u, 3u, 0u, db + 48u + eo));
+                tensix_instruction(TT_OP_SFPLOAD(3u, 3u, 0u, db + 56u + eo));
+                TTI_SFPADD(10u, 2u, 3u, 2u, 0u);
+                TTI_SFPADD(10u, 1u, 2u, 1u, 0u);
+                TTI_SFPADD(10u, 0u, 1u, 0u, 0u);
+            } else {
+                TTI_SFPADD(10u, 0u, 2u, 0u, 0u);
+            }
             tensix_instruction(TT_OP_SFPSTORE(0u, 3u, 0u, db + eo));
         }
         TTI_STALLWAIT(STALL_SYNC, WAIT_SFPU);

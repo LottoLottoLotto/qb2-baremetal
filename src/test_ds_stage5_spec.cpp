@@ -363,10 +363,16 @@ int main(int argc, char **argv) {
     const char *sim_path = nullptr;
     uint32_t max_gen = 64u;
     bool run_bench = true;
+    float conf_thresh = 0.50f;
+    bool fixed_depth = false;
+    bool use_ngram = true;
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--sim") == 0 && i + 1 < argc) sim_path = argv[++i];
         else if (std::strcmp(argv[i], "--max-gen") == 0 && i + 1 < argc) max_gen = uint32_t(std::strtoul(argv[++i], nullptr, 10));
         else if (std::strcmp(argv[i], "--no-bench") == 0) run_bench = false;
+        else if (std::strcmp(argv[i], "--conf-thresh") == 0 && i + 1 < argc) conf_thresh = std::strtof(argv[++i], nullptr);
+        else if (std::strcmp(argv[i], "--fixed-depth") == 0) fixed_depth = true;
+        else if (std::strcmp(argv[i], "--no-ngram") == 0) use_ngram = false;
     }
 
     try {
@@ -562,6 +568,51 @@ int main(int argc, char **argv) {
                             out_mb.total_cycles, out_mb.verified_tokens[0], out_mb.verified_tokens[1],
                             out_mb.verified_tokens[2], out_mb.verified_tokens[3], out_mb.verified_tokens[4],
                             out_mb.verified_tokens[5]);
+            }
+
+            // Stage-5I: Verify adaptive m_rows = 2..5 in SIM (test m_rows=2 and m_rows=4, 1L + LM Head)
+            for (uint32_t test_m : {2u, 4u}) {
+                std::printf("[ds-stage5-spec:SIM] Testing DS_OP_STEP_DECODE_40L (adaptive m_rows=%u, 1L+LMHead)...\n", test_m);
+                ++step_seq;
+                DsStepMailbox cmd{};
+                cmd.op = DS_OP_STEP_DECODE_40L;
+                cmd.m_rows = test_m;
+                cmd.start_pos = 23u;
+                cmd.max_layers = 1u;
+                cmd.flags = 1u;
+                sess.write_l1(0, lead[0], DS_L1_STEP_MB_ADDR + 8u, reinterpret_cast<const uint8_t *>(&cmd) + 8u, 56u);
+                sess.write_l1_u32(0, lead[0], DS_L1_STEP_MB_ADDR, step_seq);
+
+                ++rseq;
+                if (!wait_router_seq(sess, lead, 1u, rseq, 120000)) {
+                    throw std::runtime_error("SIM timeout waiting for router_seq at m_rows=" + std::to_string(test_m));
+                }
+                const uint32_t n_uniq = sess.read_l1_u32(
+                    0, lead[0], DS_L1_STEP_MB_ADDR + uint32_t(offsetof(DsStepMailbox, num_unique_experts)));
+                if (n_uniq == 0u || n_uniq > test_m * DS_TOP_K) {
+                    throw std::runtime_error("SIM invalid num_unique_experts for m_rows=" + std::to_string(test_m));
+                }
+                std::vector<uint32_t> slot_addrs(n_uniq);
+                for (uint32_t u = 0u; u < n_uniq; ++u) {
+                    slot_addrs[u] = plan.expert_pool_dram_addr + u * plan.expert_slot_stride;
+                }
+                sess.write_l1(0, lead[0], DS_L1_STEP_MB_ADDR + uint32_t(offsetof(DsStepMailbox, slot_addrs)),
+                              slot_addrs.data(), n_uniq * sizeof(uint32_t));
+                sess.write_l1_u32(0, lead[0], DS_L1_STEP_MB_ADDR + uint32_t(offsetof(DsStepMailbox, missing_mask)), 0u);
+                sess.write_l1_u32(0, lead[0], DS_L1_STEP_MB_ADDR + uint32_t(offsetof(DsStepMailbox, missing_mask_hi)), 0u);
+                sess.write_l1_u32(0, lead[0], DS_L1_STEP_MB_ADDR + uint32_t(offsetof(DsStepMailbox, cpu_miss_active)), 0u);
+                sess.write_l1_u32(0, lead[0], DS_L1_STEP_MB_ADDR + uint32_t(offsetof(DsStepMailbox, cpu_miss_seq)), rseq);
+                sess.write_l1_u32(0, lead[0], DS_L1_STEP_MB_ADDR + uint32_t(offsetof(DsStepMailbox, slots_ready_seq)),
+                                  rseq);
+
+                if (!wait_done(sess, lead, 1u, step_seq, 120000)) {
+                    throw std::runtime_error("SIM timeout waiting for DS_OP_STEP_DECODE_40L (m_rows=" +
+                                             std::to_string(test_m) + ")");
+                }
+                DsStepMailbox out_mb{};
+                sess.read_l1(0, lead[0], DS_L1_STEP_MB_ADDR, &out_mb, sizeof(out_mb));
+                std::printf("[PASS:SIM] DS_OP_STEP_DECODE_40L (m_rows=%u, 1L+LMHead) completed! total_cycles=%u\n",
+                            test_m, out_mb.total_cycles);
             }
 
             // Clean stop in SIM
@@ -860,10 +911,11 @@ int main(int argc, char **argv) {
             return best_tok;
         };
 
-        // DSpark 5-token draft step
+        // DSpark 5-token draft step (returns tokens + per-token confidences)
         auto run_dspark_draft = [&](uint32_t pos_base, uint32_t last_tok, uint32_t rem_start, uint32_t rem_cnt,
-                                    std::array<uint32_t, DS_DSPARK_BLOCK_SIZE> &draft_out, double &ms_out,
-                                    double &eth_out) {
+                                    std::array<uint32_t, DS_DSPARK_BLOCK_SIZE> &draft_out,
+                                    std::array<float, DS_DSPARK_BLOCK_SIZE> &conf_out,
+                                    double &ms_out, double &eth_out) {
             ds::ds_upload_replicated_ch0_4chip(sess, plan.embed_in_dram_addr,
                                                embed_bf16 + size_t(last_tok) * DS_DIM, DS_DIM * 2u);
             ++step_seq;
@@ -885,28 +937,30 @@ int main(int argc, char **argv) {
             sess.read_l1(0u, lead[0], DS_L1_STEP_MB_ADDR, &out_mb, sizeof(out_mb));
             for (uint32_t b = 0u; b < DS_DSPARK_BLOCK_SIZE; ++b) {
                 draft_out[b] = out_mb.draft_tokens[b];
+                conf_out[b] = out_mb.draft_confidences[b];
             }
             ms_out = double(out_mb.total_cycles) / kCycPerMs;
             eth_out = double(out_mb.eth_cycles) / kCycPerMs;
         };
 
-        // 6-row main-model speculative verify step
-        auto run_verify_6 = [&](const std::vector<uint32_t> &ctx_with_batch, uint32_t pos_base,
-                                const std::array<uint32_t, 6> &batch_toks, std::array<uint32_t, 6> &verified_out,
-                                StepProfMs &pm, uint32_t &uniq_sum_out, uint64_t &hits_out, uint64_t &cpu_misses_out,
-                                CpuMissTiming &cpu_timing_out) {
-            stage_engram_rows_multi(sess, st, tables, plan, ctx_with_batch, pos_base, 6u);
-            for (uint32_t r = 0u; r < 6u; ++r) {
+        // Multi-row (m_rows = 2..6) main-model speculative verify step
+        auto run_verify_multi = [&](const std::vector<uint32_t> &ctx_with_batch, uint32_t pos_base,
+                                    const std::array<uint32_t, 6> &batch_toks, uint32_t m_rows,
+                                    std::array<uint32_t, 6> &verified_out, StepProfMs &pm, uint32_t &uniq_sum_out,
+                                    uint64_t &hits_out, uint64_t &cpu_misses_out, CpuMissTiming &cpu_timing_out) {
+            stage_engram_rows_multi(sess, st, tables, plan, ctx_with_batch, pos_base, m_rows);
+            for (uint32_t r = 0u; r < m_rows; ++r) {
                 std::memcpy(x_in_multi.data() + size_t(r) * DS_DIM,
                             embed_bf16 + size_t(batch_toks[r]) * DS_DIM, DS_DIM * sizeof(uint16_t));
             }
             for (size_t chp = 0; chp < 4; ++chp) {
-                sess.write_l1(chp, lead[chp], DS_L1_X_ACT_ADDR, x_in_multi.data(), 6u * DS_DIM * sizeof(uint16_t));
+                sess.write_l1(chp, lead[chp], DS_L1_X_ACT_ADDR, x_in_multi.data(),
+                              size_t(m_rows) * DS_DIM * sizeof(uint16_t));
             }
             ++step_seq;
             DsStepMailbox cmd{};
             cmd.op = DS_OP_STEP_DECODE_40L;
-            cmd.m_rows = 6u;
+            cmd.m_rows = m_rows;
             cmd.start_pos = pos_base;
             cmd.max_layers = DS_NUM_LAYERS;
             cmd.flags = 1u;
@@ -914,20 +968,21 @@ int main(int argc, char **argv) {
                 sess.write_l1(chp, lead[chp], DS_L1_STEP_MB_ADDR + 8u, reinterpret_cast<const uint8_t *>(&cmd) + 8u, 56u);
                 sess.write_l1_u32(chp, lead[chp], DS_L1_STEP_MB_ADDR, step_seq);
             }
-            service_router_handshakes(6u, pos_base, uniq_sum_out, hits_out, cpu_misses_out, cpu_timing_out);
+            service_router_handshakes(m_rows, pos_base, uniq_sum_out, hits_out, cpu_misses_out, cpu_timing_out);
             if (!wait_done(sess, lead, 4u, step_seq, 30000)) {
-                throw std::runtime_error("Timeout waiting for 6-row verify at pos=" + std::to_string(pos_base));
+                throw std::runtime_error("Timeout waiting for multi-row verify (m_rows=" + std::to_string(m_rows) +
+                                         ") at pos=" + std::to_string(pos_base));
             }
             read_prof(pm);
             DsStepMailbox out_mb{};
             sess.read_l1(0u, lead[0], DS_L1_STEP_MB_ADDR, &out_mb, sizeof(out_mb));
-            for (uint32_t r = 0u; r < 6u; ++r) {
+            for (uint32_t r = 0u; r < m_rows; ++r) {
                 verified_out[r] = out_mb.verified_tokens[r];
             }
             for (size_t chp = 1; chp < 4; ++chp) {
                 DsStepMailbox r_mb{};
                 sess.read_l1(chp, lead[chp], DS_L1_STEP_MB_ADDR, &r_mb, sizeof(r_mb));
-                for (uint32_t r = 0u; r < 6u; ++r) {
+                for (uint32_t r = 0u; r < m_rows; ++r) {
                     if (r_mb.verified_tokens[r] != verified_out[r]) {
                         throw std::runtime_error("Chip " + std::to_string(chp) + " disagreed on verified_tokens[" +
                                                  std::to_string(r) + "]");
@@ -939,7 +994,9 @@ int main(int argc, char **argv) {
         auto run_spec_generation = [&](const char *tag, const std::vector<uint32_t> &prompt_ids,
                                        uint32_t limit_tokens) -> std::vector<uint32_t> {
             std::printf("\n====================================================================\n");
-            std::printf("[ds-stage5-spec:%s] Prefilling %zu prompt tokens...\n", tag, prompt_ids.size());
+            std::printf("[ds-stage5-spec:%s] Prefilling %zu prompt tokens (adaptive=%s thresh=%.2f ngram=%s)...\n",
+                        tag, prompt_ids.size(), fixed_depth ? "OFF" : "ON", double(conf_thresh),
+                        use_ngram ? "ON" : "OFF");
             std::vector<uint32_t> all_ids = prompt_ids;
             uint64_t dhits = 0u;
             uint64_t cpu_miss_count = 0u;
@@ -957,10 +1014,11 @@ int main(int argc, char **argv) {
             generated.push_back(cur_tok);
             all_ids.push_back(cur_tok);
 
-            uint32_t rem_start = 0u;
-            uint32_t rem_cnt = uint32_t(prompt_ids.size());
+            uint32_t dspark_rem_pos = 0u;
             uint32_t spec_steps = 0u;
             uint32_t total_accepted = 0u;
+            uint32_t sum_m_rows = 0u;
+            uint32_t ngram_hits = 0u;
             uint32_t hist[7]{};
             double sum_draft_ms = 0.0;
             double sum_draft_eth_ms = 0.0;
@@ -972,20 +1030,73 @@ int main(int argc, char **argv) {
             while (generated.size() < limit_tokens && cur_tok != ds::DS_EOS_TOKEN_ID) {
                 const uint32_t pos_base = uint32_t(all_ids.size() - 1u); // position of cur_tok
                 std::array<uint32_t, DS_DSPARK_BLOCK_SIZE> draft{};
+                std::array<float, DS_DSPARK_BLOCK_SIZE> draft_conf{};
                 double draft_ms = 0.0, draft_eth_ms = 0.0;
-                run_dspark_draft(pos_base + 1u, cur_tok, rem_start, rem_cnt, draft, draft_ms, draft_eth_ms);
 
-                std::array<uint32_t, 6> batch = {cur_tok, draft[0], draft[1], draft[2], draft[3], draft[4]};
+                // Stage-5I: Prompt-Copy 4-Gram Drafting (0.00 ms, 100% lossless!)
+                bool ngram_hit = false;
+                if (use_ngram && all_ids.size() >= 9u) {
+                    const size_t n = all_ids.size();
+                    const uint32_t t0 = all_ids[n - 4u];
+                    const uint32_t t1 = all_ids[n - 3u];
+                    const uint32_t t2 = all_ids[n - 2u];
+                    const uint32_t t3 = all_ids[n - 1u];
+                    for (size_t i = n - 9u;; --i) {
+                        if (all_ids[i] == t0 && all_ids[i + 1u] == t1 &&
+                            all_ids[i + 2u] == t2 && all_ids[i + 3u] == t3) {
+                            for (uint32_t b = 0u; b < DS_DSPARK_BLOCK_SIZE; ++b) {
+                                draft[b] = all_ids[i + 4u + b];
+                                draft_conf[b] = 0.90f;
+                            }
+                            ngram_hit = true;
+                            ++ngram_hits;
+                            break;
+                        }
+                        if (i == 0u) break;
+                    }
+                }
+                if (!ngram_hit) {
+                    uint32_t rem_start = dspark_rem_pos;
+                    uint32_t rem_cnt = (pos_base > dspark_rem_pos) ? (pos_base - dspark_rem_pos) : 0u;
+                    if (rem_cnt > 128u) {
+                        rem_start = pos_base - 128u;
+                        rem_cnt = 128u;
+                    }
+                    run_dspark_draft(pos_base + 1u, cur_tok, rem_start, rem_cnt, draft, draft_conf, draft_ms,
+                                     draft_eth_ms);
+                    dspark_rem_pos = pos_base;
+                }
+
+                // Stage-5I: Confidence-Guided Adaptive Verify Depth (m_rows = 2..6, 100% lossless!)
+                uint32_t k_use = DS_DSPARK_BLOCK_SIZE;
+                if (!fixed_depth) {
+                    k_use = 0u;
+                    for (uint32_t k = 0u; k < DS_DSPARK_BLOCK_SIZE; ++k) {
+                        if (draft_conf[k] >= conf_thresh) {
+                            k_use = k + 1u;
+                        } else {
+                            break;
+                        }
+                    }
+                    if (k_use < 1u) k_use = 1u;
+                }
+                const uint32_t m_rows = k_use + 1u;
+
+                std::array<uint32_t, 6> batch{};
+                batch[0] = cur_tok;
                 std::vector<uint32_t> ctx_batch = all_ids;
-                for (uint32_t b = 0u; b < 5u; ++b) ctx_batch.push_back(draft[b]);
+                for (uint32_t b = 0u; b < k_use; ++b) {
+                    batch[b + 1u] = draft[b];
+                    ctx_batch.push_back(draft[b]);
+                }
 
                 std::array<uint32_t, 6> verified{};
                 StepProfMs vpm{};
                 uint32_t uniq_sum = 0u;
                 uint64_t step_hits = 0u, step_cmiss = 0u;
                 CpuMissTiming step_ctiming{};
-                run_verify_6(ctx_batch, pos_base, batch, verified, vpm, uniq_sum, step_hits, step_cmiss,
-                             step_ctiming);
+                run_verify_multi(ctx_batch, pos_base, batch, m_rows, verified, vpm, uniq_sum, step_hits, step_cmiss,
+                                 step_ctiming);
                 dhits += step_hits;
                 cpu_miss_count += step_cmiss;
                 cpu_miss_timing.add(step_ctiming);
@@ -994,7 +1105,7 @@ int main(int argc, char **argv) {
 
                 uint32_t acc = 0u;
                 bool hit_eos = false;
-                while (acc < 5u && verified[acc] == draft[acc]) {
+                while (acc < k_use && verified[acc] == draft[acc]) {
                     generated.push_back(draft[acc]);
                     all_ids.push_back(draft[acc]);
                     ++acc;
@@ -1014,11 +1125,9 @@ int main(int argc, char **argv) {
                     cur_tok = generated.back();
                 }
 
-                // Next DSpark remember covers the `emitted` newly committed positions starting at pos_base!
-                rem_start = pos_base;
-                rem_cnt = emitted;
                 ++spec_steps;
                 total_accepted += emitted;
+                sum_m_rows += m_rows;
                 if (emitted <= 6u) ++hist[emitted];
                 sum_draft_ms += draft_ms;
                 sum_draft_eth_ms += draft_eth_ms;
@@ -1027,10 +1136,10 @@ int main(int argc, char **argv) {
 
                 const double step_ms = draft_ms + vpm.tot;
                 std::printf(
-                    "  [%s step %2u pos=%3u] acc=%u/6 | draft=%.2f ms, vfy=%.2f ms (tot=%.2f ms => %.1f tok/s) | "
+                    "  [%s step %2u pos=%3u] acc=%u/%u%s | draft=%.2f ms, vfy=%.2f ms (tot=%.2f ms => %.1f tok/s) | "
                     "uniq/L=%.1f | vfy[hc=%.1f attn=%.1f mx=%.1f sh=%.1f lm=%.1f eth=%.1f wait=%.1f] | "
                     "cpu_miss=%llu (%.1f ms: rd=%.1f cpu=%.1f wr=%.1f)\n",
-                    tag, spec_steps, pos_base, emitted, draft_ms, vpm.tot, step_ms,
+                    tag, spec_steps, pos_base, emitted, m_rows, ngram_hit ? "[NG]" : "", draft_ms, vpm.tot, step_ms,
                     (step_ms > 0.0) ? (double(emitted) * 1000.0 / step_ms) : 0.0,
                     double(uniq_sum) / double(DS_NUM_LAYERS),
                     vpm.hc, vpm.attn, vpm.mxfp4, vpm.shared, vpm.lmhead, vpm.eth, vpm.wait,
@@ -1042,10 +1151,11 @@ int main(int argc, char **argv) {
                 (dhits + cpu_miss_count > 0u) ? (100.0 * double(dhits) / double(dhits + cpu_miss_count)) : 100.0;
             const double total_ms = sum_draft_ms + sum_vfy.tot;
             const double avg_acc = (spec_steps > 0u) ? (double(total_accepted) / double(spec_steps)) : 0.0;
+            const double avg_m = (spec_steps > 0u) ? (double(sum_m_rows) / double(spec_steps)) : 0.0;
             const double eff_tps = (total_ms > 0.0) ? (double(total_accepted) * 1000.0 / total_ms) : 0.0;
 
-            std::printf("[%s] Summary (%u spec steps, %u emitted tokens, avg_accepted=%.2f tok/step):\n",
-                        tag, spec_steps, total_accepted, avg_acc);
+            std::printf("[%s] Summary (%u spec steps, %u emitted tokens, avg_accepted=%.2f tok/step, avg_m_rows=%.2f, ngram_hits=%u):\n",
+                        tag, spec_steps, total_accepted, avg_acc, avg_m, ngram_hits);
             std::printf("  Accept histogram [1..6]: [%u, %u, %u, %u, %u, %u]\n",
                         hist[1], hist[2], hist[3], hist[4], hist[5], hist[6]);
             if (spec_steps > 0u) {
@@ -1094,7 +1204,7 @@ int main(int argc, char **argv) {
         }
         std::printf("[PASS] france.pt 8/8 100%% BIT-EXACT GREEDY SPECULATIVE PARITY!\n");
 
-        // Test 2: Longer steady-state continuation benchmark
+        // Test 2 & 3: Longer steady-state prose & code continuation benchmarks
         if (run_bench && max_gen > 0u) {
             std::vector<uint32_t> bench_prompt = {0u, 128803u};
             const std::vector<uint32_t> body = tables.encode_greedy(
@@ -1103,6 +1213,21 @@ int main(int argc, char **argv) {
             bench_prompt.push_back(128804u);
             bench_prompt.push_back(128822u);
             run_spec_generation("bench-spec", bench_prompt, max_gen);
+
+            std::vector<uint32_t> code_prompt = {0u, 128803u};
+            const std::vector<uint32_t> code_body = tables.encode_greedy(
+                "Complete this Python LRU cache implementation with get and put methods, type annotations, and a brief usage example:\n"
+                "```python\n"
+                "from collections import OrderedDict\n"
+                "from typing import Optional\n\n"
+                "class LRUCache:\n"
+                "    def __init__(self, capacity: int) -> None:\n"
+                "        self.capacity = capacity\n"
+                "        self.cache: OrderedDict[int, int] = OrderedDict()\n");
+            code_prompt.insert(code_prompt.end(), code_body.begin(), code_body.end());
+            code_prompt.push_back(128804u);
+            code_prompt.push_back(128822u);
+            run_spec_generation("code-spec", code_prompt, max_gen);
         }
 
         // Clean shutdown

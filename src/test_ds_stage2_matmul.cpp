@@ -46,11 +46,11 @@ alignas(16) const uint8_t kWorkerDsDecTrisc2Bin[] = {
 #include "worker_ds_dec_trisc2.inc"
 };
 
-bool wait_done(TtQb2Session &sess, const uint32_t lead[4], uint32_t want, int timeout_ms) {
+bool wait_done(TtQb2Session &sess, const uint32_t lead[4], size_t nchips, uint32_t want, int timeout_ms) {
     const auto t0 = std::chrono::steady_clock::now();
     for (;;) {
         bool all = true;
-        for (size_t r = 0; r < 4; ++r) {
+        for (size_t r = 0; r < nchips; ++r) {
             const uint32_t got =
                 sess.read_l1_u32(r, lead[r], DS_L1_STEP_MB_ADDR + uint32_t(offsetof(DsStepMailbox, done)));
             if (got != want) {
@@ -61,10 +61,13 @@ bool wait_done(TtQb2Session &sess, const uint32_t lead[4], uint32_t want, int ti
         if (all) {
             return true;
         }
+        if (!sess.is_silicon()) {
+            sess.sim_clock(4096u);
+        }
         const auto elapsed =
             std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
         if (elapsed > timeout_ms) {
-            for (size_t r = 0; r < 4; ++r) {
+            for (size_t r = 0; r < nchips; ++r) {
                 const uint32_t epoch = sess.read_l1_u32(r, lead[r], DS_L1_SYNC_GO_ADDR);
                 const uint32_t wgo = sess.read_l1_u32(r, lead[r], DS_L1_WORKER_MB_ADDR);
                 const uint32_t tis = sess.read_l1_u32(
@@ -201,21 +204,32 @@ void unpack_expert_4chip_f32(const uint8_t *const chip_ptrs[4], std::vector<floa
 
 } // namespace
 
-int main() {
-    try {
-        TtQb2Session sess;
-        sess.open(TtFirmwareBackend::silicon, nullptr, 4u);
-        if (sess.num_chips() != 4u) {
-            throw std::runtime_error("Expected 4 chips on QB2");
+int main(int argc, char **argv) {
+    const char *sim_path = nullptr;
+    for (int i = 1; i < argc; ++i) {
+        if (std::strcmp(argv[i], "--sim") == 0 && i + 1 < argc) {
+            sim_path = argv[++i];
         }
-        std::printf("[ds-stage2] Opened 4 Blackhole chips (silicon=%d)\n", int(sess.is_silicon()));
+    }
+    try {
+        const size_t nchips = sim_path ? 1u : 4u;
+        TtQb2Session sess;
+        if (sim_path) {
+            sess.open(TtFirmwareBackend::sim, sim_path, 1u);
+        } else {
+            sess.open(TtFirmwareBackend::silicon, nullptr, 4u);
+        }
+        if (sess.num_chips() != nchips) {
+            throw std::runtime_error("Unexpected chip count");
+        }
+        std::printf("[ds-stage2] Opened %zu Blackhole chip(s) (silicon=%d)\n", nchips, int(sess.is_silicon()));
 
         uint32_t lead[4]{};
-        std::vector<std::vector<uint32_t>> core_coords(4);
-        std::vector<std::vector<uint8_t>> per_chip_cfgs(4);
+        std::vector<std::vector<uint32_t>> core_coords(nchips);
+        std::vector<std::vector<uint8_t>> per_chip_cfgs(nchips);
 
         sess.hold_all_brisc();
-        for (size_t r = 0; r < 4; ++r) {
+        for (size_t r = 0; r < nchips; ++r) {
             const auto &g = sess.grid(r);
             lead[r] = g.coords[0];
             core_coords[r] = g.coords;
@@ -229,7 +243,7 @@ int main() {
                 cfg.core_rank = uint32_t(ti);
                 cfg.num_cores = uint32_t(g.coords.size());
                 cfg.chip_rank = uint32_t(r);
-                cfg.num_chips = 4u;
+                cfg.num_chips = uint32_t(nchips);
                 cfg.my_coord = coord;
                 cfg.lead_coord = lead[r];
                 cfg.lead_noc1_coord = lead[r];
@@ -271,12 +285,12 @@ int main() {
                              DS_L1_CFG_ADDR, sizeof(DsDecodeConfig),
                              core_coords, per_chip_cfgs,
                              DS_L1_STEP_MB_ADDR, sizeof(DsStepMailbox), 0u,
-                             lead, DS_L1_ETH_DONE_ADDR);
+                             sim_path ? nullptr : lead, DS_L1_ETH_DONE_ADDR);
 
-        if (!wait_done(sess, lead, DS_BOOT_READY_MAGIC, 3000)) {
+        if (!wait_done(sess, lead, nchips, DS_BOOT_READY_MAGIC, sim_path ? 30000 : 3000)) {
             throw std::runtime_error("Timeout waiting for DS_BOOT_READY_MAGIC");
         }
-        std::printf("[PASS] 4-chip persistent decode overlay booted\n");
+        std::printf("[PASS] %zu-chip persistent decode overlay booted\n", nchips);
 
         // Shared deterministic BF16 activation vector x[5120]
         std::vector<uint16_t> x_bf16(DS_DIM);
@@ -299,11 +313,11 @@ int main() {
             constexpr uint32_t STRIP_B = K * 17u;           // 87,040 B
             constexpr uint32_t W_DRAM_BASE = 0x08000000u;
 
-            std::vector<std::vector<float>> ref_y(4, std::vector<float>(N_CHIP, 0.0f));
+            std::vector<std::vector<float>> ref_y(nchips, std::vector<float>(N_CHIP, 0.0f));
             std::vector<float> rows16(size_t(16u) * K);
             std::vector<uint8_t> strip_buf(STRIP_B);
 
-            for (size_t chip = 0; chip < 4; ++chip) {
+            for (size_t chip = 0; chip < nchips; ++chip) {
                 for (uint32_t s = 0; s < N_STRIPS; ++s) {
                     for (uint32_t r = 0; r < 16u; ++r) {
                         const uint32_t row = s * 16u + r;
@@ -326,7 +340,8 @@ int main() {
 
             // Warmup + timed run (first call triggers lazy serialized TRISC thread_setup)
             uint32_t cyc_bfp8 = 0u;
-            for (int iter = 0; iter < 2; ++iter) {
+            const int n_iters = sim_path ? 1 : 2;
+            for (int iter = 0; iter < n_iters; ++iter) {
                 ++step_seq;
                 DsStepMailbox cmd{};
                 cmd.op = DS_OP_UNIT_BFP8_MVMUL;
@@ -334,12 +349,12 @@ int main() {
                 cmd.unit_arg1 = N_CHIP;
                 cmd.unit_arg2 = K;
                 cmd.unit_arg3 = 0u; // no AR
-                for (size_t r = 0; r < 4; ++r) {
+                for (size_t r = 0; r < nchips; ++r) {
                     sess.write_l1(r, lead[r], DS_L1_STEP_MB_ADDR + 8u, reinterpret_cast<const uint8_t *>(&cmd) + 8u,
                                   56u);
                     sess.write_l1_u32(r, lead[r], DS_L1_STEP_MB_ADDR, step_seq);
                 }
-                if (!wait_done(sess, lead, step_seq, 3000)) {
+                if (!wait_done(sess, lead, nchips, step_seq, sim_path ? 60000 : 3000)) {
                     throw std::runtime_error("Timeout in DS_OP_UNIT_BFP8_MVMUL");
                 }
                 cyc_bfp8 = sess.read_l1_u32(0u, lead[0],
@@ -348,7 +363,7 @@ int main() {
 
             double min_pcc = 1.0;
             float max_err = 0.0f;
-            for (size_t chip = 0; chip < 4; ++chip) {
+            for (size_t chip = 0; chip < nchips; ++chip) {
                 std::vector<float> got(N_CHIP);
                 sess.read_l1(chip, lead[chip], DS_L1_OUT_RING_ADDR, got.data(), N_CHIP * sizeof(float));
                 const double pcc = compute_pcc(got.data(), ref_y[chip].data(), N_CHIP);
@@ -357,10 +372,22 @@ int main() {
                     max_err = std::max(max_err, std::fabs(got[i] - ref_y[chip][i]));
                 }
             }
-            std::printf("[PASS] DS_OP_UNIT_BFP8_MVMUL [576, 5120] x 4 chips: min_PCC=%.6f max_err=%.5f latency=%.2f us\n",
-                        min_pcc, max_err, double(cyc_bfp8) / 1350.0);
-            if (min_pcc < 0.999) {
-                throw std::runtime_error("DS_OP_UNIT_BFP8_MVMUL PCC < 0.999!");
+            std::printf("[PASS] DS_OP_UNIT_BFP8_MVMUL [576, 5120] x %zu chip(s): min_PCC=%.6f max_err=%.5f cycles=%u (%.2f us)\n",
+                        nchips, min_pcc, max_err, cyc_bfp8, double(cyc_bfp8) / 1350.0);
+            if (min_pcc < 0.9999) {
+                throw std::runtime_error("DS_OP_UNIT_BFP8_MVMUL PCC < 0.9999!");
+            }
+            if (sim_path) {
+                ++step_seq;
+                DsStepMailbox stop_cmd{};
+                stop_cmd.op = DS_OP_STOP;
+                sess.write_l1(0u, lead[0], DS_L1_STEP_MB_ADDR + 8u, reinterpret_cast<const uint8_t *>(&stop_cmd) + 8u,
+                              56u);
+                sess.write_l1_u32(0u, lead[0], DS_L1_STEP_MB_ADDR, step_seq);
+                wait_done(sess, lead, 1u, step_seq, 10000);
+                sess.close();
+                std::printf("DS-STAGE2-MATMUL 1-CHIP LIBTTSIM BFP8 MVMUL ACCURACY TEST PASSED!\n");
+                return 0;
             }
         }
 
@@ -444,7 +471,7 @@ int main() {
                                   56u);
                     sess.write_l1_u32(r, lead[r], DS_L1_STEP_MB_ADDR, step_seq);
                 }
-                if (!wait_done(sess, lead, step_seq, 5000)) {
+                if (!wait_done(sess, lead, 4u, step_seq, 5000)) {
                     throw std::runtime_error("Timeout in DS_OP_UNIT_MXFP4_EXPERT");
                 }
                 cyc_tot = sess.read_l1_u32(0u, lead[0],
@@ -498,7 +525,7 @@ int main() {
             sess.write_l1(r, lead[r], DS_L1_STEP_MB_ADDR + 8u, reinterpret_cast<const uint8_t *>(&stop_cmd) + 8u, 56u);
             sess.write_l1_u32(r, lead[r], DS_L1_STEP_MB_ADDR, step_seq);
         }
-        wait_done(sess, lead, step_seq, 1000);
+        wait_done(sess, lead, 4u, step_seq, 1000);
         sess.stop_erisc1();
         sess.close();
         std::printf("ALL DS-STAGE2 4-CHIP SILICON TESTS PASSED\n");
