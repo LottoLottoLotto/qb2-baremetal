@@ -570,16 +570,17 @@ int main(int argc, char **argv) {
                             out_mb.verified_tokens[5]);
             }
 
-            // Stage-5I: Verify adaptive m_rows = 2..5 in SIM (test m_rows=2 and m_rows=4, 1L + LM Head)
-            for (uint32_t test_m : {2u, 4u}) {
-                std::printf("[ds-stage5-spec:SIM] Testing DS_OP_STEP_DECODE_40L (adaptive m_rows=%u, 1L+LMHead)...\n", test_m);
+            // Stage-5I/6A: Verify adaptive m_rows = 2..4 + Stage-6A no-LM batched prefill chunk (m_rows=6, flags=0) in SIM
+            for (const auto &[test_m, test_flags] : std::array<std::pair<uint32_t, uint32_t>, 3>{{{2u, 1u}, {3u, 1u}, {6u, 0u}}}) {
+                std::printf("[ds-stage5-spec:SIM] Testing DS_OP_STEP_DECODE_40L (m_rows=%u, flags=%u, 1L)...\n",
+                            test_m, test_flags);
                 ++step_seq;
                 DsStepMailbox cmd{};
                 cmd.op = DS_OP_STEP_DECODE_40L;
                 cmd.m_rows = test_m;
                 cmd.start_pos = 23u;
                 cmd.max_layers = 1u;
-                cmd.flags = 1u;
+                cmd.flags = test_flags;
                 sess.write_l1(0, lead[0], DS_L1_STEP_MB_ADDR + 8u, reinterpret_cast<const uint8_t *>(&cmd) + 8u, 56u);
                 sess.write_l1_u32(0, lead[0], DS_L1_STEP_MB_ADDR, step_seq);
 
@@ -611,8 +612,8 @@ int main(int argc, char **argv) {
                 }
                 DsStepMailbox out_mb{};
                 sess.read_l1(0, lead[0], DS_L1_STEP_MB_ADDR, &out_mb, sizeof(out_mb));
-                std::printf("[PASS:SIM] DS_OP_STEP_DECODE_40L (m_rows=%u, 1L+LMHead) completed! total_cycles=%u\n",
-                            test_m, out_mb.total_cycles);
+                std::printf("[PASS:SIM] DS_OP_STEP_DECODE_40L (m_rows=%u, flags=%u, 1L) completed! total_cycles=%u\n",
+                            test_m, test_flags, out_mb.total_cycles);
             }
 
             // Clean stop in SIM
@@ -943,9 +944,9 @@ int main(int argc, char **argv) {
             eth_out = double(out_mb.eth_cycles) / kCycPerMs;
         };
 
-        // Multi-row (m_rows = 2..6) main-model speculative verify step
+        // Multi-row (m_rows = 2..6) main-model step (used for both batched prefill and speculative verify)
         auto run_verify_multi = [&](const std::vector<uint32_t> &ctx_with_batch, uint32_t pos_base,
-                                    const std::array<uint32_t, 6> &batch_toks, uint32_t m_rows,
+                                    const std::array<uint32_t, 6> &batch_toks, uint32_t m_rows, bool do_lm,
                                     std::array<uint32_t, 6> &verified_out, StepProfMs &pm, uint32_t &uniq_sum_out,
                                     uint64_t &hits_out, uint64_t &cpu_misses_out, CpuMissTiming &cpu_timing_out) {
             stage_engram_rows_multi(sess, st, tables, plan, ctx_with_batch, pos_base, m_rows);
@@ -963,7 +964,7 @@ int main(int argc, char **argv) {
             cmd.m_rows = m_rows;
             cmd.start_pos = pos_base;
             cmd.max_layers = DS_NUM_LAYERS;
-            cmd.flags = 1u;
+            cmd.flags = do_lm ? 1u : 0u;
             for (size_t chp = 0; chp < 4; ++chp) {
                 sess.write_l1(chp, lead[chp], DS_L1_STEP_MB_ADDR + 8u, reinterpret_cast<const uint8_t *>(&cmd) + 8u, 56u);
                 sess.write_l1_u32(chp, lead[chp], DS_L1_STEP_MB_ADDR, step_seq);
@@ -974,6 +975,7 @@ int main(int argc, char **argv) {
                                          ") at pos=" + std::to_string(pos_base));
             }
             read_prof(pm);
+            if (!do_lm) return;
             DsStepMailbox out_mb{};
             sess.read_l1(0u, lead[0], DS_L1_STEP_MB_ADDR, &out_mb, sizeof(out_mb));
             for (uint32_t r = 0u; r < m_rows; ++r) {
@@ -991,24 +993,89 @@ int main(int argc, char **argv) {
             }
         };
 
+        // Stage-6A: 6-Row Batched Prompt Prefill + rapidtt/pace.py-style 300W TDP live_aiclk_mhz pacing
+        auto run_batched_prefill = [&](const char *tag, const std::vector<uint32_t> &prompt_ids,
+                                       uint64_t &hits_acc, uint64_t &miss_acc, CpuMissTiming &cpu_t_acc,
+                                       StepProfMs &prefill_prof_out) -> uint32_t {
+            const uint32_t start_clk = sess.is_silicon() ? sess.live_aiclk_mhz(0u) : 0u;
+            uint32_t min_clk = (start_clk > 0u) ? start_clk : 9999u;
+            uint32_t pace_sleeps = 0u;
+            uint32_t n_chunks = 0u;
+            uint32_t cur_tok = 0u;
+            const auto t_pf0 = std::chrono::steady_clock::now();
+
+            size_t pos = 0u;
+            while (pos < prompt_ids.size()) {
+                const uint32_t rem = uint32_t(prompt_ids.size() - pos);
+                const uint32_t chunk_m = (rem >= 6u) ? 6u : rem;
+                const bool is_last = (pos + chunk_m == prompt_ids.size());
+                StepProfMs pm{};
+                if (chunk_m >= 2u) {
+                    std::array<uint32_t, 6> batch{};
+                    for (uint32_t r = 0u; r < chunk_m; ++r) {
+                        batch[r] = prompt_ids[pos + r];
+                    }
+                    std::array<uint32_t, 6> verified{};
+                    uint32_t uniq_sum = 0u;
+                    run_verify_multi(prompt_ids, uint32_t(pos), batch, chunk_m, is_last, verified, pm, uniq_sum,
+                                     hits_acc, miss_acc, cpu_t_acc);
+                    if (is_last) {
+                        cur_tok = verified[chunk_m - 1u];
+                    }
+                } else {
+                    cur_tok = run_b1_step(prompt_ids, uint32_t(pos), prompt_ids[pos], is_last, pm, hits_acc, miss_acc,
+                                          cpu_t_acc);
+                }
+                prefill_prof_out.add(pm);
+                ++n_chunks;
+                pos += chunk_m;
+
+                // rapidtt/pace.py-style 300W TDP pacing between prefill chunks (~14 us telemetry read)
+                if (sess.is_silicon()) {
+                    const uint32_t clk = sess.live_aiclk_mhz(0u);
+                    if (clk > 0u && clk < min_clk) min_clk = clk;
+                    if (!is_last && clk > 0u && clk < 950u) {
+                        usleep(50000);
+                        ++pace_sleeps;
+                    }
+                }
+            }
+            const double wall_ms =
+                std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_pf0).count();
+            const uint32_t end_clk = sess.is_silicon() ? sess.live_aiclk_mhz(0u) : 0u;
+            if (end_clk > 0u && end_clk < min_clk) min_clk = end_clk;
+            if (min_clk == 9999u) min_clk = 0u;
+            const double wall_tps = (wall_ms > 0.0) ? (double(prompt_ids.size()) * 1000.0 / wall_ms) : 0.0;
+            const double dev_tps =
+                (prefill_prof_out.tot > 0.0) ? (double(prompt_ids.size()) * 1000.0 / prefill_prof_out.tot) : 0.0;
+            std::printf(
+                "  [%s prefill] %zu tok in %u chunks (m<=6): wall=%.2f ms (%.2f tok/s) | dev=%.2f ms (%.2f tok/s) | "
+                "aiclk=%u/%u/%u MHz (start/min/end, pace_sleeps=%u)\n",
+                tag, prompt_ids.size(), n_chunks, wall_ms, wall_tps, prefill_prof_out.tot, dev_tps,
+                start_clk, min_clk, end_clk, pace_sleeps);
+            std::printf(
+                "  [%s prefill breakdown] hc=%.1f attn=%.1f(core=%.1f) rtr=%.1f sh=%.1f mx=%.1f eng=%.1f lm=%.1f "
+                "eth=%.1f wait=%.1f ms\n",
+                tag, prefill_prof_out.hc, prefill_prof_out.attn, prefill_prof_out.attn_core,
+                prefill_prof_out.router, prefill_prof_out.shared, prefill_prof_out.mxfp4,
+                prefill_prof_out.engram, prefill_prof_out.lmhead, prefill_prof_out.eth, prefill_prof_out.wait);
+            return cur_tok;
+        };
+
         auto run_spec_generation = [&](const char *tag, const std::vector<uint32_t> &prompt_ids,
                                        uint32_t limit_tokens) -> std::vector<uint32_t> {
             std::printf("\n====================================================================\n");
-            std::printf("[ds-stage5-spec:%s] Prefilling %zu prompt tokens (adaptive=%s thresh=%.2f ngram=%s)...\n",
+            std::printf("[ds-stage5-spec:%s] 6-Row Batched Prefill (%zu prompt tokens, adaptive=%s thresh=%.2f ngram=%s)...\n",
                         tag, prompt_ids.size(), fixed_depth ? "OFF" : "ON", double(conf_thresh),
                         use_ngram ? "ON" : "OFF");
             std::vector<uint32_t> all_ids = prompt_ids;
             uint64_t dhits = 0u;
             uint64_t cpu_miss_count = 0u;
             CpuMissTiming cpu_miss_timing{};
+            StepProfMs prefill_prof{};
 
-            uint32_t cur_tok = 0u;
-            for (size_t p = 0u; p < prompt_ids.size(); ++p) {
-                StepProfMs pm{};
-                const bool last = (p + 1u == prompt_ids.size());
-                cur_tok = run_b1_step(all_ids, uint32_t(p), prompt_ids[p], last, pm, dhits, cpu_miss_count,
-                                      cpu_miss_timing);
-            }
+            uint32_t cur_tok = run_batched_prefill(tag, prompt_ids, dhits, cpu_miss_count, cpu_miss_timing,
+                                                   prefill_prof);
 
             std::vector<uint32_t> generated;
             generated.push_back(cur_tok);
@@ -1095,8 +1162,8 @@ int main(int argc, char **argv) {
                 uint32_t uniq_sum = 0u;
                 uint64_t step_hits = 0u, step_cmiss = 0u;
                 CpuMissTiming step_ctiming{};
-                run_verify_multi(ctx_batch, pos_base, batch, m_rows, verified, vpm, uniq_sum, step_hits, step_cmiss,
-                                 step_ctiming);
+                run_verify_multi(ctx_batch, pos_base, batch, m_rows, true, verified, vpm, uniq_sum, step_hits,
+                                 step_cmiss, step_ctiming);
                 dhits += step_hits;
                 cpu_miss_count += step_cmiss;
                 cpu_miss_timing.add(step_ctiming);
@@ -1228,6 +1295,33 @@ int main(int argc, char **argv) {
             code_prompt.push_back(128804u);
             code_prompt.push_back(128822u);
             run_spec_generation("code-spec", code_prompt, max_gen);
+
+            // Test 4 (Stage-6A): 256-token 6-row batched prompt prefill benchmark with 300W TDP live_aiclk_mhz pacing
+            {
+                std::printf("\n====================================================================\n");
+                std::printf("[ds-stage5-spec:prefill-256] Benchmarking 256-token 6-row batched prefill (300W TDP paced)...\n");
+                std::vector<uint32_t> pf256 = {0u, 128803u};
+                while (pf256.size() + 2u < 256u) {
+                    for (uint32_t tid : code_body) {
+                        if (pf256.size() + 2u >= 256u) break;
+                        pf256.push_back(tid);
+                    }
+                }
+                pf256.push_back(128804u);
+                pf256.push_back(128822u);
+                uint64_t pf_hits = 0u, pf_misses = 0u;
+                CpuMissTiming pf_cpu_t{};
+                StepProfMs pf_prof{};
+                const uint32_t next_tok = run_batched_prefill("prefill-256", pf256, pf_hits, pf_misses, pf_cpu_t,
+                                                              pf_prof);
+                const double pf_hit_pct =
+                    (pf_hits + pf_misses > 0u) ? (100.0 * double(pf_hits) / double(pf_hits + pf_misses)) : 100.0;
+                std::printf("  [prefill-256] first_tok=%u | hits=%llu cpu_misses=%llu (%.1f%% GDDR6 hit rate) | "
+                            "cpu_miss=%.1f ms (rd=%.1f cpu=%.1f wr=%.1f)\n",
+                            next_tok, static_cast<unsigned long long>(pf_hits),
+                            static_cast<unsigned long long>(pf_misses), pf_hit_pct,
+                            pf_cpu_t.total_ms, pf_cpu_t.rd_ms, pf_cpu_t.cpu_ms, pf_cpu_t.wr_ms);
+            }
         }
 
         // Clean shutdown

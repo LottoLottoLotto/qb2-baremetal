@@ -191,6 +191,101 @@ constexpr uint32_t kDspHNormUntiledSave = DS_L1_Y_ADDR + 0x1C000u; // 60 KiB sav
     }
 }
 
+struct alignas(16) VfyAttnChunkPartial {
+    float lmax;
+    float lsum;
+    uint32_t valid;
+    uint32_t _pad;
+    float o[DS_HEAD_DIM];
+};
+static_assert(sizeof(VfyAttnChunkPartial) == 2064u, "VfyAttnChunkPartial must be 2064 B");
+
+[[gnu::noinline, gnu::optimize("O2")]] static void attn_head_chunk_o2(
+    float *qh, const uint8_t *kv_swa_base, uint32_t n_swa, const uint8_t *kv_far_base,
+    uint32_t k0, uint32_t k1, bool has_sink, float sink, const float *cs64,
+    float *scores, VfyAttnChunkPartial *part) {
+    constexpr float kAttnScale = 0.04419417382415922f; // 512^-0.5
+    for (uint32_t d = 0u; d < DS_HEAD_DIM; ++d) {
+        qh[d] = ds_math::bf16_to_f32(ds_math::f32_to_bf16(qh[d]));
+    }
+    apply_rope_64(qh + 448u, cs64, cs64 + 32u, false);
+
+    const uint32_t swa_a = (k0 < n_swa) ? k0 : n_swa;
+    const uint32_t swa_b = (k1 < n_swa) ? k1 : n_swa;
+    const uint32_t far_a = (k0 > n_swa) ? (k0 - n_swa) : 0u;
+    const uint32_t far_b = (k1 > n_swa) ? (k1 - n_swa) : 0u;
+    const uint32_t nk_swa = swa_b - swa_a;
+    const uint32_t nk_far = far_b - far_a;
+    const uint32_t nk = nk_swa + nk_far;
+
+    float lmax = has_sink ? sink : -1.0e30f;
+    for (uint32_t j = 0u; j < nk_swa; ++j) {
+        const float sc = dot_bf16_512_o2(qh, (const uint16_t *)(kv_swa_base + (swa_a + j) * 1024u)) * kAttnScale;
+        scores[j] = sc;
+        if (sc > lmax) lmax = sc;
+    }
+    for (uint32_t j = 0u; j < nk_far; ++j) {
+        const float sc = dot_bf16_512_o2(qh, (const uint16_t *)(kv_far_base + (far_a + j) * 1024u)) * kAttnScale;
+        scores[nk_swa + j] = sc;
+        if (sc > lmax) lmax = sc;
+    }
+
+    float lsum = has_sink ? ds_math::fast_exp(sink - lmax) : 0.0f;
+    for (uint32_t d = 0u; d < DS_HEAD_DIM; ++d) {
+        part->o[d] = 0.0f;
+    }
+    for (uint32_t j = 0u; j < nk_swa; ++j) {
+        const float pk = ds_math::fast_exp(scores[j] - lmax);
+        lsum += pk;
+        axpy_bf16_512_o2(part->o, pk, (const uint16_t *)(kv_swa_base + (swa_a + j) * 1024u));
+    }
+    for (uint32_t j = 0u; j < nk_far; ++j) {
+        const float pk = ds_math::fast_exp(scores[nk_swa + j] - lmax);
+        lsum += pk;
+        axpy_bf16_512_o2(part->o, pk, (const uint16_t *)(kv_far_base + (far_a + j) * 1024u));
+    }
+    part->lmax = lmax;
+    part->lsum = lsum;
+    part->valid = (nk > 0u || has_sink) ? 1u : 0u;
+    part->_pad = 0u;
+}
+
+[[gnu::noinline, gnu::optimize("O2")]] static void attn_head_merge_o2(
+    uint32_t parts_base_addr, uint32_t part_stride, uint32_t cph,
+    const float *cs64, float *oh, uint16_t *o_stg) {
+    const auto *p0 = (const VfyAttnChunkPartial *)(parts_base_addr + 0u * part_stride);
+    const auto *p1 = (const VfyAttnChunkPartial *)(parts_base_addr + 1u * part_stride);
+    const auto *p2 = (cph == 3u) ? (const VfyAttnChunkPartial *)(parts_base_addr + 2u * part_stride) : nullptr;
+
+    float gmax = p0->lmax;
+    if (p1->valid != 0u && p1->lmax > gmax) gmax = p1->lmax;
+    if (p2 != nullptr && p2->valid != 0u && p2->lmax > gmax) gmax = p2->lmax;
+
+    const float w0 = ds_math::fast_exp(p0->lmax - gmax);
+    const float w1 = (p1->valid != 0u) ? ds_math::fast_exp(p1->lmax - gmax) : 0.0f;
+    const float w2 = (p2 != nullptr && p2->valid != 0u) ? ds_math::fast_exp(p2->lmax - gmax) : 0.0f;
+    const float tot = w0 * p0->lsum + w1 * p1->lsum + ((p2 != nullptr) ? (w2 * p2->lsum) : 0.0f);
+    const float inv_tot = ds_math::fast_rcp(tot);
+    const float s0 = w0 * inv_tot;
+    const float s1 = w1 * inv_tot;
+    const float s2 = w2 * inv_tot;
+
+    if (p2 != nullptr) {
+        for (uint32_t d = 0u; d < DS_HEAD_DIM; ++d) {
+            oh[d] = s0 * p0->o[d] + s1 * p1->o[d] + s2 * p2->o[d];
+        }
+    } else {
+        for (uint32_t d = 0u; d < DS_HEAD_DIM; ++d) {
+            oh[d] = s0 * p0->o[d] + s1 * p1->o[d];
+        }
+    }
+    apply_rope_64(oh + 448u, cs64, cs64 + 32u, true);
+    auto *o32 = (uint32_t *)o_stg;
+    for (uint32_t d = 0u; d < DS_HEAD_DIM; d += 2u) {
+        o32[d >> 1] = uint32_t(ds_math::f32_to_bf16(oh[d])) | (uint32_t(ds_math::f32_to_bf16(oh[d + 1u])) << 16);
+    }
+}
+
 // Hot -O2 helpers for Stage-5C (zero fdiv/fsqrt/fcvt.w.s-rtz, zero large stack buffers)
 [[gnu::noinline, gnu::optimize("O2")]] static void pack_w2_rows_o2(float *dst, const float *out_ring,
                                                                    uint32_t m_rows) {
@@ -1620,17 +1715,20 @@ constexpr uint32_t kDspHNormUntiledSave = DS_L1_Y_ADDR + 0x1C000u; // 60 KiB sav
     }
 
     // 5. wq_b ([8192, 1280]/chip) for all m_rows -> DS_L1_SCRATCH_ADDR (<= 192 KiB).
-    //    Stage-5F: On 120-core silicon (nc >= m_rows*16), ZERO DRAM spill! Each attention core reads its 2048 B qh
-    //    directly from Lead Core 0's L1 before sync_chip()! (Fallback to kDspScrQAll only on <96-core libttsim.)
+    //    Stage-5F/6A: On 120-core silicon (nc >= total_attn_tasks), ZERO DRAM spill! Each attention core reads its
+    //    2048 B qh directly from Lead Core 0's L1 before sync_chip()! (Fallback to kDspScrQAll only on <96-core ttsim.)
     dspark_mvmul_generic(ld.attn_wq_b_addr, 8192u, 1280u, m_rows, 0u, kDspXUntiledL1, DS_L1_SCRATCH_ADDR, false, true);
     const uint32_t total_q_tasks = m_rows * DS_ATTN_HEADS_CHIP;
-    const bool direct_q_l1 = (nc >= total_q_tasks);
+    const uint32_t cph = (nc >= 96u && m_rows >= 2u && m_rows <= 3u) ? ((m_rows == 2u) ? 3u : 2u) : 1u;
+    const uint32_t total_attn_tasks = total_q_tasks * cph;
+    const bool direct_q_l1 = (nc >= total_attn_tasks);
     if (direct_q_l1) {
-        if (rank < total_q_tasks) {
+        if (rank < total_attn_tasks) {
+            const uint32_t rh = (cph == 1u) ? rank : (rank / cph);
             if (rank == 0u) {
                 memcpy((void *)DS_L1_Q_F32_ADDR, (const void *)DS_L1_SCRATCH_ADDR, 2048u);
             } else {
-                noc0_read_sync(c.lead_coord, DS_L1_SCRATCH_ADDR + rank * 2048u, DS_L1_Q_F32_ADDR, 2048u);
+                noc0_read_sync(c.lead_coord, DS_L1_SCRATCH_ADDR + rh * 2048u, DS_L1_Q_F32_ADDR, 2048u);
             }
         }
         sync_chip();
@@ -1653,11 +1751,10 @@ constexpr uint32_t kDspHNormUntiledSave = DS_L1_Y_ADDR + 0x1C000u; // 60 KiB sav
     }
 
     // 6. Parallel Causal Attention: Lead Core 0 loads shared MLA KV cache ONCE & mcasts (96x less GDDR6 traffic!),
-    //    then m_rows x 16 (<= 96) cores run -O2 attn_head_compute_o2 with ZERO GDDR6 reads!
+    //    then m_rows x 16 x cph (96 cores for m_rows=2..3 via Stage-6A Split-KV!) run -O2 attention with ZERO GDDR6 reads!
     const uint32_t t_ac0 = wall_clock();
     {
         const auto &meta = *(const VfyAttnMeta *)DS_L1_HC4_STREAMS_ADDR;
-        const uint32_t total_tasks = meta.m_rows * DS_ATTN_HEADS_CHIP;
         auto *qh = (float *)DS_L1_Q_F32_ADDR;
         auto *scores = (float *)(DS_L1_SCRATCH_ADDR + 0x0000u);
         const uint32_t kv_local = DS_L1_SCRATCH_ADDR + 0x1000u; // up to 165 * 1024 = 165 KiB <= 232 KiB!
@@ -1695,35 +1792,86 @@ constexpr uint32_t kDspHNormUntiledSave = DS_L1_Y_ADDR + 0x1C000u; // 60 KiB sav
         }
         sync_chip();
 
-        for (uint32_t task = rank; task < total_tasks; task += nc) {
-            const uint32_t r = task >> 4;
-            const uint32_t h = task & 15u;
-            const uint32_t p_r = meta.pos_base + r;
-            const uint32_t t_start = (p_r >= (DS_SWA_WINDOW - 1u)) ? (p_r - (DS_SWA_WINDOW - 1u)) : 0u;
-            const uint32_t n_swa = p_r - t_start + 1u;
-            uint32_t n_far = 0u;
-            if (meta.layer_idx >= 2u) {
-                const uint32_t comp_len = (meta.layer_idx < 20u) ? ((p_r + 1u) >> 1) : (p_r + 1u);
-                const uint32_t max_far = (160u > n_swa) ? (160u - n_swa) : 0u;
-                n_far = (comp_len <= max_far) ? comp_len : max_far;
-            }
+        if (cph == 1u) {
+            for (uint32_t task = rank; task < total_q_tasks; task += nc) {
+                const uint32_t r = task >> 4;
+                const uint32_t h = task & 15u;
+                const uint32_t p_r = meta.pos_base + r;
+                const uint32_t t_start = (p_r >= (DS_SWA_WINDOW - 1u)) ? (p_r - (DS_SWA_WINDOW - 1u)) : 0u;
+                const uint32_t n_swa = p_r - t_start + 1u;
+                uint32_t n_far = 0u;
+                if (meta.layer_idx >= 2u) {
+                    const uint32_t comp_len = (meta.layer_idx < 20u) ? ((p_r + 1u) >> 1) : (p_r + 1u);
+                    const uint32_t max_far = (160u > n_swa) ? (160u - n_swa) : 0u;
+                    n_far = (comp_len <= max_far) ? comp_len : max_far;
+                }
 
-            if (!direct_q_l1) {
-                noc0_read_sync(c.dram_noc0[task & 7u], meta.q_scr_addr + (task >> 3) * 2048u, DS_L1_Q_F32_ADDR, 2048u);
+                if (!direct_q_l1) {
+                    noc0_read_sync(c.dram_noc0[task & 7u], meta.q_scr_addr + (task >> 3) * 2048u, DS_L1_Q_F32_ADDR, 2048u);
+                }
+                const auto *kv_swa_base = (const uint8_t *)(kv_local + (t_start - t_start_0) * 1024u);
+                const auto *kv_far_base = (const uint8_t *)(kv_local + n_swa_all * 1024u);
+                attn_head_compute_o2(qh, kv_swa_base, n_swa, kv_far_base, n_far, meta.sinks[h], meta.cs32[r], scores,
+                                     (float *)DS_L1_FFN_ACC_ADDR, (uint16_t *)DS_L1_H_NORM_ADDR);
+                FENCE();
+                const uint32_t dst_lead = DS_L1_Y_ADDR + r * 16384u + h * 1024u;
+                if (rank == 0u) {
+                    memcpy((void *)dst_lead, (const void *)DS_L1_H_NORM_ADDR, 1024u);
+                } else {
+                    noc0_write_sync(c.lead_coord, dst_lead, DS_L1_H_NORM_ADDR, 1024u);
+                }
             }
-            const auto *kv_swa_base = (const uint8_t *)(kv_local + (t_start - t_start_0) * 1024u);
-            const auto *kv_far_base = (const uint8_t *)(kv_local + n_swa_all * 1024u);
-            attn_head_compute_o2(qh, kv_swa_base, n_swa, kv_far_base, n_far, meta.sinks[h], meta.cs32[r], scores,
-                                 (float *)DS_L1_FFN_ACC_ADDR, (uint16_t *)DS_L1_H_NORM_ADDR);
-            FENCE();
-            const uint32_t dst_lead = DS_L1_Y_ADDR + r * 16384u + h * 1024u;
-            if (rank == 0u) {
-                memcpy((void *)dst_lead, (const void *)DS_L1_H_NORM_ADDR, 1024u);
-            } else {
-                noc0_write_sync(c.lead_coord, dst_lead, DS_L1_H_NORM_ADDR, 1024u);
+            sync_chip();
+        } else {
+            // Stage-6A Split-KV Parallel attn_core: cph=3 for m_rows=2 (96 cores), cph=2 for m_rows=3 (96 cores).
+            // Uses DS_L1_OUT_RING_ADDR (64 KiB, idle during attn_core) for 3 x 2,304 B = 6,912 B chunk partials!
+            constexpr uint32_t kPartStride = 0x900u; // 2,304 B (>= 2,064 B, 16B aligned)
+            if (rank < total_attn_tasks) {
+                const uint32_t rh = rank / cph;
+                const uint32_t chunk = rank - rh * cph;
+                const uint32_t r = rh >> 4;
+                const uint32_t h = rh & 15u;
+                const uint32_t p_r = meta.pos_base + r;
+                const uint32_t t_start = (p_r >= (DS_SWA_WINDOW - 1u)) ? (p_r - (DS_SWA_WINDOW - 1u)) : 0u;
+                const uint32_t n_swa = p_r - t_start + 1u;
+                uint32_t n_far = 0u;
+                if (meta.layer_idx >= 2u) {
+                    const uint32_t comp_len = (meta.layer_idx < 20u) ? ((p_r + 1u) >> 1) : (p_r + 1u);
+                    const uint32_t max_far = (160u > n_swa) ? (160u - n_swa) : 0u;
+                    n_far = (comp_len <= max_far) ? comp_len : max_far;
+                }
+                const uint32_t n_kv = n_swa + n_far;
+                const uint32_t k0 = (chunk * n_kv) / cph;
+                const uint32_t k1 = ((chunk + 1u) * n_kv) / cph;
+                const uint32_t slot_addr = DS_L1_OUT_RING_ADDR + chunk * kPartStride;
+                const auto *kv_swa_base = (const uint8_t *)(kv_local + (t_start - t_start_0) * 1024u);
+                const auto *kv_far_base = (const uint8_t *)(kv_local + n_swa_all * 1024u);
+                attn_head_chunk_o2(qh, kv_swa_base, n_swa, kv_far_base, k0, k1, (chunk == 0u), meta.sinks[h],
+                                   meta.cs32[r], scores, (VfyAttnChunkPartial *)slot_addr);
+                FENCE();
+                if (chunk > 0u) {
+                    noc0_write_sync(c.all_coords[rh * cph], slot_addr, slot_addr, sizeof(VfyAttnChunkPartial));
+                }
             }
+            sync_chip();
+
+            // Phase 2: m_rows * 16 head-owner cores (rank = rh * cph) merge their cph partials in parallel!
+            if (rank < total_attn_tasks && (rank % cph) == 0u) {
+                const uint32_t rh = rank / cph;
+                const uint32_t r = rh >> 4;
+                const uint32_t h = rh & 15u;
+                attn_head_merge_o2(DS_L1_OUT_RING_ADDR, kPartStride, cph, meta.cs32[r],
+                                   (float *)DS_L1_FFN_ACC_ADDR, (uint16_t *)DS_L1_H_NORM_ADDR);
+                FENCE();
+                const uint32_t dst_lead = DS_L1_Y_ADDR + r * 16384u + h * 1024u;
+                if (rank == 0u) {
+                    memcpy((void *)dst_lead, (const void *)DS_L1_H_NORM_ADDR, 1024u);
+                } else {
+                    noc0_write_sync(c.lead_coord, dst_lead, DS_L1_H_NORM_ADDR, 1024u);
+                }
+            }
+            sync_chip();
         }
-        sync_chip();
     }
     if (rank == 0u) {
         g_attn_core_cycles += uint64_t(wall_clock() - t_ac0);
