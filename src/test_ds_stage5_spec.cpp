@@ -1,0 +1,968 @@
+// SPDX-FileCopyrightText: 2026 Tenstorrent USA, Inc.
+// SPDX-License-Identifier: Apache-2.0
+//
+// Stage-5B: End-to-End 4-Chip Bare-Metal DSpark Speculative Decode
+//   (3-Layer DSpark block_size=5 Drafter + 40-Layer m_rows=6 Main-Model Verify)
+//
+//   1. Loads ALL 40 main layers + 3,260 hot experts + Target LM Head + ALL 3 DSpark layers +
+//      384 resident DSpark experts + Markov Head + BFP4_b Draft LM Head (<= 31.00 GiB/chip).
+//   2. Runs the exact france.pt prompt (17 tokens) and generates with full DSpark speculative
+//      decode (block_size=5, m_rows=6 verify), asserting 100% bit-exact greedy parity:
+//        [671, 6102, 294, 8760, 344, 11111, 16, 1] -> "The capital of France is Paris.<|end_of_sentence|>"
+//   3. Runs a longer steady-state continuation benchmark (default 64 tokens) reporting real
+//      acceptance rate (avg accepted tokens/step), draft ms, verify ms, total ms/step, and
+//      effective tok/s.
+//   4. Supports `--sim <path>` (1-chip, 8-core libttsim.so) to verify BOTH DS_OP_STEP_DSPARK
+//      and DS_OP_STEP_DECODE_40L (m_rows=6, live router_seq -> slots_ready_seq handshake,
+//      Engram L1, Far-KV L2, and 6-row streaming LM Head) with zero stalls!
+#include "ds_config.h"
+#include "ds_dspark.h"
+#include "ds_expert_store.h"
+#include "ds_fw_common.h"
+#include "ds_model_loader.h"
+#include "ds_safetensors.h"
+#include "tt_qb2_session.h"
+
+#include <algorithm>
+#include <array>
+#include <chrono>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <fstream>
+#include <map>
+#include <stdexcept>
+#include <string>
+#include <unistd.h>
+#include <vector>
+
+namespace {
+
+constexpr const char *kCheckpointDir = "/home/ttuser/work/models/DeepSeek-V4.1-Flash-1214";
+constexpr const char *kExpertsBinPath = "/home/ttuser/work/scratch/deepseek_packed/experts.bin";
+constexpr const char *kExpertUsePath = "/home/ttuser/work/nemochonk-ds-fast-int/ttmx/models/deepseek_v41/expert_use.npy";
+constexpr const char *kTablesNpzPath = "/home/ttuser/work/scratch/deepseek_ref/tables.npz";
+
+alignas(16) const uint8_t kBriscDsDecBin[] = {
+#include "brisc_ds_dec.inc"
+};
+alignas(16) const uint8_t kWorkerDsDecNcriscBin[] = {
+#include "worker_ds_dec_ncrisc.inc"
+};
+alignas(16) const uint8_t kWorkerDsDecTrisc0Bin[] = {
+#include "worker_ds_dec_trisc0.inc"
+};
+alignas(16) const uint8_t kWorkerDsDecTrisc1Bin[] = {
+#include "worker_ds_dec_trisc1.inc"
+};
+alignas(16) const uint8_t kWorkerDsDecTrisc2Bin[] = {
+#include "worker_ds_dec_trisc2.inc"
+};
+
+struct EngramTables {
+    int64_t pad = 0;
+    std::vector<int64_t> token_map;          // [129280]
+    int64_t multipliers[2][4]{};             // [2, 4]
+    int64_t primes[2][3][8]{};               // [2, 3, 8]
+    int64_t offsets[2][24]{};                // [2, 24]
+    std::vector<uint8_t> text;               // vocab UTF-8 bytes
+    std::vector<int64_t> ends;               // [129280]
+
+    static uint16_t rd16(const uint8_t *p) {
+        uint16_t v = 0u;
+        std::memcpy(&v, p, 2u);
+        return v;
+    }
+    static uint32_t rd32(const uint8_t *p) {
+        uint32_t v = 0u;
+        std::memcpy(&v, p, 4u);
+        return v;
+    }
+
+    static const uint8_t *npy_payload(const uint8_t *buf, size_t len, size_t &out_bytes) {
+        if (len < 12u || std::memcmp(buf, "\x93NUMPY", 6u) != 0) {
+            throw std::runtime_error("Invalid .npy entry in tables.npz");
+        }
+        const uint8_t major = buf[6];
+        size_t off = (major == 1u) ? (10u + rd16(buf + 8u)) : (12u + rd32(buf + 8u));
+        if (off > len) throw std::runtime_error("Truncated .npy header in tables.npz");
+        out_bytes = len - off;
+        return buf + off;
+    }
+
+    void load(const std::string &path) {
+        std::ifstream ifs(path, std::ios::binary | std::ios::ate);
+        if (!ifs) throw std::runtime_error("Failed to open " + path);
+        const size_t fsz = size_t(ifs.tellg());
+        ifs.seekg(0);
+        std::vector<uint8_t> raw(fsz);
+        if (!ifs.read(reinterpret_cast<char *>(raw.data()), std::streamsize(fsz))) {
+            throw std::runtime_error("Failed to read " + path);
+        }
+
+        std::map<std::string, std::pair<const uint8_t *, size_t>> entries;
+        size_t pos = 0u;
+        while (pos + 30u <= fsz && rd32(raw.data() + pos) == 0x04034B50u) {
+            const uint16_t method = rd16(raw.data() + pos + 8u);
+            uint64_t csize = rd32(raw.data() + pos + 18u);
+            const uint16_t nlen = rd16(raw.data() + pos + 26u);
+            const uint16_t elen = rd16(raw.data() + pos + 28u);
+            if (method != 0u) throw std::runtime_error("Compressed entry in tables.npz not supported");
+            const std::string name(reinterpret_cast<const char *>(raw.data() + pos + 30u), nlen);
+            if (csize == 0xFFFFFFFFull && elen >= 12u) {
+                const uint8_t *ex = raw.data() + pos + 30u + nlen;
+                size_t eo = 0u;
+                while (eo + 4u <= elen) {
+                    const uint16_t eid = rd16(ex + eo);
+                    const uint16_t esz = rd16(ex + eo + 2u);
+                    if (eid == 0x0001u && esz >= 8u && eo + 4u + 8u <= elen) {
+                        std::memcpy(&csize, ex + eo + 4u, 8u);
+                        break;
+                    }
+                    eo += 4u + esz;
+                }
+            }
+            const size_t data_off = pos + 30u + nlen + elen;
+            if (data_off + csize > fsz) throw std::runtime_error("Truncated zip entry in tables.npz");
+            entries[name] = {raw.data() + data_off, size_t(csize)};
+            pos = data_off + size_t(csize);
+        }
+
+        auto copy_arr = [&](const std::string &name, void *dst, size_t expected_bytes) {
+            const auto it = entries.find(name);
+            if (it == entries.end()) throw std::runtime_error("Missing " + name + " in tables.npz");
+            size_t pb = 0u;
+            const uint8_t *p = npy_payload(it->second.first, it->second.second, pb);
+            if (pb < expected_bytes) throw std::runtime_error("Short payload for " + name + " in tables.npz");
+            std::memcpy(dst, p, expected_bytes);
+        };
+
+        copy_arr("pad.npy", &pad, sizeof(pad));
+        token_map.resize(DS_VOCAB);
+        copy_arr("token_map.npy", token_map.data(), DS_VOCAB * sizeof(int64_t));
+        copy_arr("multipliers.npy", multipliers, sizeof(multipliers));
+        copy_arr("primes.npy", primes, sizeof(primes));
+        copy_arr("offsets.npy", offsets, sizeof(offsets));
+        ends.resize(DS_VOCAB);
+        copy_arr("ends.npy", ends.data(), DS_VOCAB * sizeof(int64_t));
+        {
+            const auto it = entries.find("text.npy");
+            if (it == entries.end()) throw std::runtime_error("Missing text.npy in tables.npz");
+            size_t pb = 0u;
+            const uint8_t *p = npy_payload(it->second.first, it->second.second, pb);
+            text.assign(p, p + pb);
+        }
+    }
+
+    void compute_rows(const std::vector<uint32_t> &ids, size_t pos, int ei, uint64_t out_rows[24]) const {
+        auto mapped = [&](int64_t idx) -> int64_t {
+            if (idx < 0) return pad;
+            const uint32_t tid = ids[size_t(idx)];
+            return (tid < token_map.size()) ? token_map[tid] : pad;
+        };
+        int64_t prod[4];
+        for (int back = 0; back < 4; ++back) {
+            prod[back] = mapped(int64_t(pos) - back) * multipliers[ei][back];
+        }
+        int64_t rolling = prod[0];
+        for (int i = 0; i < 3; ++i) {
+            rolling ^= prod[i + 1];
+            for (int h = 0; h < 8; ++h) {
+                const int64_t pr = primes[ei][i][h];
+                int64_t rem = rolling % pr;
+                if (rem < 0) rem += pr;
+                out_rows[i * 8 + h] = uint64_t(rem + offsets[ei][i * 8 + h]);
+            }
+        }
+    }
+
+    std::string decode_tokens(const std::vector<uint32_t> &ids) const {
+        std::string out;
+        for (uint32_t id : ids) {
+            if (id >= ends.size()) continue;
+            const int64_t a = (id == 0u) ? 0 : ends[id - 1u];
+            const int64_t b = ends[id];
+            if (a >= 0 && b >= a && size_t(b) <= text.size()) {
+                out.append(reinterpret_cast<const char *>(text.data() + a), size_t(b - a));
+            }
+        }
+        return out;
+    }
+
+    // Simple greedy longest-match encoder for benchmark prompts (normal vocab 0..128000).
+    std::vector<uint32_t> encode_greedy(const std::string &s) const {
+        std::map<std::string_view, uint32_t> tok2id;
+        for (uint32_t id = 0u; id < 128000u && id < ends.size(); ++id) {
+            const int64_t a = (id == 0u) ? 0 : ends[id - 1u];
+            const int64_t b = ends[id];
+            if (a >= 0 && b > a && size_t(b) <= text.size()) {
+                std::string_view sv(reinterpret_cast<const char *>(text.data() + a), size_t(b - a));
+                tok2id.emplace(sv, id);
+            }
+        }
+        std::vector<uint32_t> out;
+        size_t i = 0u;
+        while (i < s.size()) {
+            size_t best_len = 0u;
+            uint32_t best_id = 0u;
+            const size_t max_l = std::min<size_t>(32u, s.size() - i);
+            for (size_t l = max_l; l >= 1u; --l) {
+                const auto it = tok2id.find(std::string_view(s.data() + i, l));
+                if (it != tok2id.end()) {
+                    best_len = l;
+                    best_id = it->second;
+                    break;
+                }
+            }
+            if (best_len == 0u) {
+                ++i;
+            } else {
+                out.push_back(best_id);
+                i += best_len;
+            }
+        }
+        return out;
+    }
+};
+
+void stage_engram_rows_multi(TtQb2Session &sess, const ds::DsSafetensors &st, const EngramTables &tables,
+                             const ds::DsDramPlan &plan, const std::vector<uint32_t> &ids, size_t start_pos,
+                             uint32_t m_rows) {
+    static constexpr uint32_t kEngramLayers[2] = {1u, 14u};
+    std::vector<uint16_t> row_bf16(ds::DS_ENGRAM_ROW_WIDTH);
+    const bool parallel = ds::ds_session_parallel_dram_safe(sess);
+
+    for (uint32_t r = 0u; r < m_rows; ++r) {
+        for (int ei = 0; ei < 2; ++ei) {
+            uint64_t rows[24];
+            tables.compute_rows(ids, start_pos + r, ei, rows);
+            const std::string p = "layers." + std::to_string(kEngramLayers[ei]) + ".engram.embed.";
+            const auto *w = st.find(p + "weight");
+            const auto *sc = st.find(p + "scale");
+            if (!w || !sc) throw std::runtime_error("Missing engram embed tensors for " + p);
+            for (uint32_t k = 0u; k < 24u; ++k) {
+                const uint8_t *wr = w->data + rows[k] * 256u;
+                const uint8_t *sr = sc->data + rows[k] * 8u;
+                uint16_t *dst = row_bf16.data() + k * 256u;
+                for (uint32_t b = 0u; b < 8u; ++b) {
+                    const uint8_t e8 = sr[b];
+                    const float sf = (e8 == 0u) ? 0.0f : ds_math::u2f(uint32_t(e8) << 23u);
+                    for (uint32_t j = 0u; j < 32u; ++j) {
+                        const float v = ds::DsSafetensors::fp8_e4m3_to_f32(wr[b * 32u + j]) * sf;
+                        dst[b * 32u + j] = ds_math::f32_to_bf16(v);
+                    }
+                }
+            }
+            const uint32_t dram_addr = plan.embed_in_dram_addr + uint32_t(ei) * 16384u;
+            ds::ds_chip_upload_pool().run_4chip(parallel, [&](uint32_t chip, uint8_t * /*staging*/) {
+                sess.write_dram(chip, r, dram_addr, row_bf16.data(), row_bf16.size() * sizeof(uint16_t));
+            });
+        }
+    }
+}
+
+bool wait_done(TtQb2Session &sess, const uint32_t lead[4], size_t nchips, uint32_t want, int timeout_ms) {
+    const auto t0 = std::chrono::steady_clock::now();
+    uint32_t spins = 0u;
+    for (;;) {
+        bool all = true;
+        for (size_t r = 0; r < nchips; ++r) {
+            if (sess.read_l1_u32(r, lead[r], DS_L1_STEP_MB_ADDR + uint32_t(offsetof(DsStepMailbox, done))) != want) {
+                all = false;
+                break;
+            }
+        }
+        if (all) return true;
+        if (!sess.is_silicon()) {
+            sess.sim_clock(4096u);
+        }
+        if (++spins > (sess.is_silicon() ? 256u : 4u)) {
+            const auto ms =
+                std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+            if (ms > timeout_ms) {
+                for (size_t r = 0; r < nchips; ++r) {
+                    const uint32_t d = sess.read_l1_u32(r, lead[r], DS_L1_STEP_MB_ADDR + 4u);
+                    const uint32_t rseq =
+                        sess.read_l1_u32(r, lead[r], DS_L1_STEP_MB_ADDR + uint32_t(offsetof(DsStepMailbox, router_seq)));
+                    const uint32_t rlay =
+                        sess.read_l1_u32(r, lead[r], DS_L1_STEP_MB_ADDR + uint32_t(offsetof(DsStepMailbox, router_layer)));
+                    const uint32_t sseq = sess.read_l1_u32(
+                        r, lead[r], DS_L1_STEP_MB_ADDR + uint32_t(offsetof(DsStepMailbox, slots_ready_seq)));
+                    std::fprintf(stderr, "  [timeout] chip %zu done=%u (want=%u) router_layer=%u router_seq=%u slots_ready=%u\n",
+                                 r, d, want, rlay, rseq, sseq);
+                }
+                return false;
+            }
+            if (sess.is_silicon() && ms >= 5) usleep(20);
+        }
+    }
+}
+
+bool wait_router_seq(TtQb2Session &sess, const uint32_t lead[4], size_t nchips, uint32_t want, int timeout_ms) {
+    const auto t0 = std::chrono::steady_clock::now();
+    uint32_t spins = 0u;
+    for (;;) {
+        bool all = true;
+        for (size_t r = 0; r < nchips; ++r) {
+            if (sess.read_l1_u32(r, lead[r], DS_L1_STEP_MB_ADDR + uint32_t(offsetof(DsStepMailbox, router_seq))) !=
+                want) {
+                all = false;
+                break;
+            }
+        }
+        if (all) return true;
+        if (!sess.is_silicon()) {
+            sess.sim_clock(4096u);
+        }
+        if (++spins > (sess.is_silicon() ? 256u : 4u)) {
+            const auto ms =
+                std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+            if (ms > timeout_ms) return false;
+            if (sess.is_silicon() && ms >= 5) usleep(10);
+        }
+    }
+}
+
+struct StepProfMs {
+    double tot = 0.0;
+    double comp = 0.0;
+    double hc = 0.0;
+    double attn = 0.0;
+    double attn_core = 0.0;
+    double router = 0.0;
+    double shared = 0.0;
+    double mxfp4 = 0.0;
+    double engram = 0.0;
+    double lmhead = 0.0;
+    double eth = 0.0;
+    double wait = 0.0;
+
+    void add(const StepProfMs &o) {
+        tot += o.tot;
+        comp += o.comp;
+        hc += o.hc;
+        attn += o.attn;
+        attn_core += o.attn_core;
+        router += o.router;
+        shared += o.shared;
+        mxfp4 += o.mxfp4;
+        engram += o.engram;
+        lmhead += o.lmhead;
+        eth += o.eth;
+        wait += o.wait;
+    }
+};
+
+} // namespace
+
+int main(int argc, char **argv) {
+    const char *sim_path = nullptr;
+    uint32_t max_gen = 64u;
+    bool run_bench = true;
+    for (int i = 1; i < argc; ++i) {
+        if (std::strcmp(argv[i], "--sim") == 0 && i + 1 < argc) sim_path = argv[++i];
+        else if (std::strcmp(argv[i], "--max-gen") == 0 && i + 1 < argc) max_gen = uint32_t(std::strtoul(argv[++i], nullptr, 10));
+        else if (std::strcmp(argv[i], "--no-bench") == 0) run_bench = false;
+    }
+
+    try {
+        std::string err;
+        ds::DsDramPlanConfig pcfg{};
+        pcfg.include_dspark = true;
+        const ds::DsDramPlan plan = ds::compute_dram_plan(pcfg);
+        if (!plan.verify(&err)) {
+            throw std::runtime_error("plan.verify failed: " + err);
+        }
+        std::printf("[ds-stage5-spec] DRAM plan verified: %u MXFP4 slots (dspark=%.2f GiB/chip), %.2f / 31.00 GiB/chip\n",
+                    plan.expert_pool_num_slots, double(plan.dspark_chip_bytes) / double(1ull << 30),
+                    double(plan.total_used_chip_bytes) / double(1ull << 30));
+
+        const size_t nchips = sim_path ? 1u : 4u;
+        TtQb2Session sess;
+        if (sim_path) {
+            sess.open(TtFirmwareBackend::sim, sim_path, 1u);
+        } else {
+            sess.open(TtFirmwareBackend::silicon, nullptr, 4u);
+        }
+        if (sess.num_chips() != nchips) {
+            throw std::runtime_error("Unexpected chip count");
+        }
+        if (sess.is_silicon()) {
+            std::printf("[ds-stage5-spec] AICLK before DVFS: [%u, %u, %u, %u] MHz\n",
+                        sess.live_aiclk_mhz(0u), sess.live_aiclk_mhz(1u), sess.live_aiclk_mhz(2u), sess.live_aiclk_mhz(3u));
+            sess.apply_dvfs(1350u, true);
+            std::printf("[ds-stage5-spec] AICLK after  DVFS: [%u, %u, %u, %u] MHz\n",
+                        sess.live_aiclk_mhz(0u), sess.live_aiclk_mhz(1u), sess.live_aiclk_mhz(2u), sess.live_aiclk_mhz(3u));
+        }
+
+        uint32_t lead[4]{};
+        std::vector<std::vector<uint32_t>> core_coords(nchips);
+        std::vector<std::vector<uint8_t>> per_chip_cfgs(nchips);
+
+        sess.hold_all_brisc();
+        for (size_t r = 0; r < nchips; ++r) {
+            const auto &g = sess.grid(r);
+            lead[r] = g.coords[0];
+            core_coords[r] = g.coords;
+            per_chip_cfgs[r].resize(g.coords.size() * sizeof(DsDecodeConfig), 0u);
+
+            const uint32_t y0 = g.rows.front();
+            const uint32_t y1 = g.rows.back();
+            for (size_t ti = 0; ti < g.coords.size(); ++ti) {
+                const uint32_t coord = g.coords[ti];
+                DsDecodeConfig cfg{};
+                plan.apply_to_config(cfg);
+                cfg.core_rank = uint32_t(ti);
+                cfg.num_cores = uint32_t(g.coords.size());
+                cfg.chip_rank = uint32_t(r);
+                cfg.num_chips = uint32_t(nchips);
+                cfg.my_coord = coord;
+                cfg.lead_coord = lead[r];
+                cfg.lead_noc1_coord = lead[r];
+                cfg.is_silicon = sess.is_silicon() ? 1u : 0u;
+                for (uint32_t ch = 0u; ch < 8u; ++ch) {
+                    cfg.dram_noc0[ch] = TtQb2Session::dram_noc0_coord(ch, coord >> 6);
+                    cfg.dram_noc1[ch] = TtQb2Session::dram_noc1_coord(ch);
+                }
+                for (uint32_t lane = 0u; lane < 4u; ++lane) {
+                    cfg.eth_noc1[lane] = g.eth_coords[lane];
+                }
+                cfg.num_rects = uint32_t(std::min<size_t>(g.col_runs.size(), 4u));
+                for (uint32_t ri = 0u; ri < cfg.num_rects; ++ri) {
+                    cfg.rects[ri][0] = g.col_runs[ri].first;
+                    cfg.rects[ri][1] = y0;
+                    cfg.rects[ri][2] = g.col_runs[ri].second;
+                    cfg.rects[ri][3] = y1;
+                }
+                cfg.grid_rows = uint32_t(g.rows.size());
+                cfg.grid_cols = uint32_t(g.cols.size());
+                cfg.grid_row = uint32_t(ti) / cfg.grid_cols;
+                cfg.grid_col = uint32_t(ti) % cfg.grid_cols;
+                for (size_t cj = 0; cj < g.coords.size() && cj < DS_MAX_CORES; ++cj) {
+                    cfg.all_coords[cj] = g.coords[cj];
+                }
+                std::memcpy(per_chip_cfgs[r].data() + ti * sizeof(DsDecodeConfig), &cfg, sizeof(cfg));
+            }
+
+            sess.load_l1_all_cores(r, DS_L1_NCRISC_ADDR, kWorkerDsDecNcriscBin, sizeof(kWorkerDsDecNcriscBin));
+            sess.load_l1_all_cores(r, DS_L1_TRISC0_ADDR, kWorkerDsDecTrisc0Bin, sizeof(kWorkerDsDecTrisc0Bin));
+            sess.load_l1_all_cores(r, DS_L1_TRISC1_ADDR, kWorkerDsDecTrisc1Bin, sizeof(kWorkerDsDecTrisc1Bin));
+            sess.load_l1_all_cores(r, DS_L1_TRISC2_ADDR, kWorkerDsDecTrisc2Bin, sizeof(kWorkerDsDecTrisc2Bin));
+            sess.multicast_l1(r, DS_L1_LAYERS_ADDR, plan.layers.data(), DS_TOTAL_LAYERS * sizeof(DsLayerDesc));
+            std::vector<uint8_t> zero_mb(sizeof(DsStepMailbox), 0u);
+            sess.multicast_l1(r, DS_L1_STEP_MB_ADDR, zero_mb.data(), zero_mb.size());
+        }
+
+        sess.fast_boot_image(kBriscDsDecBin, sizeof(kBriscDsDecBin),
+                             DS_L1_SYNC_GO_ADDR, 0x1000u,
+                             DS_L1_CFG_ADDR, sizeof(DsDecodeConfig),
+                             core_coords, per_chip_cfgs,
+                             DS_L1_STEP_MB_ADDR, sizeof(DsStepMailbox), 0u,
+                             sim_path ? nullptr : lead, DS_L1_ETH_DONE_ADDR);
+        if (!wait_done(sess, lead, nchips, DS_BOOT_READY_MAGIC, 30000)) {
+            throw std::runtime_error("Timeout waiting for DS_BOOT_READY_MAGIC");
+        }
+        std::printf("[PASS] %zu-chip persistent overlay booted (%u cores/chip, 43 DsLayerDescs loaded)\n",
+                    nchips, uint32_t(sess.grid(0).coords.size()));
+
+        uint32_t step_seq = 0u;
+        uint32_t rseq = 0u;
+
+        // ====================================================================
+        // 8-Core libttsim.so Functional & Deadlock Verification Mode
+        // ====================================================================
+        if (sim_path) {
+            std::printf("[ds-stage5-spec:SIM] Testing DS_OP_STEP_DSPARK (batched Sinkhorn, rem=1)...\n");
+            {
+                ++step_seq;
+                DsStepMailbox cmd{};
+                cmd.op = DS_OP_STEP_DSPARK;
+                cmd.m_rows = DS_DSPARK_BLOCK_SIZE;
+                cmd.start_pos = 17u;
+                cmd.unit_arg0 = 671u;
+                cmd.unit_arg1 = 16u;
+                cmd.unit_arg2 = 1u;
+                sess.write_l1(0, lead[0], DS_L1_STEP_MB_ADDR + 8u, reinterpret_cast<const uint8_t *>(&cmd) + 8u, 56u);
+                sess.write_l1_u32(0, lead[0], DS_L1_STEP_MB_ADDR, step_seq);
+                if (!wait_done(sess, lead, 1u, step_seq, 120000)) {
+                    throw std::runtime_error("SIM timeout in DS_OP_STEP_DSPARK");
+                }
+                DsStepMailbox out_mb{};
+                sess.read_l1(0, lead[0], DS_L1_STEP_MB_ADDR, &out_mb, sizeof(out_mb));
+                std::printf("[PASS:SIM] DS_OP_STEP_DSPARK completed! total_cycles=%u draft=[%u,%u,%u,%u,%u]\n",
+                            out_mb.total_cycles, out_mb.draft_tokens[0], out_mb.draft_tokens[1],
+                            out_mb.draft_tokens[2], out_mb.draft_tokens[3], out_mb.draft_tokens[4]);
+            }
+
+            std::printf("[ds-stage5-spec:SIM] Testing DS_OP_STEP_DECODE_40L (m_rows=6, layers=3: L0+EngramL1+FarKVL2 + live router handshake + LM Head)...\n");
+            {
+                constexpr uint32_t kSimLayers = 3u;
+                ++step_seq;
+                DsStepMailbox cmd{};
+                cmd.op = DS_OP_STEP_DECODE_40L;
+                cmd.m_rows = 6u;
+                cmd.start_pos = 17u;
+                cmd.max_layers = kSimLayers;
+                cmd.flags = 1u; // run 6-row streaming LM head + live host DMA handshake!
+                sess.write_l1(0, lead[0], DS_L1_STEP_MB_ADDR + 8u, reinterpret_cast<const uint8_t *>(&cmd) + 8u, 56u);
+                sess.write_l1_u32(0, lead[0], DS_L1_STEP_MB_ADDR, step_seq);
+
+                for (uint32_t l = 0u; l < kSimLayers; ++l) {
+                    ++rseq;
+                    if (!wait_router_seq(sess, lead, 1u, rseq, 120000)) {
+                        throw std::runtime_error("SIM timeout waiting for router_seq at layer " + std::to_string(l));
+                    }
+                    const uint32_t n_uniq = sess.read_l1_u32(
+                        0, lead[0], DS_L1_STEP_MB_ADDR + uint32_t(offsetof(DsStepMailbox, num_unique_experts)));
+                    const uint32_t rlay = sess.read_l1_u32(
+                        0, lead[0], DS_L1_STEP_MB_ADDR + uint32_t(offsetof(DsStepMailbox, router_layer)));
+                    std::printf("  [SIM] layer %u (rlay=%u): num_unique_experts=%u\n", l, rlay, n_uniq);
+                    if (rlay != l || n_uniq == 0u || n_uniq > 36u) {
+                        throw std::runtime_error("SIM invalid router_layer or num_unique_experts");
+                    }
+                    std::vector<uint32_t> slot_addrs(n_uniq);
+                    for (uint32_t u = 0u; u < n_uniq; ++u) {
+                        slot_addrs[u] = plan.expert_pool_dram_addr + u * plan.expert_slot_stride;
+                    }
+                    sess.write_l1(0, lead[0], DS_L1_STEP_MB_ADDR + uint32_t(offsetof(DsStepMailbox, slot_addrs)),
+                                  slot_addrs.data(), n_uniq * sizeof(uint32_t));
+                    sess.write_l1_u32(0, lead[0], DS_L1_STEP_MB_ADDR + uint32_t(offsetof(DsStepMailbox, missing_mask)), 0u);
+                    sess.write_l1_u32(0, lead[0], DS_L1_STEP_MB_ADDR + uint32_t(offsetof(DsStepMailbox, missing_mask_hi)), 0u);
+                    sess.write_l1_u32(0, lead[0], DS_L1_STEP_MB_ADDR + uint32_t(offsetof(DsStepMailbox, slots_ready_seq)),
+                                      rseq);
+                }
+
+                if (!wait_done(sess, lead, 1u, step_seq, 120000)) {
+                    throw std::runtime_error("SIM timeout waiting for DS_OP_STEP_DECODE_40L (m_rows=6)");
+                }
+                DsStepMailbox out_mb{};
+                sess.read_l1(0, lead[0], DS_L1_STEP_MB_ADDR, &out_mb, sizeof(out_mb));
+                std::printf("[PASS:SIM] DS_OP_STEP_DECODE_40L (m_rows=6, 3L+LMHead) completed! total_cycles=%u verified=[%u,%u,%u,%u,%u,%u]\n",
+                            out_mb.total_cycles, out_mb.verified_tokens[0], out_mb.verified_tokens[1],
+                            out_mb.verified_tokens[2], out_mb.verified_tokens[3], out_mb.verified_tokens[4],
+                            out_mb.verified_tokens[5]);
+            }
+
+            // Clean stop in SIM
+            ++step_seq;
+            DsStepMailbox stop_cmd{};
+            stop_cmd.op = DS_OP_STOP;
+            sess.write_l1(0, lead[0], DS_L1_STEP_MB_ADDR + 8u, reinterpret_cast<const uint8_t *>(&stop_cmd) + 8u, 56u);
+            sess.write_l1_u32(0, lead[0], DS_L1_STEP_MB_ADDR, step_seq);
+            wait_done(sess, lead, 1u, step_seq, 10000);
+            sess.close();
+            std::printf("ALL DS-STAGE5-SPEC 8-CORE LIBTTSIM TESTS PASSED WITH ZERO STALLS!\n");
+            return 0;
+        }
+
+        // ====================================================================
+        // 4-Chip Silicon Full-Model + DSpark Load
+        // ====================================================================
+        ds::DsSafetensors st;
+        if (!st.open(kCheckpointDir, &err)) {
+            throw std::runtime_error("DsSafetensors::open failed: " + err);
+        }
+        ds::DsPackedExpertsFile packed;
+        if (!packed.open(kExpertsBinPath, "", &err)) {
+            throw std::runtime_error("DsPackedExpertsFile::open failed: " + err);
+        }
+        EngramTables tables;
+        tables.load(kTablesNpzPath);
+        std::printf("[ds-stage5-spec] Opened checkpoint (%zu shards), experts.bin (%zu experts), tables.npz\n",
+                    st.shard_count(), packed.num_experts());
+
+        const ds::DsTensorView *emb = st.find("embed.weight");
+        if (!emb || emb->dtype != ds::DsDtype::BF16 || emb->shape[1] != DS_DIM) {
+            throw std::runtime_error("Missing or invalid embed.weight");
+        }
+        const auto *embed_bf16 = reinterpret_cast<const uint16_t *>(emb->data);
+
+        // 1. Load all 40 main layers + Target LM Head
+        const auto t_load0 = std::chrono::steady_clock::now();
+        for (uint32_t l = 0u; l < DS_NUM_LAYERS; ++l) {
+            if (!ds::ds_load_layer_weights_decode(sess, st, plan, l, &err)) {
+                throw std::runtime_error("ds_load_layer_weights_decode(" + std::to_string(l) + ") failed: " + err);
+            }
+            if ((l + 1u) % 10u == 0u) {
+                const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_load0).count();
+                std::printf("  loaded %u/40 main layers (%.1f s)\n", l + 1u, sec);
+            }
+        }
+        if (!ds::ds_load_lm_head_weights_decode(sess, st, plan, &err)) {
+            throw std::runtime_error("ds_load_lm_head_weights_decode failed: " + err);
+        }
+        const double main_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_load0).count();
+        std::printf("[PASS] All 40 main layers + Engram + Far-KV + Target LM Head loaded in %.1f s\n", main_sec);
+
+        // 2. Load ALL DSpark weights (3 MTP layers + 384 MXFP4 experts + Markov head + BFP4_b Draft LM Head)
+        const auto t_dsp0 = std::chrono::steady_clock::now();
+        if (!ds::ds_load_dspark_weights_4chip(sess, st, plan, true, 8u, &err)) {
+            throw std::runtime_error("ds_load_dspark_weights_4chip failed: " + err);
+        }
+        const double dsp_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_dsp0).count();
+        std::printf("[PASS] All 3 DSpark layers + 384 MXFP4 experts + BFP4_b Draft LM Head loaded in %.1f s\n", dsp_sec);
+
+        // 3. Initialize DsExpertStore + preload 3,260 hot experts
+        ds::DsExpertStore store;
+        if (!store.init(64u, plan.expert_pool_num_slots, plan.expert_pool_dram_addr, plan.expert_slot_stride, false,
+                        &err)) {
+            throw std::runtime_error("store.init failed: " + err);
+        }
+        store.attach_packed_file(&packed);
+        store.attach_safetensors(&st);
+        store.bind_session(sess);
+
+        uint32_t expert_counts[DS_NUM_LAYERS][ds::DS_NUM_ROUTED_EXPERTS]{};
+        if (!ds::ds_load_expert_use_npy(kExpertUsePath, expert_counts, nullptr, &err)) {
+            throw std::runtime_error("ds_load_expert_use_npy failed: " + err);
+        }
+        const auto t_pre0 = std::chrono::steady_clock::now();
+        const size_t n_preloaded = store.preload_hot_experts(expert_counts, packed.num_experts(), true, &err);
+        const double pre_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_pre0).count();
+        std::printf("[PASS] Preloaded %zu/%zu hot experts into GDDR6 slots in %.1f s\n",
+                    n_preloaded, packed.num_experts(), pre_sec);
+
+        constexpr double kCycPerMs = 1.35e6;
+        std::vector<uint16_t> x_in_b1(4u * DS_DIM);
+        std::vector<uint16_t> x_in_multi(DS_MAX_ROWS * DS_DIM);
+
+        auto read_prof = [&](StepProfMs &pm) {
+            DsProfCounters prof{};
+            sess.read_l1(0u, lead[0], DS_L1_PROF_ADDR, &prof, sizeof(prof));
+            pm.tot = double(prof.total_cycles) / kCycPerMs;
+            pm.hc = double(prof.hc_cycles) / kCycPerMs;
+            pm.attn = double(prof.attn_cycles) / kCycPerMs;
+            pm.attn_core = double(prof.attn_core_cycles) / kCycPerMs;
+            pm.router = double(prof.router_cycles) / kCycPerMs;
+            pm.shared = double(prof.shared_cycles) / kCycPerMs;
+            pm.mxfp4 = double(prof.mxfp4_cycles) / kCycPerMs;
+            pm.engram = double(prof.engram_cycles) / kCycPerMs;
+            pm.lmhead = double(prof.lmhead_cycles) / kCycPerMs;
+            pm.eth = double(prof.eth_cycles) / kCycPerMs;
+            pm.wait = double(prof.wait_cycles) / kCycPerMs;
+            pm.comp = (pm.tot > pm.eth + pm.wait) ? (pm.tot - pm.eth - pm.wait) : 0.0;
+        };
+
+        auto service_router_handshakes = [&](uint32_t pos_dbg, uint32_t &uniq_sum_out) {
+            uniq_sum_out = 0u;
+            for (uint32_t l = 0u; l < DS_NUM_LAYERS; ++l) {
+                ++rseq;
+                if (!wait_router_seq(sess, lead, 4u, rseq, 10000)) {
+                    throw std::runtime_error("Timeout waiting for router_seq at pos=" + std::to_string(pos_dbg) +
+                                             " layer=" + std::to_string(l));
+                }
+                const uint32_t n_uniq = sess.read_l1_u32(
+                    0u, lead[0], DS_L1_STEP_MB_ADDR + uint32_t(offsetof(DsStepMailbox, num_unique_experts)));
+                if (n_uniq == 0u || n_uniq > DS_MAX_UNIQUE_EXPERTS) {
+                    throw std::runtime_error("Invalid num_unique_experts=" + std::to_string(n_uniq));
+                }
+                uniq_sum_out += n_uniq;
+                uint16_t uniq_ids[DS_MAX_UNIQUE_EXPERTS]{};
+                sess.read_l1(0u, lead[0],
+                             DS_L1_STEP_MB_ADDR + uint32_t(offsetof(DsStepMailbox, unique_expert_ids)),
+                             uniq_ids, n_uniq * sizeof(uint16_t));
+                uint32_t slots[DS_MAX_UNIQUE_EXPERTS]{};
+                if (!store.require(uint16_t(l), uniq_ids, n_uniq, slots, &err)) {
+                    throw std::runtime_error("store.require failed at layer " + std::to_string(l) + ": " + err);
+                }
+                uint32_t slot_addrs[DS_MAX_UNIQUE_EXPERTS]{};
+                for (uint32_t u = 0u; u < n_uniq; ++u) {
+                    slot_addrs[u] = uint32_t(store.slot_dram_address(slots[u]));
+                }
+                for (size_t r = 0; r < 4; ++r) {
+                    sess.write_l1(r, lead[r], DS_L1_STEP_MB_ADDR + uint32_t(offsetof(DsStepMailbox, slot_addrs)),
+                                  slot_addrs, n_uniq * sizeof(uint32_t));
+                    sess.write_l1_u32(r, lead[r], DS_L1_STEP_MB_ADDR + uint32_t(offsetof(DsStepMailbox, missing_mask)), 0u);
+                    sess.write_l1_u32(r, lead[r], DS_L1_STEP_MB_ADDR + uint32_t(offsetof(DsStepMailbox, missing_mask_hi)), 0u);
+                    sess.write_l1_u32(r, lead[r], DS_L1_STEP_MB_ADDR + uint32_t(offsetof(DsStepMailbox, slots_ready_seq)),
+                                      rseq);
+                }
+                store.release(uint16_t(l), uniq_ids, n_uniq);
+            }
+        };
+
+        // Single-token B=1 step (used for prompt prefill)
+        auto run_b1_step = [&](const std::vector<uint32_t> &all_ids, uint32_t pos, uint32_t tok, bool do_lm,
+                               StepProfMs &pm) -> uint32_t {
+            stage_engram_rows_multi(sess, st, tables, plan, all_ids, pos, 1u);
+            const uint16_t *row = embed_bf16 + size_t(tok) * DS_DIM;
+            for (uint32_t s = 0u; s < 4u; ++s) {
+                std::memcpy(x_in_b1.data() + size_t(s) * DS_DIM, row, DS_DIM * sizeof(uint16_t));
+            }
+            for (size_t r = 0; r < 4; ++r) {
+                sess.write_l1(r, lead[r], DS_L1_X_STREAMS_ADDR, x_in_b1.data(), x_in_b1.size() * sizeof(uint16_t));
+            }
+            ++step_seq;
+            DsStepMailbox cmd{};
+            cmd.op = DS_OP_STEP_DECODE_40L;
+            cmd.m_rows = 1u;
+            cmd.start_pos = pos;
+            cmd.max_layers = DS_NUM_LAYERS;
+            cmd.flags = do_lm ? 1u : 0u;
+            for (size_t r = 0; r < 4; ++r) {
+                sess.write_l1(r, lead[r], DS_L1_STEP_MB_ADDR + 8u, reinterpret_cast<const uint8_t *>(&cmd) + 8u, 56u);
+                sess.write_l1_u32(r, lead[r], DS_L1_STEP_MB_ADDR, step_seq);
+            }
+            uint32_t uniq_sum = 0u;
+            service_router_handshakes(pos, uniq_sum);
+            if (!wait_done(sess, lead, 4u, step_seq, 15000)) {
+                throw std::runtime_error("Timeout waiting for B=1 step at pos=" + std::to_string(pos));
+            }
+            read_prof(pm);
+            if (!do_lm) return 0u;
+            uint32_t best_tok = 0u;
+            float best_val = -1e30f;
+            for (size_t r = 0; r < 4; ++r) {
+                const uint32_t tid = sess.read_l1_u32(
+                    r, lead[r], DS_L1_STEP_MB_ADDR + uint32_t(offsetof(DsStepMailbox, argmax_token_id)));
+                const float lv = ds_math::u2f(sess.read_l1_u32(
+                    r, lead[r], DS_L1_STEP_MB_ADDR + uint32_t(offsetof(DsStepMailbox, argmax_logit))));
+                if (lv > best_val) {
+                    best_val = lv;
+                    best_tok = tid;
+                }
+            }
+            return best_tok;
+        };
+
+        // DSpark 5-token draft step
+        auto run_dspark_draft = [&](uint32_t pos_base, uint32_t last_tok, uint32_t rem_start, uint32_t rem_cnt,
+                                    std::array<uint32_t, DS_DSPARK_BLOCK_SIZE> &draft_out, double &ms_out,
+                                    double &eth_out) {
+            ds::ds_upload_replicated_ch0_4chip(sess, plan.embed_in_dram_addr,
+                                               embed_bf16 + size_t(last_tok) * DS_DIM, DS_DIM * 2u);
+            ++step_seq;
+            DsStepMailbox cmd{};
+            cmd.op = DS_OP_STEP_DSPARK;
+            cmd.m_rows = DS_DSPARK_BLOCK_SIZE;
+            cmd.start_pos = pos_base;
+            cmd.unit_arg0 = last_tok;
+            cmd.unit_arg1 = rem_start;
+            cmd.unit_arg2 = rem_cnt;
+            for (size_t r = 0; r < 4; ++r) {
+                sess.write_l1(r, lead[r], DS_L1_STEP_MB_ADDR + 8u, reinterpret_cast<const uint8_t *>(&cmd) + 8u, 56u);
+                sess.write_l1_u32(r, lead[r], DS_L1_STEP_MB_ADDR, step_seq);
+            }
+            if (!wait_done(sess, lead, 4u, step_seq, 30000)) {
+                throw std::runtime_error("Timeout waiting for DS_OP_STEP_DSPARK at pos=" + std::to_string(pos_base));
+            }
+            DsStepMailbox out_mb{};
+            sess.read_l1(0u, lead[0], DS_L1_STEP_MB_ADDR, &out_mb, sizeof(out_mb));
+            for (uint32_t b = 0u; b < DS_DSPARK_BLOCK_SIZE; ++b) {
+                draft_out[b] = out_mb.draft_tokens[b];
+            }
+            ms_out = double(out_mb.total_cycles) / kCycPerMs;
+            eth_out = double(out_mb.eth_cycles) / kCycPerMs;
+        };
+
+        // 6-row main-model speculative verify step
+        auto run_verify_6 = [&](const std::vector<uint32_t> &ctx_with_batch, uint32_t pos_base,
+                                const std::array<uint32_t, 6> &batch_toks, std::array<uint32_t, 6> &verified_out,
+                                StepProfMs &pm, uint32_t &uniq_sum_out) {
+            stage_engram_rows_multi(sess, st, tables, plan, ctx_with_batch, pos_base, 6u);
+            for (uint32_t r = 0u; r < 6u; ++r) {
+                std::memcpy(x_in_multi.data() + size_t(r) * DS_DIM,
+                            embed_bf16 + size_t(batch_toks[r]) * DS_DIM, DS_DIM * sizeof(uint16_t));
+            }
+            for (size_t chp = 0; chp < 4; ++chp) {
+                sess.write_l1(chp, lead[chp], DS_L1_X_ACT_ADDR, x_in_multi.data(), 6u * DS_DIM * sizeof(uint16_t));
+            }
+            ++step_seq;
+            DsStepMailbox cmd{};
+            cmd.op = DS_OP_STEP_DECODE_40L;
+            cmd.m_rows = 6u;
+            cmd.start_pos = pos_base;
+            cmd.max_layers = DS_NUM_LAYERS;
+            cmd.flags = 1u;
+            for (size_t chp = 0; chp < 4; ++chp) {
+                sess.write_l1(chp, lead[chp], DS_L1_STEP_MB_ADDR + 8u, reinterpret_cast<const uint8_t *>(&cmd) + 8u, 56u);
+                sess.write_l1_u32(chp, lead[chp], DS_L1_STEP_MB_ADDR, step_seq);
+            }
+            service_router_handshakes(pos_base, uniq_sum_out);
+            if (!wait_done(sess, lead, 4u, step_seq, 30000)) {
+                throw std::runtime_error("Timeout waiting for 6-row verify at pos=" + std::to_string(pos_base));
+            }
+            read_prof(pm);
+            DsStepMailbox out_mb{};
+            sess.read_l1(0u, lead[0], DS_L1_STEP_MB_ADDR, &out_mb, sizeof(out_mb));
+            for (uint32_t r = 0u; r < 6u; ++r) {
+                verified_out[r] = out_mb.verified_tokens[r];
+            }
+            for (size_t chp = 1; chp < 4; ++chp) {
+                DsStepMailbox r_mb{};
+                sess.read_l1(chp, lead[chp], DS_L1_STEP_MB_ADDR, &r_mb, sizeof(r_mb));
+                for (uint32_t r = 0u; r < 6u; ++r) {
+                    if (r_mb.verified_tokens[r] != verified_out[r]) {
+                        throw std::runtime_error("Chip " + std::to_string(chp) + " disagreed on verified_tokens[" +
+                                                 std::to_string(r) + "]");
+                    }
+                }
+            }
+        };
+
+        auto run_spec_generation = [&](const char *tag, const std::vector<uint32_t> &prompt_ids,
+                                       uint32_t limit_tokens) -> std::vector<uint32_t> {
+            std::printf("\n====================================================================\n");
+            std::printf("[ds-stage5-spec:%s] Prefilling %zu prompt tokens...\n", tag, prompt_ids.size());
+            std::vector<uint32_t> all_ids = prompt_ids;
+            const auto stats_before = store.stats();
+
+            uint32_t cur_tok = 0u;
+            for (size_t p = 0u; p < prompt_ids.size(); ++p) {
+                StepProfMs pm{};
+                const bool last = (p + 1u == prompt_ids.size());
+                cur_tok = run_b1_step(all_ids, uint32_t(p), prompt_ids[p], last, pm);
+            }
+
+            std::vector<uint32_t> generated;
+            generated.push_back(cur_tok);
+            all_ids.push_back(cur_tok);
+
+            uint32_t rem_start = 0u;
+            uint32_t rem_cnt = uint32_t(prompt_ids.size());
+            uint32_t spec_steps = 0u;
+            uint32_t total_accepted = 0u;
+            uint32_t hist[7]{};
+            double sum_draft_ms = 0.0;
+            double sum_draft_eth_ms = 0.0;
+            StepProfMs sum_vfy{};
+            uint64_t sum_uniq_exp = 0u;
+
+            while (generated.size() < limit_tokens && cur_tok != ds::DS_EOS_TOKEN_ID) {
+                const uint32_t pos_base = uint32_t(all_ids.size() - 1u); // position of cur_tok
+                std::array<uint32_t, DS_DSPARK_BLOCK_SIZE> draft{};
+                double draft_ms = 0.0, draft_eth_ms = 0.0;
+                run_dspark_draft(pos_base + 1u, cur_tok, rem_start, rem_cnt, draft, draft_ms, draft_eth_ms);
+
+                std::array<uint32_t, 6> batch = {cur_tok, draft[0], draft[1], draft[2], draft[3], draft[4]};
+                std::vector<uint32_t> ctx_batch = all_ids;
+                for (uint32_t b = 0u; b < 5u; ++b) ctx_batch.push_back(draft[b]);
+
+                std::array<uint32_t, 6> verified{};
+                StepProfMs vpm{};
+                uint32_t uniq_sum = 0u;
+                run_verify_6(ctx_batch, pos_base, batch, verified, vpm, uniq_sum);
+
+                uint32_t acc = 0u;
+                bool hit_eos = false;
+                while (acc < 5u && verified[acc] == draft[acc]) {
+                    generated.push_back(draft[acc]);
+                    all_ids.push_back(draft[acc]);
+                    ++acc;
+                    if (draft[acc - 1u] == ds::DS_EOS_TOKEN_ID || generated.size() >= limit_tokens) {
+                        hit_eos = true;
+                        break;
+                    }
+                }
+                uint32_t emitted = acc;
+                if (!hit_eos) {
+                    const uint32_t bonus = verified[acc];
+                    generated.push_back(bonus);
+                    all_ids.push_back(bonus);
+                    cur_tok = bonus;
+                    emitted = acc + 1u;
+                } else {
+                    cur_tok = generated.back();
+                }
+
+                // Next DSpark remember covers the `emitted` newly committed positions starting at pos_base!
+                rem_start = pos_base;
+                rem_cnt = emitted;
+                ++spec_steps;
+                total_accepted += emitted;
+                if (emitted <= 6u) ++hist[emitted];
+                sum_draft_ms += draft_ms;
+                sum_draft_eth_ms += draft_eth_ms;
+                sum_vfy.add(vpm);
+                sum_uniq_exp += uniq_sum;
+
+                const double step_ms = draft_ms + vpm.tot;
+                std::printf(
+                    "  [%s step %2u pos=%3u] acc=%u/6 | draft=%.2f ms, vfy=%.2f ms (tot=%.2f ms => %.1f tok/s) | "
+                    "uniq/L=%.1f | vfy[hc=%.1f attn=%.1f mx=%.1f sh=%.1f lm=%.1f eth=%.1f wait=%.1f]\n",
+                    tag, spec_steps, pos_base, emitted, draft_ms, vpm.tot, step_ms,
+                    (step_ms > 0.0) ? (double(emitted) * 1000.0 / step_ms) : 0.0,
+                    double(uniq_sum) / double(DS_NUM_LAYERS),
+                    vpm.hc, vpm.attn, vpm.mxfp4, vpm.shared, vpm.lmhead, vpm.eth, vpm.wait);
+            }
+
+            const auto stats_after = store.stats();
+            const uint64_t dhits = stats_after.hits - stats_before.hits;
+            const uint64_t dmiss = stats_after.misses - stats_before.misses;
+            const double hit_pct = (dhits + dmiss > 0u) ? (100.0 * double(dhits) / double(dhits + dmiss)) : 100.0;
+            const double total_ms = sum_draft_ms + sum_vfy.tot;
+            const double avg_acc = (spec_steps > 0u) ? (double(total_accepted) / double(spec_steps)) : 0.0;
+            const double eff_tps = (total_ms > 0.0) ? (double(total_accepted) * 1000.0 / total_ms) : 0.0;
+
+            std::printf("[%s] Summary (%u spec steps, %u emitted tokens, avg_accepted=%.2f tok/step):\n",
+                        tag, spec_steps, total_accepted, avg_acc);
+            std::printf("  Accept histogram [1..6]: [%u, %u, %u, %u, %u, %u]\n",
+                        hist[1], hist[2], hist[3], hist[4], hist[5], hist[6]);
+            if (spec_steps > 0u) {
+                const double inv = 1.0 / double(spec_steps);
+                std::printf("  Latency avg/step: draft=%.2f ms (eth=%.2f) | verify=%.2f ms (comp=%.2f eth=%.2f wait=%.2f) | total=%.2f ms\n",
+                            sum_draft_ms * inv, sum_draft_eth_ms * inv,
+                            sum_vfy.tot * inv, sum_vfy.comp * inv, sum_vfy.eth * inv, sum_vfy.wait * inv,
+                            total_ms * inv);
+                std::printf("  Verify breakdown: hc=%.2f attn=%.2f(core=%.2f) rtr=%.2f sh=%.2f mx=%.2f eng=%.2f lm=%.2f | uniq_exp/L=%.1f\n",
+                            sum_vfy.hc * inv, sum_vfy.attn * inv, sum_vfy.attn_core * inv,
+                            sum_vfy.router * inv, sum_vfy.shared * inv, sum_vfy.mxfp4 * inv,
+                            sum_vfy.engram * inv, sum_vfy.lmhead * inv,
+                            double(sum_uniq_exp) / double(spec_steps * DS_NUM_LAYERS));
+            }
+            std::printf("  Expert cache: hits=%llu misses=%llu (%.1f%% hit rate)\n",
+                        static_cast<unsigned long long>(dhits), static_cast<unsigned long long>(dmiss), hit_pct);
+            std::printf("  >>> EFFECTIVE THROUGHPUT: %.2f tok/s <<<\n", eff_tps);
+            std::printf("  Generated text: %s\n", tables.decode_tokens(generated).c_str());
+            return generated;
+        };
+
+        // Test 1: Exact france.pt greedy speculative parity!
+        const std::vector<uint32_t> france_prompt = {
+            0u, 128803u, 3085u, 344u, 270u, 6102u, 294u, 8760u, 33u,
+            9361u, 295u, 834u, 3107u, 10175u, 16u, 128804u, 128822u,
+        };
+        const std::vector<uint32_t> france_expected = {671u, 6102u, 294u, 8760u, 344u, 11111u, 16u, 1u};
+        const std::vector<uint32_t> france_gen = run_spec_generation("france-spec", france_prompt, 16u);
+        std::printf("\nFrance Spec IDs (%zu):", france_gen.size());
+        for (uint32_t id : france_gen) std::printf(" %u", id);
+        std::printf("\nExpected    IDs (%zu):", france_expected.size());
+        for (uint32_t id : france_expected) std::printf(" %u", id);
+        std::printf("\n");
+        if (france_gen != france_expected) {
+            throw std::runtime_error("france.pt speculative decode did NOT match exact greedy reference!");
+        }
+        std::printf("[PASS] france.pt 8/8 100%% BIT-EXACT GREEDY SPECULATIVE PARITY!\n");
+
+        // Test 2: Longer steady-state continuation benchmark
+        if (run_bench && max_gen > 0u) {
+            std::vector<uint32_t> bench_prompt = {0u, 128803u};
+            const std::vector<uint32_t> body = tables.encode_greedy(
+                "Write a detailed paragraph explaining the history, geography, and famous landmarks of Paris, France.");
+            bench_prompt.insert(bench_prompt.end(), body.begin(), body.end());
+            bench_prompt.push_back(128804u);
+            bench_prompt.push_back(128822u);
+            run_spec_generation("bench-spec", bench_prompt, max_gen);
+        }
+
+        // Clean shutdown
+        ++step_seq;
+        DsStepMailbox stop_cmd{};
+        stop_cmd.op = DS_OP_STOP;
+        for (size_t r = 0; r < 4; ++r) {
+            sess.write_l1(r, lead[r], DS_L1_STEP_MB_ADDR + 8u, reinterpret_cast<const uint8_t *>(&stop_cmd) + 8u, 56u);
+            sess.write_l1_u32(r, lead[r], DS_L1_STEP_MB_ADDR, step_seq);
+        }
+        wait_done(sess, lead, 4u, step_seq, 1000);
+        sess.stop_erisc1();
+        sess.close();
+
+        std::printf("\nALL DS-STAGE5-SPEC 4-CHIP END-TO-END SPECULATIVE DECODE TESTS PASSED!\n");
+        return 0;
+    } catch (const std::exception &e) {
+        std::fprintf(stderr, "FAIL: %s\n", e.what());
+        return 1;
+    }
+}

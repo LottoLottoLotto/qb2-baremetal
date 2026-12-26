@@ -324,8 +324,8 @@ struct alignas(64) DsStepMailbox {
     uint32_t _pad_rtr[8];
     volatile uint32_t slots_ready_seq; // host writes == router_seq once all missing experts are DMA'd
     uint32_t missing_dma_count;        // telemetry: how many experts host DMA'd for this layer
-    uint32_t missing_mask;             // bit i = 1 if unique_expert_ids[i] could not be loaded (skip)
-    uint32_t _pad_ack;
+    uint32_t missing_mask;             // bit i = 1 if unique_expert_ids[i] (0..31) could not be loaded (skip)
+    uint32_t missing_mask_hi;          // bit (i-32) = 1 if unique_expert_ids[i] (32..47) could not be loaded (skip)
     uint32_t slot_addrs[DS_MAX_UNIQUE_EXPERTS]; // 192 B: resolved DRAM base addr for each unique expert
 
     // Device -> Host cycle telemetry + LM head argmax (offset 0x2D0)
@@ -337,6 +337,8 @@ struct alignas(64) DsStepMailbox {
     float argmax_logit;                // per-chip max logit value (when flags & 1)
     uint32_t draft_tokens[DS_DSPARK_BLOCK_SIZE];     // DSpark 5 drafted token IDs (DS_OP_STEP_DSPARK)
     float draft_confidences[DS_DSPARK_BLOCK_SIZE];   // DSpark 5 confidences (DS_OP_STEP_DSPARK)
+    uint32_t verified_tokens[DS_MAX_ROWS];           // 4-chip global argmax token IDs for m_rows verify (DS_OP_STEP_DECODE_40L)
+    float verified_logits[DS_MAX_ROWS];              // 4-chip global max logits for m_rows verify
     uint32_t _pad_tail[4];
 };
 static_assert(sizeof(DsStepMailbox) <= 2048u, "DsStepMailbox exceeds 2 KiB L1 slot");

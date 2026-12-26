@@ -13,178 +13,6 @@
 
 namespace {
 
-constexpr uint32_t kDspScrXStreams = 0x000000u; // ch = b (0..4): 40,960 B (4 x 5120 BF16)
-constexpr uint32_t kDspScrFfnAcc   = 0x010000u; // ch = b (0..4): 20,480 B (5120 FP32)
-constexpr uint32_t kDspScrOutCol   = 0x020000u; // ch = b (0..4): 10,240 B (5120 BF16)
-constexpr uint32_t kDspScrHNorm    = 0x030000u; // ch = b (0..4): 10,240 B (5120 BF16)
-constexpr uint32_t kDspScrQAll     = 0x040000u; // ch = (b*16+h)&7, off = ((b*16+h)>>3)*2048 B
-constexpr uint32_t kDspScrOAll     = 0x050000u; // ch = b (0..4): 16,384 B (16 x 512 BF16)
-constexpr uint32_t kDspScrRemAcc   = 0x060000u; // ch = b (0..4): 20,480 B (5120 FP32)
-constexpr uint32_t kDspXUntiledL1  = DS_L1_Y_ADDR + 0x40000u; // 80 KiB untiled [5, 5120] BF16 staging (disjoint from X_ACT/NORM/ATTN_META!)
-
-[[gnu::noinline, gnu::optimize("Os")]] static void dspark_tile_x_to_l1(const uint16_t *src_rm, uint32_t m_rows,
-                                                                        uint32_t k_in, uint32_t dst_l1) {
-    if (m_rows <= 1u) {
-        memcpy((void *)dst_l1, (const void *)src_rm, k_in * 2u);
-        FENCE();
-        return;
-    }
-    const uint32_t k_tiles = k_in >> 4;
-    auto *dst = (uint16_t *)dst_l1;
-    for (uint32_t kt = 0u; kt < k_tiles; ++kt) {
-        const uint32_t k0 = kt << 4;
-        for (uint32_t r = 0u; r < 8u; ++r) {
-            auto *row_d = (uint32_t *)(dst + (kt * 8u + r) * 16u);
-            if (r < m_rows) {
-                const auto *sr = (const uint32_t *)(src_rm + r * k_in + k0);
-                for (uint32_t kc = 0u; kc < 8u; ++kc) {
-                    row_d[kc] = sr[kc];
-                }
-            } else {
-                for (uint32_t kc = 0u; kc < 8u; ++kc) {
-                    row_d[kc] = 0u;
-                }
-            }
-        }
-    }
-    FENCE();
-}
-
-// Per-core async multi-slot BFP8/BFP4 MVMUL for m_rows in [1..5] (B1 or B8).
-// If `to_dram_logits` is true, writes each strip's [m_rows][16] FP32 (m_rows*64 B) directly
-// to `c.logits_out_dram_addr + (global_s >> 3) * (m_rows * 64u)` on `ch = global_s & 7u`.
-[[gnu::noinline, gnu::optimize("Os")]] static void dspark_mvmul_core(uint32_t w_dram_base, uint32_t n_out,
-                                                                      uint32_t k_in, uint32_t m_rows, uint32_t wfmt,
-                                                                      uint32_t x_l1_addr, uint32_t out_lead_l1,
-                                                                      uint32_t local_rank, uint32_t group_cores,
-                                                                      bool to_dram_logits = false) {
-    const volatile DsDecodeConfig &c = cfg_ro();
-    const uint32_t n_strips = n_out >> 4;
-    const uint32_t k_tiles = k_in >> 4;
-    const uint32_t tile_b = (wfmt == 1u) ? 144u : 272u;
-    const uint32_t strip_b = k_tiles * tile_b;
-    const uint32_t my_strips = (n_strips > local_rank) ? ((n_strips - 1u - local_rank) / group_cores + 1u) : 0u;
-    if (my_strips == 0u) {
-        return;
-    }
-
-    setup_mvmul_cfg(wfmt, m_rows);
-    const uint32_t w_slots = (strip_b <= 57344u) ? 4u : 2u;
-    const uint32_t w_stride = (strip_b <= 57344u) ? 57344u : 114688u;
-    const uint32_t w_mask = w_slots - 1u;
-
-    volatile DsBfp8MvmulDesc &md = mm_desc();
-    md.num_strips = my_strips;
-    md.k_tiles = k_tiles;
-    md.chunk_tiles = 128u;
-    md.x_l1_addr = x_l1_addr;
-    md.w_ring_base = DS_L1_MXFP4_EXP_ADDR;
-    md.w_ring_stride = w_stride;
-    md.w_ring_mask = w_mask;
-    md.out_ring_base = DS_L1_OUT_RING_ADDR;
-    md.out_ring_stride = 4096u;
-    md.preloaded_w = 0u;
-    md.m_rows = m_rows;
-    md.wfmt = wfmt;
-    FENCE();
-
-    volatile DsWorkerMailbox &m = wmb();
-    const uint32_t seq = ++g_worker_seq;
-    m.cmd = DS_WCMD_BFP8_MVMUL;
-    m.w_ready = 0u;
-    m.w_free = 0u;
-    m.out_ready = 0u;
-    m.out_free = 0u;
-    m.sem_init_done = 0u;
-    FENCE();
-    m.go = seq;
-    FENCE();
-
-    const uint32_t vc = c.core_rank & 3u;
-    uint32_t w_issued = 0u;
-    uint32_t w_landed = 0u;
-    uint32_t out_done = 0u;
-    uint32_t rd_issued = PHYS_RD32(kNoc0RdResp);
-    uint32_t slot_rd_target[4]{};
-
-    while (w_landed < my_strips || out_done < my_strips) {
-        if (w_issued < my_strips && (w_issued - w_landed) < w_slots && (w_issued - m.w_free) < w_slots) {
-            const uint32_t global_s = local_rank + w_issued * group_cores;
-            const uint32_t ch = global_s & 7u;
-            const uint32_t ch_slot = global_s >> 3;
-            const uint32_t slot = w_issued & w_mask;
-            noc0_read_chunked(c.dram_noc0[ch], w_dram_base + ch_slot * strip_b,
-                              DS_L1_MXFP4_EXP_ADDR + slot * w_stride, strip_b, slot, vc, rd_issued);
-            slot_rd_target[slot] = rd_issued;
-            ++w_issued;
-        }
-        while (w_landed < w_issued) {
-            const uint32_t lslot = w_landed & w_mask;
-            if ((int32_t)(PHYS_RD32(kNoc0RdResp) - slot_rd_target[lslot]) < 0 || !noc_id_idle(kNoc0, lslot)) {
-                break;
-            }
-            ++w_landed;
-            m.w_ready = w_landed;
-            FENCE();
-        }
-        while (out_done < my_strips && m.out_ready > out_done) {
-            const uint32_t global_s = local_rank + out_done * group_cores;
-            const uint32_t out_slot = DS_L1_OUT_RING_ADDR + (out_done & (DS_OUT_RING_SLOTS - 1u)) * 4096u;
-            if (to_dram_logits) {
-                const uint32_t ch = global_s & 7u;
-                const uint32_t ch_slot = global_s >> 3;
-                noc0_write_sync(c.dram_noc0[ch], c.logits_out_dram_addr + ch_slot * (m_rows * 64u), out_slot,
-                                m_rows * 64u);
-            } else {
-                for (uint32_t r = 0u; r < m_rows; ++r) {
-                    const uint32_t src_r = out_slot + r * 64u;
-                    const uint32_t dst_lead = out_lead_l1 + (r * n_out + (global_s << 4)) * 4u;
-                    if (c.core_rank == 0u) {
-                        memcpy((void *)dst_lead, (const void *)src_r, 64u);
-                    } else {
-                        noc0_write_sync(c.lead_coord, dst_lead, src_r, 64u);
-                    }
-                }
-            }
-            ++out_done;
-            m.out_free = out_done;
-            FENCE();
-        }
-    }
-    for (uint32_t r = 1u; r <= 4u; ++r) {
-        while (m.done[r] != seq) {
-            FENCE();
-        }
-    }
-    FENCE();
-}
-
-[[gnu::noinline, gnu::optimize("Os")]] static void dspark_mvmul_generic(uint32_t w_dram_base, uint32_t n_out,
-                                                                         uint32_t k_in, uint32_t m_rows, uint32_t wfmt,
-                                                                         uint32_t x_rm_lead_l1, uint32_t out_lead_l1,
-                                                                         bool do_ar, bool bcast_x) {
-    const volatile DsDecodeConfig &c = cfg_ro();
-    const uint32_t rank = c.core_rank;
-    if (bcast_x) {
-        if (rank == 0u) {
-            dspark_tile_x_to_l1((const uint16_t *)x_rm_lead_l1, m_rows, k_in, DS_L1_X_ACT_ADDR);
-            const uint32_t bcast_bytes = (m_rows <= 1u) ? (k_in * 2u) : (k_in * 16u);
-            noc0_mcast_all(DS_L1_X_ACT_ADDR, DS_L1_X_ACT_ADDR, bcast_bytes, false);
-        }
-        sync_chip();
-    }
-
-    dspark_mvmul_core(w_dram_base, n_out, k_in, m_rows, wfmt, DS_L1_X_ACT_ADDR, out_lead_l1, rank, c.num_cores, false);
-    sync_chip();
-
-    if (do_ar && c.num_chips > 1u) {
-        if (rank == 0u) {
-            erisc_all_reduce_f32_lead(out_lead_l1, m_rows * n_out);
-        }
-        sync_chip();
-    }
-}
-
 // ============================================================================
 // DSpark Remember Phase: projects main-model hidden states [h37, h38, h39]
 //   from c.dspark_hidden_ring_dram_addr for positions [rem_start .. rem_start + rem_cnt - 1]
@@ -504,171 +332,6 @@ constexpr uint32_t kDspXUntiledL1  = DS_L1_Y_ADDR + 0x40000u; // 80 KiB untiled 
 }
 
 // ============================================================================
-// DSpark Routed MXFP4 Experts (100% resident in GDDR6, batched up to 6 unique experts, m_rows = 5!)
-// ============================================================================
-[[gnu::noinline, gnu::optimize("Os")]] static void dspark_run_mxfp4_batch(const uint32_t slot_addrs[6],
-                                                                           const float weights[6][DS_DSPARK_BLOCK_SIZE],
-                                                                           uint32_t batch_n) {
-    const volatile DsDecodeConfig &c = cfg_ro();
-    const uint32_t rank = c.core_rank;
-    const uint32_t nc = c.num_cores;
-    const uint32_t scr = c.scratch_dram_addr;
-
-    // Phase 1: batch_n x 18 (<= 108) (u, ot) tasks in parallel! DS_L1_X_ACT_ADDR holds tiled h_norm[5, 5120]!
-    const uint32_t p1_tasks = batch_n * DS_MOE_HIDDEN_TILES_CHIP;
-    for (uint32_t task = rank; task < p1_tasks; task += nc) {
-        const uint32_t u = task / DS_MOE_HIDDEN_TILES_CHIP;
-        const uint32_t ot = task - u * DS_MOE_HIDDEN_TILES_CHIP;
-        const uint32_t slot_addr = slot_addrs[u];
-
-        // w1 (10 pages -> 2 strips x 8 rows x 16 floats = 1,024 B at DS_L1_OUT_RING_ADDR)
-        run_mxfp4_pages_mvmul_batched(slot_addr, ot * 10u, 10u, 0u, DS_L1_X_ACT_ADDR, DS_L1_OUT_RING_ADDR,
-                                      DS_DSPARK_BLOCK_SIZE);
-        // w3 (10 pages -> 1,024 B at DS_L1_OUT_RING_ADDR + 1024)
-        run_mxfp4_pages_mvmul_batched(slot_addr, 180u + ot * 10u, 10u, 0u, DS_L1_X_ACT_ADDR,
-                                      DS_L1_OUT_RING_ADDR + 1024u, DS_DSPARK_BLOCK_SIZE);
-
-        // Compute SwiGLU(limit=10) * weights[u][b] for all 5 tokens -> 5 * 32 BF16 = 320 B
-        auto *h_stg = (uint16_t *)(DS_L1_HC4_STREAMS_ADDR + 256u);
-        for (uint32_t b = 0u; b < DS_DSPARK_BLOCK_SIZE; ++b) {
-            const float wb = weights[u][b];
-            auto *hb = h_stg + b * 32u;
-            if (wb == 0.0f) {
-                for (uint32_t r = 0u; r < 32u; ++r) hb[r] = 0u;
-            } else {
-                for (uint32_t st = 0u; st < 2u; ++st) {
-                    const auto *s1 = (const float *)(DS_L1_OUT_RING_ADDR + st * 512u + b * 64u);
-                    const auto *s3 = (const float *)(DS_L1_OUT_RING_ADDR + 1024u + st * 512u + b * 64u);
-                    for (uint32_t r = 0u; r < 16u; ++r) {
-                        float gv = s1[r];
-                        float uv = s3[r];
-                        if (gv > 10.0f) gv = 10.0f;
-                        if (uv > 10.0f) uv = 10.0f;
-                        else if (uv < -10.0f) uv = -10.0f;
-                        hb[st * 16u + r] = ds_math::f32_to_bf16(ds_math::fast_silu(gv) * uv * wb);
-                    }
-                }
-            }
-        }
-        FENCE();
-        const uint32_t dst_lead = DS_L1_SCRATCH_ADDR + task * 320u;
-        if (rank == 0u) {
-            memcpy((void *)dst_lead, (const void *)h_stg, 320u);
-        } else {
-            noc0_write_sync(c.lead_coord, dst_lead, DS_L1_HC4_STREAMS_ADDR + 256u, 320u);
-        }
-    }
-    sync_chip();
-
-    // Tile h_all[batch_n][5, 576] BF16 -> batch_n x 9,216 B (<= 55,296 B) at DS_L1_X_ACT_ADDR and mcast!
-    if (rank == 0u) {
-        for (uint32_t u = 0u; u < batch_n; ++u) {
-            // Assemble row-major [5, 576] BF16 at kDspXUntiledL1
-            for (uint32_t ot = 0u; ot < DS_MOE_HIDDEN_TILES_CHIP; ++ot) {
-                const auto *src = (const uint16_t *)(DS_L1_SCRATCH_ADDR + (u * DS_MOE_HIDDEN_TILES_CHIP + ot) * 320u);
-                for (uint32_t b = 0u; b < DS_DSPARK_BLOCK_SIZE; ++b) {
-                    memcpy((void *)(kDspXUntiledL1 + (b * DS_MOE_HIDDEN_CHIP + ot * 32u) * 2u),
-                           (const void *)(src + b * 32u), 64u);
-                }
-            }
-            dspark_tile_x_to_l1((const uint16_t *)kDspXUntiledL1, DS_DSPARK_BLOCK_SIZE, DS_MOE_HIDDEN_CHIP,
-                                DS_L1_X_ACT_ADDR + u * 9216u);
-        }
-        noc0_mcast_all(DS_L1_X_ACT_ADDR, DS_L1_X_ACT_ADDR, batch_n * 9216u, false);
-    }
-    sync_chip();
-
-    // Phase 2A: w2[0..511] across batch_n experts = batch_n * 20 groups of 8 out_tiles (1 wave on 120c!)
-    const uint32_t p2_tasks = batch_n * 20u;
-    for (uint32_t wbase = 0u; wbase < p2_tasks; wbase += nc) {
-        const uint32_t grp = wbase + rank;
-        if (grp < p2_tasks) {
-            const uint32_t u = grp / 20u;
-            const uint32_t q_base = (grp - u * 20u) * 8u;
-            run_mxfp4_pages_mvmul_batched(slot_addrs[u], 360u + q_base, 8u, 2u, DS_L1_X_ACT_ADDR + u * 9216u,
-                                          DS_L1_OUT_RING_ADDR, DS_DSPARK_BLOCK_SIZE);
-        }
-        sync_chip();
-        for (uint32_t b = 0u; b < DS_DSPARK_BLOCK_SIZE; ++b) {
-            if (grp < p2_tasks) {
-                auto *row_stg = (float *)(DS_L1_HC4_STREAMS_ADDR + 256u);
-                for (uint32_t st = 0u; st < 16u; ++st) {
-                    memcpy((void *)(row_stg + st * 16u), (const void *)(DS_L1_OUT_RING_ADDR + st * 512u + b * 64u),
-                           64u);
-                }
-                FENCE();
-                const uint32_t dst_lead = DS_L1_SCRATCH_ADDR + (grp - wbase) * 1024u;
-                if (rank == 0u) {
-                    memcpy((void *)dst_lead, (const void *)row_stg, 1024u);
-                } else {
-                    noc0_write_sync(c.lead_coord, dst_lead, DS_L1_HC4_STREAMS_ADDR + 256u, 1024u);
-                }
-            }
-            sync_chip();
-            if (rank == 0u) {
-                noc0_read_sync(c.dram_noc0[b], scr + kDspScrFfnAcc, DS_L1_FFN_ACC_ADDR, DS_DIM * 4u);
-                auto *acc = (float *)DS_L1_FFN_ACC_ADDR;
-                const uint32_t wend = ((wbase + nc) < p2_tasks) ? (wbase + nc) : p2_tasks;
-                for (uint32_t g = wbase; g < wend; ++g) {
-                    const uint32_t u = g / 20u;
-                    const uint32_t q_base = (g - u * 20u) * 8u;
-                    const auto *eg = (const float *)(DS_L1_SCRATCH_ADDR + (g - wbase) * 1024u);
-                    float *adst = acc + q_base * 32u;
-                    for (uint32_t d = 0u; d < 256u; ++d) adst[d] += eg[d];
-                }
-                FENCE();
-                noc0_write_sync(c.dram_noc0[b], scr + kDspScrFfnAcc, DS_L1_FFN_ACC_ADDR, DS_DIM * 4u);
-            }
-            sync_chip();
-        }
-    }
-
-    // Phase 2B: w2[512..575] across batch_n experts = batch_n * 20 pages (1 wave on 120c!)
-    for (uint32_t wbase = 0u; wbase < p2_tasks; wbase += nc) {
-        const uint32_t task = wbase + rank;
-        if (task < p2_tasks) {
-            const uint32_t u = task / 20u;
-            const uint32_t r = task - u * 20u;
-            run_mxfp4_pages_mvmul_batched(slot_addrs[u], 520u + r, 1u, 1u, DS_L1_X_ACT_ADDR + u * 9216u + 8192u,
-                                          DS_L1_OUT_RING_ADDR, DS_DSPARK_BLOCK_SIZE);
-        }
-        sync_chip();
-        for (uint32_t b = 0u; b < DS_DSPARK_BLOCK_SIZE; ++b) {
-            if (task < p2_tasks) {
-                auto *row_stg = (float *)(DS_L1_HC4_STREAMS_ADDR + 256u);
-                for (uint32_t st = 0u; st < 16u; ++st) {
-                    memcpy((void *)(row_stg + st * 16u), (const void *)(DS_L1_OUT_RING_ADDR + st * 512u + b * 64u),
-                           64u);
-                }
-                FENCE();
-                const uint32_t dst_lead = DS_L1_SCRATCH_ADDR + (task - wbase) * 1024u;
-                if (rank == 0u) {
-                    memcpy((void *)dst_lead, (const void *)row_stg, 1024u);
-                } else {
-                    noc0_write_sync(c.lead_coord, dst_lead, DS_L1_HC4_STREAMS_ADDR + 256u, 1024u);
-                }
-            }
-            sync_chip();
-            if (rank == 0u) {
-                noc0_read_sync(c.dram_noc0[b], scr + kDspScrFfnAcc, DS_L1_FFN_ACC_ADDR, DS_DIM * 4u);
-                auto *acc = (float *)DS_L1_FFN_ACC_ADDR;
-                const uint32_t wend = ((wbase + nc) < p2_tasks) ? (wbase + nc) : p2_tasks;
-                for (uint32_t t = wbase; t < wend; ++t) {
-                    const uint32_t u = t / 20u;
-                    const uint32_t r = t - u * 20u;
-                    const auto *et = (const float *)(DS_L1_SCRATCH_ADDR + (t - wbase) * 1024u);
-                    float *adst = acc + r * 256u;
-                    for (uint32_t d = 0u; d < 256u; ++d) adst[d] += et[d];
-                }
-                FENCE();
-                noc0_write_sync(c.dram_noc0[b], scr + kDspScrFfnAcc, DS_L1_FFN_ACC_ADDR, DS_DIM * 4u);
-            }
-            sync_chip();
-        }
-    }
-}
-
-// ============================================================================
 // Top-Level DS_OP_STEP_DSPARK Entry Point
 //   cmd.start_pos = pos_base (position of draft token 0; draft positions = pos_base..pos_base+4)
 //   cmd.unit_arg0 = last_tok (last sure token ID)
@@ -738,18 +401,9 @@ constexpr uint32_t kDspXUntiledL1  = DS_L1_Y_ADDR + 0x40000u; // 80 KiB untiled 
         float ffn_post[DS_DSPARK_BLOCK_SIZE][4]{};
         float ffn_comb[DS_DSPARK_BLOCK_SIZE][16]{};
 
-        // 3a. Pre-Attention Sinkhorn + RMSNorm for all 5 tokens
-        for (uint32_t b = 0u; b < DS_DSPARK_BLOCK_SIZE; ++b) {
-            if (rank == 0u) {
-                noc0_read_sync(c.dram_noc0[b], scr + kDspScrXStreams, DS_L1_X_STREAMS_ADDR, 4u * DS_DIM * 2u);
-            }
-            run_hc_mixes_and_norm(ld.hc_attn_addr, cur_pre[b], attn_pre[b], attn_post[b], attn_comb[b],
-                                  DS_L1_H_NORM_ADDR);
-            if (rank == 0u) {
-                noc0_write_sync(c.dram_noc0[b], scr + kDspScrHNorm, DS_L1_H_NORM_ADDR, DS_DIM * 2u);
-            }
-            sync_chip();
-        }
+        // 3a. Batched Pre-Attention Sinkhorn + RMSNorm (reads fn[24, 20480] ONCE for all 5 tokens!)
+        run_hc_mixes_and_norm_multi(ld.hc_attn_addr, DS_DSPARK_BLOCK_SIZE, scr + kDspScrXStreams, scr + kDspScrHNorm,
+                                    cur_pre, attn_pre, attn_post, attn_comb);
 
         // 3b. Bidirectional SWA-128 MLA Attention + 4-chip AR -> DS_L1_SCRATCH_ADDR ([5, 5120] FP32)
         if (rank == 0u && m == 1u) {
@@ -763,38 +417,16 @@ constexpr uint32_t kDspXUntiledL1  = DS_L1_Y_ADDR + 0x40000u; // 80 KiB untiled 
             dbg_probes[1] = *(const float *)DS_L1_SCRATCH_ADDR;
         }
 
-        // 3c. Post-Attention Sinkhorn update for all 5 tokens
-        for (uint32_t b = 0u; b < DS_DSPARK_BLOCK_SIZE; ++b) {
-            if (rank == 0u) {
-                noc0_read_sync(c.dram_noc0[b], scr + kDspScrXStreams, DS_L1_X_STREAMS_ADDR, 4u * DS_DIM * 2u);
-                noc0_mcast_all(DS_L1_X_STREAMS_ADDR, DS_L1_X_STREAMS_ADDR, 4u * DS_DIM * 2u, false);
-                memcpy((void *)DS_L1_OUT_RING_ADDR, (const void *)(DS_L1_SCRATCH_ADDR + b * DS_DIM * 4u), DS_DIM * 4u);
-                FENCE();
-            }
-            sync_chip();
-            apply_hc_post_parallel(DS_L1_OUT_RING_ADDR, attn_post[b], attn_comb[b]);
-            if (rank == 0u) {
-                noc0_write_sync(c.dram_noc0[b], scr + kDspScrXStreams, DS_L1_X_STREAMS_ADDR, 4u * DS_DIM * 2u);
-            }
-            sync_chip();
-        }
+        // 3c. Batched Post-Attention Sinkhorn update for all 5 tokens
+        apply_hc_post_multi(DS_L1_SCRATCH_ADDR, DS_DSPARK_BLOCK_SIZE, scr + kDspScrXStreams, attn_post, attn_comb);
 
-        // 3d. Pre-FFN Sinkhorn + RMSNorm for all 5 tokens
+        // 3d. Batched Pre-FFN Sinkhorn + RMSNorm (reads fn[24, 20480] ONCE for all 5 tokens!)
         if (rank == 0u && m == 1u) {
             noc0_read_sync(c.dram_noc0[0], scr + kDspScrXStreams, DS_L1_H_NORM_ADDR, 16u);
             dbg_probes[2] = ds_math::bf16_to_f32(*(const uint16_t *)DS_L1_H_NORM_ADDR);
         }
-        for (uint32_t b = 0u; b < DS_DSPARK_BLOCK_SIZE; ++b) {
-            if (rank == 0u) {
-                noc0_read_sync(c.dram_noc0[b], scr + kDspScrXStreams, DS_L1_X_STREAMS_ADDR, 4u * DS_DIM * 2u);
-            }
-            run_hc_mixes_and_norm(ld.hc_ffn_addr, attn_pre[b], ffn_pre[b], ffn_post[b], ffn_comb[b],
-                                  DS_L1_H_NORM_ADDR);
-            if (rank == 0u) {
-                noc0_write_sync(c.dram_noc0[b], scr + kDspScrHNorm, DS_L1_H_NORM_ADDR, DS_DIM * 2u);
-            }
-            sync_chip();
-        }
+        run_hc_mixes_and_norm_multi(ld.hc_ffn_addr, DS_DSPARK_BLOCK_SIZE, scr + kDspScrXStreams, scr + kDspScrHNorm,
+                                    attn_pre, ffn_pre, ffn_post, ffn_comb);
 
         // 3e. Load & tile h_norm[0..4] ONCE for router + shared_w1/w3 + routed MXFP4!
         if (rank == 0u) {
@@ -944,14 +576,14 @@ constexpr uint32_t kDspXUntiledL1  = DS_L1_Y_ADDR + 0x40000u; // 80 KiB untiled 
                 sync_chip();
 
                 uint32_t b_slots[6]{};
-                float b_w[6][DS_DSPARK_BLOCK_SIZE]{};
+                float b_w[6][DS_MAX_ROWS]{};
                 for (uint32_t i = 0u; i < bn; ++i) {
                     b_slots[i] = rp->slot_addrs[u0 + i];
                     for (uint32_t b = 0u; b < DS_DSPARK_BLOCK_SIZE; ++b) {
                         b_w[i][b] = rp->weights[u0 + i][b];
                     }
                 }
-                dspark_run_mxfp4_batch(b_slots, b_w, bn);
+                run_mxfp4_batch_multi(b_slots, b_w, bn, DS_DSPARK_BLOCK_SIZE, scr + kDspScrFfnAcc);
             }
         }
 
@@ -968,22 +600,11 @@ constexpr uint32_t kDspXUntiledL1  = DS_L1_Y_ADDR + 0x40000u; // 80 KiB untiled 
         }
         sync_chip();
 
+        apply_hc_post_multi(DS_L1_SCRATCH_ADDR, DS_DSPARK_BLOCK_SIZE, scr + kDspScrXStreams, ffn_post, ffn_comb);
         for (uint32_t b = 0u; b < DS_DSPARK_BLOCK_SIZE; ++b) {
-            if (rank == 0u) {
-                noc0_read_sync(c.dram_noc0[b], scr + kDspScrXStreams, DS_L1_X_STREAMS_ADDR, 4u * DS_DIM * 2u);
-                noc0_mcast_all(DS_L1_X_STREAMS_ADDR, DS_L1_X_STREAMS_ADDR, 4u * DS_DIM * 2u, false);
-                memcpy((void *)DS_L1_OUT_RING_ADDR, (const void *)(DS_L1_SCRATCH_ADDR + b * DS_DIM * 4u), DS_DIM * 4u);
-                FENCE();
-            }
-            sync_chip();
-            apply_hc_post_parallel(DS_L1_OUT_RING_ADDR, ffn_post[b], ffn_comb[b]);
-            if (rank == 0u) {
-                noc0_write_sync(c.dram_noc0[b], scr + kDspScrXStreams, DS_L1_X_STREAMS_ADDR, 4u * DS_DIM * 2u);
-            }
             for (uint32_t i = 0u; i < 4u; ++i) {
                 cur_pre[b][i] = ffn_pre[b][i];
             }
-            sync_chip();
         }
         if (rank == 0u) {
             noc0_read_sync(c.dram_noc0[0], scr + kDspScrXStreams, DS_L1_H_NORM_ADDR, 16u);

@@ -1732,6 +1732,11 @@ static inline void apply_rope_64(float *vec64, const float cos32[32], const floa
     sync_chip();
 }
 
+static inline uint32_t far_kv_half_ring_addr(uint32_t scratch_dram_addr, uint32_t layer_idx, uint32_t pos) {
+    const uint32_t src_idx = (layer_idx == 2u) ? 0u : (layer_idx == 8u) ? 1u : 2u;
+    return scratch_dram_addr + 0x100000u + src_idx * 0x10000u + ((pos >> 1) & 15u) * 4096u;
+}
+
 [[gnu::noinline, gnu::optimize("Os")]] static void run_layer_attn(uint32_t layer_idx, uint32_t pos) {
     const volatile DsDecodeConfig &c = cfg_ro();
     const volatile DsLayerDesc &ld = layer_desc(layer_idx);
@@ -1749,7 +1754,7 @@ static inline void apply_rope_64(float *vec64, const float cos32[32], const floa
                                    DS_L1_OUT_RING_ADDR, false, false);
             if (rank == 0u) {
                 const uint32_t norm_dram = ld.far_proj_addr + 2u * kCompMatCh;
-                const uint32_t half_dram = norm_dram + DS_HEAD_DIM * 4u;
+                const uint32_t half_dram = far_kv_half_ring_addr(c.scratch_dram_addr, layer_idx, pos);
                 if ((pos & 1u) == 0u) {
                     memcpy((void *)DS_L1_SCRATCH_ADDR, (const void *)DS_L1_Q_F32_ADDR, DS_HEAD_DIM * 4u);
                     memcpy((void *)(DS_L1_SCRATCH_ADDR + DS_HEAD_DIM * 4u), (const void *)DS_L1_OUT_RING_ADDR,
@@ -2548,6 +2553,7 @@ static inline void apply_rope_64(float *vec64, const float cos32[32], const floa
 
 } // namespace
 
+#include "ds_verify_brisc.h"
 #include "ds_dspark_brisc.h"
 
 extern "C" uint32_t __bss_start[];
@@ -2666,7 +2672,11 @@ extern "C" [[gnu::optimize("Os")]] void brisc_main() {
         } else if (local_cmd.op == DS_OP_STEP_DECODE_40L) {
             const uint32_t nl =
                 (local_cmd.max_layers > 0u && local_cmd.max_layers <= DS_NUM_LAYERS) ? local_cmd.max_layers : DS_NUM_LAYERS;
-            run_decode_layers_real(local_cmd, nl, (local_cmd.flags & 1u) != 0u);
+            if (local_cmd.m_rows > 1u) {
+                run_decode_layers_multi(local_cmd, nl, (local_cmd.flags & 1u) != 0u);
+            } else {
+                run_decode_layers_real(local_cmd, nl, (local_cmd.flags & 1u) != 0u);
+            }
         }
 
         sync_chip();
