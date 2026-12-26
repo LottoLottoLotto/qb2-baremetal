@@ -690,9 +690,11 @@ constexpr uint32_t kDspXUntiledL1  = DS_L1_Y_ADDR + 0x40000u; // 80 KiB untiled 
     g_eth_cycles = 0u;
 
     // 1. Optional Remember Phase (project newly accepted main-model hidden states -> 3 DSpark KV windows)
+    if (rank == 0u) { mb.host_wait_cycles = 10u; FENCE(); }
     if (rem_cnt > 0u) {
         dspark_remember_rows(rem_start, rem_cnt);
     }
+    if (rank == 0u) { mb.host_wait_cycles = 20u; FENCE(); }
 
     // 2. Initialize 5-token 4-stream state: row 0 = embed[last_tok] (at embed_in_dram_addr),
     //    rows 1..4 = embed[NOISE] (at dspark_markov_dram_addr + DS_DSPARK_META_OFF + 41984)
@@ -726,6 +728,7 @@ constexpr uint32_t kDspXUntiledL1  = DS_L1_Y_ADDR + 0x40000u; // 80 KiB untiled 
 
     // 3. Execute 3 DSpark Layers (mtp.0, mtp.1, mtp.2)
     for (uint32_t m = 0u; m < DS_DSPARK_LAYERS; ++m) {
+        if (rank == 0u) { mb.host_wait_cycles = 30u + m * 10u; FENCE(); }
         const volatile DsLayerDesc &ld = layer_desc(DS_NUM_LAYERS + m);
         float attn_pre[DS_DSPARK_BLOCK_SIZE][4]{};
         float attn_post[DS_DSPARK_BLOCK_SIZE][4]{};
@@ -748,7 +751,9 @@ constexpr uint32_t kDspXUntiledL1  = DS_L1_Y_ADDR + 0x40000u; // 80 KiB untiled 
         }
 
         // 3b. Bidirectional SWA-128 MLA Attention + 4-chip AR -> DS_L1_SCRATCH_ADDR ([5, 5120] FP32)
+        if (rank == 0u) { mb.host_wait_cycles = 31u + m * 10u; FENCE(); }
         dspark_run_layer_attn(m, pos_base);
+        if (rank == 0u) { mb.host_wait_cycles = 32u + m * 10u; FENCE(); }
 
         // 3c. Post-Attention Sinkhorn update for all 5 tokens
         for (uint32_t b = 0u; b < DS_DSPARK_BLOCK_SIZE; ++b) {
@@ -903,6 +908,7 @@ constexpr uint32_t kDspXUntiledL1  = DS_L1_Y_ADDR + 0x40000u; // 80 KiB untiled 
         sync_chip();
 
         // 3h. Routed MXFP4 Experts (all 384 resident in GDDR6! Batched up to 6 unique experts at a time!)
+        if (rank == 0u) { mb.host_wait_cycles = 35u + m * 10u; FENCE(); }
         {
             const auto *rp = (const DsparkRoutePlan *)DS_L1_SCALAR_ADDR;
             const uint32_t n_uniq = rp->n_uniq;
@@ -1000,9 +1006,11 @@ constexpr uint32_t kDspXUntiledL1  = DS_L1_Y_ADDR + 0x40000u; // 80 KiB untiled 
     sync_chip();
 
     // Along-K MSE-optimal BFP4_b Draft LM Head ([32320, 5120]/chip, m_rows = 5, wfmt = 1, ZERO SFPU unpack!)
+    if (rank == 0u) { mb.host_wait_cycles = 70u; FENCE(); }
     dspark_mvmul_core(c.draft_lm_head_dram_addr, DS_VOCAB_CHIP, DS_DIM, DS_DSPARK_BLOCK_SIZE, 1u, DS_L1_X_ACT_ADDR, 0u,
                       rank, nc, true);
     sync_chip();
+    if (rank == 0u) { mb.host_wait_cycles = 80u; FENCE(); }
 
     // 5. 5-Step Markov Head + 4-Chip ERISC1 Global Argmax + Confidence Head
     uint32_t prev_tok = last_tok;
@@ -1089,7 +1097,7 @@ constexpr uint32_t kDspXUntiledL1  = DS_L1_Y_ADDR + 0x40000u; // 80 KiB untiled 
                         const uint32_t gs = rank + out_done * nc;
                         const uint32_t out_slot = DS_L1_OUT_RING_ADDR + (out_done & (DS_OUT_RING_SLOTS - 1u)) * 4096u;
                         const uint32_t log_l1 = DS_L1_HC4_STREAMS_ADDR + 256u;
-                        noc0_read_sync(c.dram_noc0[gs & 7u],
+                        noc1_read_sync(c.dram_noc1[gs & 7u],
                                        c.logits_out_dram_addr + (gs >> 3) * (DS_DSPARK_BLOCK_SIZE * 64u) + step * 64u,
                                        log_l1, 64u);
                         const auto *mk = (const float *)out_slot;

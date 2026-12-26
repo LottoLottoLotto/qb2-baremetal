@@ -63,6 +63,7 @@ constexpr uint32_t kNoc0WrAck = kNoc0 + 0x204u;
 constexpr uint32_t kNoc0RdResp = kNoc0 + 0x208u;
 constexpr uint32_t kNoc0PostedSent = kNoc0 + 0x22Cu;
 constexpr uint32_t kNoc1WrAck = kNoc1 + 0x204u;
+constexpr uint32_t kNoc1RdResp = kNoc1 + 0x208u;
 constexpr uint32_t kSoftReset = 0xFFB121B0u;
 constexpr uint32_t kTrisc0Pc = 0xFFB12228u;
 constexpr uint32_t kTrisc1Pc = 0xFFB1222Cu;
@@ -188,7 +189,38 @@ static inline void noc0_read_chunked(uint32_t src_coord, uint32_t src_addr, uint
         const uint32_t c = (rem > kMaxChunk) ? kMaxChunk : rem;
         const uint32_t expected = PHYS_RD32(kNoc0RdResp) + 1u;
         noc0_read_raw(src_coord, src_addr + off, dst_l1 + off, c, 8u, 0u);
-        while (PHYS_RD32(kNoc0RdResp) != expected) {
+        while ((int32_t)(PHYS_RD32(kNoc0RdResp) - expected) < 0 || !noc_id_idle(kNoc0, 8u)) {
+        }
+        off += c;
+    }
+    FENCE();
+}
+
+[[gnu::noinline, gnu::optimize("Os")]] static void noc1_read_sync(uint32_t src_coord, uint32_t src_addr,
+                                                                   uint32_t dst_l1, uint32_t bytes) {
+    const uint32_t base = kNoc1 + 0u * NOC_CMD_BUF_OFFSET;
+    constexpr uint32_t kMaxChunk = 16384u;
+    g_noc1_active |= (1u << 8u);
+    uint32_t off = 0u;
+    while (off < bytes) {
+        const uint32_t rem = bytes - off;
+        const uint32_t c = (rem > kMaxChunk) ? kMaxChunk : rem;
+        while (PHYS_RD32(base + NOC_CMD_CTRL) != 0u) {
+        }
+        const uint32_t expected = PHYS_RD32(kNoc1RdResp) + 1u;
+        PHYS_WR32(base + NOC_TARG_ADDR_LO, src_addr + off);
+        PHYS_WR32(base + NOC_TARG_ADDR_MID, 0u);
+        PHYS_WR32(base + NOC_TARG_ADDR_HI, src_coord);
+        PHYS_WR32(base + NOC_RET_ADDR_LO, dst_l1 + off);
+        PHYS_WR32(base + NOC_RET_ADDR_MID, 0u);
+        PHYS_WR32(base + NOC_RET_ADDR_HI, g_my_noc1);
+        PHYS_WR32(base + NOC_PACKET_TAG, 8u << 10);
+        PHYS_WR32(base + NOC_CTRL, 0x10u);
+        PHYS_WR32(base + NOC_AT_LEN_BE, c);
+        PHYS_WR32(base + NOC_CMD_CTRL, 1u);
+        while (PHYS_RD32(base + NOC_CMD_CTRL) != 0u) {
+        }
+        while ((int32_t)(PHYS_RD32(kNoc1RdResp) - expected) < 0 || !noc_id_idle(kNoc1, 8u)) {
         }
         off += c;
     }

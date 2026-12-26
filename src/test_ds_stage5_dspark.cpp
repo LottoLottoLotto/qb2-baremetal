@@ -134,11 +134,11 @@ struct FranceDraftsData {
     }
 };
 
-void wait_done(TtQb2Session &sess, const uint32_t lead[4], uint32_t expected, int timeout_ms = 30000) {
+void wait_done(TtQb2Session &sess, const uint32_t lead[4], size_t nchips, uint32_t expected, int timeout_ms = 30000) {
     const auto t0 = std::chrono::steady_clock::now();
     for (;;) {
         bool all = true;
-        for (size_t r = 0; r < 4; ++r) {
+        for (size_t r = 0; r < nchips; ++r) {
             const uint32_t d = sess.read_l1_u32(r, lead[r], DS_L1_STEP_MB_ADDR + 4u);
             if (d != expected) {
                 all = false;
@@ -150,14 +150,30 @@ void wait_done(TtQb2Session &sess, const uint32_t lead[4], uint32_t expected, in
             std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
         if (ms > timeout_ms) {
             std::string msg = "Timeout waiting for done=" + std::to_string(expected) + " (got:";
-            for (size_t r = 0; r < 4; ++r) {
-                msg += " c" + std::to_string(r) + "=" +
-                       std::to_string(sess.read_l1_u32(r, lead[r], DS_L1_STEP_MB_ADDR + 4u));
+            for (size_t r = 0; r < nchips; ++r) {
+                const uint32_t d = sess.read_l1_u32(r, lead[r], DS_L1_STEP_MB_ADDR + 4u);
+                const uint32_t stg = sess.read_l1_u32(r, lead[r], DS_L1_STEP_MB_ADDR + uint32_t(offsetof(DsStepMailbox, host_wait_cycles)));
+                const uint32_t tis = sess.read_l1_u32(r, lead[r], DS_L1_WORKER_MB_ADDR + uint32_t(offsetof(DsWorkerMailbox, tensix_init_stage)));
+                const uint32_t wgo = sess.read_l1_u32(r, lead[r], DS_L1_WORKER_MB_ADDR);
+                const uint32_t wr  = sess.read_l1_u32(r, lead[r], DS_L1_WORKER_MB_ADDR + uint32_t(offsetof(DsWorkerMailbox, w_ready)));
+                const uint32_t or_ = sess.read_l1_u32(r, lead[r], DS_L1_WORKER_MB_ADDR + uint32_t(offsetof(DsWorkerMailbox, out_ready)));
+                const uint32_t wd1 = sess.read_l1_u32(r, lead[r], DS_L1_WORKER_MB_ADDR + uint32_t(offsetof(DsWorkerMailbox, done)) + 4u);
+                const uint32_t wd2 = sess.read_l1_u32(r, lead[r], DS_L1_WORKER_MB_ADDR + uint32_t(offsetof(DsWorkerMailbox, done)) + 8u);
+                const uint32_t wd3 = sess.read_l1_u32(r, lead[r], DS_L1_WORKER_MB_ADDR + uint32_t(offsetof(DsWorkerMailbox, done)) + 12u);
+                const uint32_t wd4 = sess.read_l1_u32(r, lead[r], DS_L1_WORKER_MB_ADDR + uint32_t(offsetof(DsWorkerMailbox, done)) + 16u);
+                msg += " c" + std::to_string(r) + "={d=" + std::to_string(d) + ",stg=" + std::to_string(stg) +
+                       ",tis=" + std::to_string(tis) + ",wgo=" + std::to_string(wgo) + ",wr=" + std::to_string(wr) +
+                       ",or=" + std::to_string(or_) + ",wd=[" + std::to_string(wd1) + "," + std::to_string(wd2) + "," +
+                       std::to_string(wd3) + "," + std::to_string(wd4) + "]}";
             }
             msg += ")";
             throw std::runtime_error(msg);
         }
-        usleep(50);
+        if (!sess.is_silicon()) {
+            sess.sim_clock(4096u);
+        } else {
+            usleep(50);
+        }
     }
 }
 
@@ -166,9 +182,11 @@ void wait_done(TtQb2Session &sess, const uint32_t lead[4], uint32_t expected, in
 int main(int argc, char **argv) {
     bool cpu_only = false;
     bool skip_cpu_ref = false;
+    const char *sim_path = nullptr;
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--cpu-only") == 0) cpu_only = true;
         if (std::strcmp(argv[i], "--skip-cpu-ref") == 0) skip_cpu_ref = true;
+        if (std::strcmp(argv[i], "--sim") == 0 && i + 1 < argc) sim_path = argv[++i];
     }
 
     try {
@@ -244,39 +262,47 @@ int main(int argc, char **argv) {
                     double(plan.dspark_chip_bytes) / double(1ull << 30), plan.expert_pool_num_slots,
                     double(plan.expert_pool_chip_bytes) / double(1ull << 30));
 
+        const size_t nchips = sim_path ? 1u : 4u;
         TtQb2Session sess;
-        sess.open(TtFirmwareBackend::silicon, nullptr, 4u);
-        if (sess.num_chips() != 4u) {
-            throw std::runtime_error("Expected 4 chips on QB2");
+        if (sim_path) {
+            sess.open(TtFirmwareBackend::sim, sim_path, 1u);
+        } else {
+            sess.open(TtFirmwareBackend::silicon, nullptr, 4u);
         }
-        std::printf("[ds-stage5-dspark] AICLK before DVFS: [%u, %u, %u, %u] MHz\n",
-                    sess.live_aiclk_mhz(0u), sess.live_aiclk_mhz(1u), sess.live_aiclk_mhz(2u), sess.live_aiclk_mhz(3u));
-        sess.apply_dvfs(1350u, true);
-        std::printf("[ds-stage5-dspark] AICLK after  DVFS: [%u, %u, %u, %u] MHz\n",
-                    sess.live_aiclk_mhz(0u), sess.live_aiclk_mhz(1u), sess.live_aiclk_mhz(2u), sess.live_aiclk_mhz(3u));
+        if (sess.num_chips() != nchips) {
+            throw std::runtime_error("Unexpected chip count");
+        }
+        if (sess.is_silicon()) {
+            std::printf("[ds-stage5-dspark] AICLK before DVFS: [%u, %u, %u, %u] MHz\n",
+                        sess.live_aiclk_mhz(0u), sess.live_aiclk_mhz(1u), sess.live_aiclk_mhz(2u), sess.live_aiclk_mhz(3u));
+            sess.apply_dvfs(1350u, true);
+            std::printf("[ds-stage5-dspark] AICLK after  DVFS: [%u, %u, %u, %u] MHz\n",
+                        sess.live_aiclk_mhz(0u), sess.live_aiclk_mhz(1u), sess.live_aiclk_mhz(2u), sess.live_aiclk_mhz(3u));
+        }
 
         uint32_t lead[4]{};
-        std::vector<std::vector<uint32_t>> core_coords(4);
-        std::vector<std::vector<uint8_t>> per_chip_cfgs(4);
+        std::vector<std::vector<uint32_t>> core_coords(nchips);
+        std::vector<std::vector<uint8_t>> per_chip_cfgs(nchips);
 
-        std::printf("[ds-stage5-dspark] Booting 4-chip overlay (fast_boot_image)...\n");
+        std::printf("[ds-stage5-dspark] Booting %zu-chip overlay (fast_boot_image)...\n", nchips);
         sess.hold_all_brisc();
-        for (size_t r = 0; r < 4; ++r) {
+        for (size_t r = 0; r < nchips; ++r) {
             const auto &g = sess.grid(r);
+            const size_t use_cores = sim_path ? 1u : g.coords.size();
             lead[r] = g.coords[0];
-            core_coords[r] = g.coords;
-            per_chip_cfgs[r].resize(g.coords.size() * sizeof(DsDecodeConfig), 0u);
+            core_coords[r].assign(g.coords.begin(), g.coords.begin() + ptrdiff_t(use_cores));
+            per_chip_cfgs[r].resize(use_cores * sizeof(DsDecodeConfig), 0u);
 
             const uint32_t y0 = g.rows.front();
             const uint32_t y1 = g.rows.back();
-            for (size_t ti = 0; ti < g.coords.size(); ++ti) {
+            for (size_t ti = 0; ti < use_cores; ++ti) {
                 const uint32_t coord = g.coords[ti];
                 DsDecodeConfig cfg{};
                 plan.apply_to_config(cfg);
                 cfg.core_rank = uint32_t(ti);
-                cfg.num_cores = uint32_t(g.coords.size());
+                cfg.num_cores = uint32_t(use_cores);
                 cfg.chip_rank = uint32_t(r);
-                cfg.num_chips = 4u;
+                cfg.num_chips = uint32_t(nchips);
                 cfg.my_coord = coord;
                 cfg.lead_coord = lead[r];
                 cfg.lead_noc1_coord = lead[r];
@@ -319,27 +345,31 @@ int main(int argc, char **argv) {
                              DS_L1_CFG_ADDR, sizeof(DsDecodeConfig),
                              core_coords, per_chip_cfgs,
                              DS_L1_STEP_MB_ADDR, sizeof(DsStepMailbox), 0u,
-                             lead, DS_L1_ETH_DONE_ADDR);
-        wait_done(sess, lead, DS_BOOT_READY_MAGIC, 10000);
-        std::printf("[ds-stage5-dspark] Overlay booted (4 chips, %u cores/chip, 43 DsLayerDescs loaded).\n",
-                    uint32_t(sess.grid(0).coords.size()));
+                             sim_path ? nullptr : lead, DS_L1_ETH_DONE_ADDR);
+        wait_done(sess, lead, nchips, DS_BOOT_READY_MAGIC, 30000);
+        std::printf("[ds-stage5-dspark] Overlay booted (%zu chips, %u cores/chip, 43 DsLayerDescs loaded).\n",
+                    nchips, uint32_t(sess.grid(0).coords.size()));
 
-        // 2. Load ALL DSpark weights (3 MTP layers + 384 MXFP4 experts + Markov head + BFP4_b Draft LM Head)
-        std::printf("[ds-stage5-dspark] Loading DSpark weights (3 layers + 384 MXFP4 experts + BFP4_b LM head)...\n");
-        const auto t_l0 = std::chrono::steady_clock::now();
-        if (!ds::ds_load_dspark_weights_4chip(sess, st, plan, true, 8u, &err)) {
-            throw std::runtime_error("ds_load_dspark_weights_4chip failed: " + err);
-        }
-        const double load_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_l0).count();
-        std::printf("[ds-stage5-dspark] DSpark weights uploaded to 4 chips in %.2f s!\n", load_s);
+        if (!sim_path) {
+            // 2. Load ALL DSpark weights (3 MTP layers + 384 MXFP4 experts + Markov head + BFP4_b Draft LM Head)
+            std::printf("[ds-stage5-dspark] Loading DSpark weights (3 layers + 384 MXFP4 experts + BFP4_b LM head)...\n");
+            const auto t_l0 = std::chrono::steady_clock::now();
+            if (!ds::ds_load_dspark_weights_4chip(sess, st, plan, true, 8u, &err)) {
+                throw std::runtime_error("ds_load_dspark_weights_4chip failed: " + err);
+            }
+            const double load_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_l0).count();
+            std::printf("[ds-stage5-dspark] DSpark weights uploaded to 4 chips in %.2f s!\n", load_s);
 
-        // 3. Upload 17 prompt hidden states (L37..39) to dspark_hidden_ring_dram_addr + embed[last_tok]
-        for (uint32_t p = 0u; p <= test_idx; ++p) {
-            const uint16_t *h = fd.hidden.data() + size_t(p) * 3u * ds::DS_WIDTH;
-            ds::ds_upload_dspark_hidden_row(sess, plan, p, h, h + ds::DS_WIDTH, h + 2u * ds::DS_WIDTH);
+            // 3. Upload 17 prompt hidden states (L37..39) to dspark_hidden_ring_dram_addr + embed[last_tok]
+            for (uint32_t p = 0u; p <= test_idx; ++p) {
+                const uint16_t *h = fd.hidden.data() + size_t(p) * 3u * ds::DS_WIDTH;
+                ds::ds_upload_dspark_hidden_row(sess, plan, p, h, h + ds::DS_WIDTH, h + 2u * ds::DS_WIDTH);
+            }
+            ds::ds_upload_replicated_ch0_4chip(sess, plan.embed_in_dram_addr,
+                                               embed_bf16 + size_t(last_tok) * ds::DS_WIDTH, ds::DS_WIDTH * 2u);
+        } else {
+            std::printf("[ds-stage5-dspark] SIM mode: skipping 2.1 GiB weight upload, testing full DS_OP_STEP_DSPARK flow...\n");
         }
-        ds::ds_upload_replicated_ch0_4chip(sess, plan.embed_in_dram_addr,
-                                           embed_bf16 + size_t(last_tok) * ds::DS_WIDTH, ds::DS_WIDTH * 2u);
 
         // 4. Launch DS_OP_STEP_DSPARK (first pass with remember 0..16, then 5 warm draft steps!)
         uint32_t step_seq = 0u;
@@ -355,12 +385,12 @@ int main(int argc, char **argv) {
             cmd.unit_arg0 = l_tok;
             cmd.unit_arg1 = rem_s;
             cmd.unit_arg2 = rem_c;
-            for (size_t r = 0; r < 4; ++r) {
+            for (size_t r = 0; r < nchips; ++r) {
                 sess.write_l1(r, lead[r], DS_L1_STEP_MB_ADDR + 8u,
                               reinterpret_cast<const uint8_t *>(&cmd) + 8u, 56u);
                 sess.write_l1_u32(r, lead[r], DS_L1_STEP_MB_ADDR, step_seq);
             }
-            wait_done(sess, lead, step_seq, 30000);
+            wait_done(sess, lead, nchips, step_seq, sim_path ? 60000 : 30000);
 
             DsStepMailbox out_mb{};
             sess.read_l1(0, lead[0], DS_L1_STEP_MB_ADDR, reinterpret_cast<uint8_t *>(&out_mb), sizeof(out_mb));
@@ -372,8 +402,8 @@ int main(int argc, char **argv) {
             comp_ms = double(out_mb.compute_cycles) / kCycPerMs;
             eth_ms = double(out_mb.eth_cycles) / kCycPerMs;
 
-            // Verify all 4 chips agreed on the exact same 5 drafted tokens!
-            for (size_t r = 1; r < 4; ++r) {
+            // Verify all chips agreed on the exact same 5 drafted tokens!
+            for (size_t r = 1; r < nchips; ++r) {
                 DsStepMailbox r_mb{};
                 sess.read_l1(r, lead[r], DS_L1_STEP_MB_ADDR, reinterpret_cast<uint8_t *>(&r_mb), sizeof(r_mb));
                 for (uint32_t b = 0u; b < DS_DSPARK_BLOCK_SIZE; ++b) {
@@ -387,7 +417,7 @@ int main(int argc, char **argv) {
 
         ds::DsDsparkDraftOut dev_out{};
         double tot_ms = 0.0, comp_ms = 0.0, eth_ms = 0.0;
-        run_dspark(pos_base, last_tok, 0u, pos_base, dev_out, tot_ms, comp_ms, eth_ms);
+        run_dspark(pos_base, last_tok, 0u, sim_path ? 1u : pos_base, dev_out, tot_ms, comp_ms, eth_ms);
         std::printf("\n[ds-stage5-dspark] Cold step (incl. remember 17 rows): %.2f ms (comp=%.2f eth=%.2f)\n",
                     tot_ms, comp_ms, eth_ms);
         std::printf("  4-chip bare-metal tokens   : [%u, %u, %u, %u, %u]\n",
@@ -395,6 +425,11 @@ int main(int argc, char **argv) {
         std::printf("  4-chip bare-metal conf     : [%.4f, %.4f, %.4f, %.4f, %.4f]\n",
                     dev_out.confidences[0], dev_out.confidences[1], dev_out.confidences[2],
                     dev_out.confidences[3], dev_out.confidences[4]);
+
+        if (sim_path) {
+            std::printf("SIM MODE DS_OP_STEP_DSPARK COMPLETED WITHOUT STALL!\n");
+            return 0;
+        }
 
         // Warm steady-state benchmark (5 iterations, remember_count = 1 to simulate 1 newly accepted row)
         double warm_tot = 0.0, warm_comp = 0.0, warm_eth = 0.0;
@@ -418,12 +453,12 @@ int main(int argc, char **argv) {
         ++step_seq;
         DsStepMailbox stop_cmd{};
         stop_cmd.op = DS_OP_STOP;
-        for (size_t r = 0; r < 4; ++r) {
+        for (size_t r = 0; r < nchips; ++r) {
             sess.write_l1(r, lead[r], DS_L1_STEP_MB_ADDR + 8u,
                           reinterpret_cast<const uint8_t *>(&stop_cmd) + 8u, 56u);
             sess.write_l1_u32(r, lead[r], DS_L1_STEP_MB_ADDR, step_seq);
         }
-        wait_done(sess, lead, step_seq, 1000);
+        wait_done(sess, lead, nchips, step_seq, 1000);
         sess.stop_erisc1();
         sess.close();
 
