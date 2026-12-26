@@ -724,7 +724,7 @@ int main(int argc, char **argv) {
                 }
             }
             const auto t_pin0 = std::chrono::steady_clock::now();
-            if (!cpu_experts.pin_cold_experts_in_ram(cold_order, 9622u, 14u, &err)) {
+            if (!cpu_experts.pin_cold_experts_in_ram(cold_order, cold_order.size(), 14u, &err)) {
                 throw std::runtime_error("pin_cold_experts_in_ram failed: " + err);
             }
             st.release_page_cache();

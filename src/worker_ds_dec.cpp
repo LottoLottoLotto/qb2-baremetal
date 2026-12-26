@@ -896,10 +896,11 @@ static void run_mxfp4_expand_trisc1() {
         TTI_REPLAY(0u, 21u, 0u, 0u);
         TTI_REPLAY(0u, 21u, 0u, 0u);
         TTI_REPLAY(0u, 21u, 0u, 0u);
-        TTI_STALLWAIT(STALL_SYNC, WAIT_SFPU);
+        TTI_STALLWAIT(STALL_MATH | STALL_SYNC, WAIT_SFPU);
         tensix_instruction(TT_OP_SEMPOST(DS_SEM_FILLED));
         half ^= 1u;
     }
+    TTI_STALLWAIT(STALL_MATH, WAIT_SFPU);
     TTI_SETRWC(0u, 0u, 0u, 0u, 0u, 15u);
     TTI_SFPENCC(0u, 0u, 0u, 10u);
     wait_tensix(WAIT_FPU | WAIT_SFPU);
