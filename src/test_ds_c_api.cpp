@@ -104,21 +104,27 @@ void test_sim_lifecycle(const char *sim_path) {
     // Reset before prefill
     CHECK(ds_engine_reset(eng) == DS_OK);
 
-    // Batched prefill (4 tokens) + logits readback
-    const int32_t prompt[4] = {0, 128803, 3085, 344};
+    // Stage-8: Batched Prefill-32 (10 tokens => row_groups=2, flags=1u with LM head)
+    const int32_t prompt10[10] = {0, 128803, 3085, 344, 270, 6102, 12, 99, 405, 777};
+    st = ds_engine_prefill(eng, prompt10, 10u, nullptr, 0u);
+    CHECK(st == DS_OK);
+
+    // Reset + 11-token prefill with logits readback (10-token PF32 row_groups=2 + B=1 final token logits)
+    CHECK(ds_engine_reset(eng) == DS_OK);
+    const int32_t prompt11[11] = {0, 128803, 3085, 344, 270, 6102, 12, 99, 405, 777, 1024};
     std::vector<float> logits(64u, 0.0f);
-    st = ds_engine_prefill(eng, prompt, 4u, logits.data(), logits.size());
+    st = ds_engine_prefill(eng, prompt11, 11u, logits.data(), logits.size());
     CHECK(st == DS_OK);
     for (float v : logits) {
         CHECK(!std::isnan(v));
     }
 
     // Single B=1 decode step
-    st = ds_engine_decode_step(eng, 270, 4u, logits.data(), logits.size());
+    st = ds_engine_decode_step(eng, 270, 11u, logits.data(), logits.size());
     CHECK(st == DS_OK);
 
     // Speculative DSpark + multi-row verify step
-    st = ds_engine_spec_step(eng, 6102, 5u, 0.5f, out_toks, 6u, &n_acc);
+    st = ds_engine_spec_step(eng, 6102, 12u, 0.5f, out_toks, 6u, &n_acc);
     CHECK(st == DS_OK);
     CHECK(n_acc >= 1u && n_acc <= 6u);
 

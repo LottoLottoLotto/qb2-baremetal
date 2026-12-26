@@ -1,8 +1,9 @@
 // SPDX-FileCopyrightText: 2026 Tenstorrent USA, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-// Stage-6B: Servable C11 shared library implementation (`_out/libds_regen.so`) for the
-// bare-metal DeepSeek-V4.1-Flash 4-chip Blackhole + Zen-5 CPU-expert speculative engine.
+// Stage-8: Servable C11 shared library implementation (`_out/libds_regen.so`) for the
+// bare-metal DeepSeek-V4.1-Flash 4-chip Blackhole + Zen-5 CPU-expert speculative engine
+// with Stage-7B DS_OP_STEP_PREFILL_32 (m_rows=1..32, row_groups=1..4) batched prefill.
 
 #include "ds_c_api.h"
 
@@ -311,6 +312,215 @@ struct ds_engine {
         }
     }
 
+    void stage_engram_rows_pf32(const std::vector<uint32_t> &ids, size_t start_pos, uint32_t m_rows) {
+        if (!enable_engram || !engram_tables.loaded || !has_weights) return;
+        static constexpr uint32_t kEngramLayers[2] = {1u, 14u};
+        static constexpr uint32_t kEngramOffs[2] = {DS_PF32_ENGRAM_L1_OFF, DS_PF32_ENGRAM_L14_OFF};
+        const bool parallel = ds::ds_session_parallel_dram_safe(sess);
+
+        for (uint32_t r = 0u; r < m_rows; ++r) {
+            const uint32_t ch = r & 7u;
+            const uint32_t row_off = (r >> 3) * uint32_t(ds::DS_ENGRAM_ROW_WIDTH * sizeof(uint16_t));
+            for (int ei = 0; ei < 2; ++ei) {
+                uint64_t rows[24];
+                engram_tables.compute_rows(ids, start_pos + r, ei, rows);
+                const std::string p = "layers." + std::to_string(kEngramLayers[ei]) + ".engram.embed.";
+                const auto *w = st.find(p + "weight");
+                const auto *sc = st.find(p + "scale");
+                if (!w || !sc) {
+                    throw DsApiError(DS_ERR_FORMAT, "Missing engram embed tensors for " + p);
+                }
+                for (uint32_t k = 0u; k < 24u; ++k) {
+                    const uint8_t *wr = w->data + rows[k] * 256u;
+                    const uint8_t *sr = sc->data + rows[k] * 8u;
+                    uint16_t *dst = engram_row_bf16.data() + k * 256u;
+                    for (uint32_t b = 0u; b < 8u; ++b) {
+                        const uint8_t e8 = sr[b];
+                        const float sf = (e8 == 0u) ? 0.0f : ds_math::u2f(uint32_t(e8) << 23u);
+                        for (uint32_t j = 0u; j < 32u; ++j) {
+                            const float v = ds::DsSafetensors::fp8_e4m3_to_f32(wr[b * 32u + j]) * sf;
+                            dst[b * 32u + j] = ds_math::f32_to_bf16(v);
+                        }
+                    }
+                }
+                const uint32_t dram_addr = plan.scratch_dram_addr + kEngramOffs[ei] + row_off;
+                if (nchips == 4u) {
+                    ds::ds_chip_upload_pool().run_4chip(parallel, [&](uint32_t chip, uint8_t * /*staging*/) {
+                        sess.write_dram(chip, ch, dram_addr, engram_row_bf16.data(),
+                                        engram_row_bf16.size() * sizeof(uint16_t));
+                    });
+                } else {
+                    for (size_t chip = 0; chip < nchips; ++chip) {
+                        sess.write_dram(chip, ch, dram_addr, engram_row_bf16.data(),
+                                        engram_row_bf16.size() * sizeof(uint16_t));
+                    }
+                }
+            }
+        }
+    }
+
+    void service_router_handshakes_pf32(uint32_t m_rows, uint32_t num_layers) {
+        const int timeout_ms = sess.is_silicon() ? 15000 : 120000;
+        const bool parallel = ds::ds_session_parallel_dram_safe(sess);
+
+        for (uint32_t l = 0u; l < num_layers; ++l) {
+            ++rseq;
+            if (!wait_router_seq(sess, lead, nchips, rseq, timeout_ms)) {
+                throw DsApiError(DS_ERR_DEVICE, "Timeout waiting for pf32 router_seq at layer " + std::to_string(l));
+            }
+            DsPf32RouterOut rout{};
+            if (host_dma.ptr != nullptr) {
+                std::atomic_thread_fence(std::memory_order_acquire);
+                std::memcpy(&rout, static_cast<const uint8_t *>(host_dma.ptr) + DS_PF32_HOST_DMA_RTR_OFF,
+                            sizeof(rout));
+            } else {
+                sess.read_dram(0u, 0u, plan.scratch_dram_addr + DS_PF32_EXCHANGE_OFF, &rout, sizeof(rout));
+            }
+            const uint32_t n_uniq = rout.num_unique_experts;
+            if (n_uniq == 0u || n_uniq > DS_PF32_MAX_UNIQ) {
+                throw DsApiError(DS_ERR_DEVICE, "Invalid pf32 num_unique_experts=" + std::to_string(n_uniq));
+            }
+
+            DsPf32SlotsIn sin{};
+            ds::DsCpuExpertTask cold_tasks[DS_PF32_MAX_UNIQ]{};
+            uint32_t num_cold = 0u;
+
+            if (has_weights) {
+                const auto &slot_tbl = store.slot_table();
+                for (uint32_t u = 0u; u < n_uniq; ++u) {
+                    const uint16_t eid = rout.unique_experts[u];
+                    const uint32_t addr = (eid < ds::DS_NUM_ROUTED_EXPERTS) ? slot_tbl[l][eid] : 0u;
+                    sin.slot_addrs[u] = addr;
+                    if (addr == 0u && cpu_experts.is_ready()) {
+                        ds::DsCpuExpertTask &ct = cold_tasks[num_cold++];
+                        ct.expert_id = eid;
+                        for (uint32_t r = 0u; r < m_rows; ++r) {
+                            float w = 0.0f;
+                            for (uint32_t k = 0u; k < DS_TOP_K; ++k) {
+                                if (rout.router_picks[r][k] == eid) {
+                                    w = rout.router_weights[r][k];
+                                    break;
+                                }
+                            }
+                            ct.weights[r] = w;
+                        }
+                    }
+                }
+            } else {
+                const uint32_t pool_slots = (plan.expert_pool_num_slots > 0u) ? plan.expert_pool_num_slots : 1u;
+                for (uint32_t u = 0u; u < n_uniq; ++u) {
+                    sin.slot_addrs[u] = plan.expert_pool_dram_addr + (u % pool_slots) * plan.expert_slot_stride;
+                }
+            }
+
+            // Write DsPf32SlotsIn to ch0 DRAM on all chips + PCIe read fence before ringing slots_ready_seq
+            if (nchips == 4u) {
+                ds::ds_chip_upload_pool().run_4chip(parallel, [&](uint32_t chip, uint8_t * /*staging*/) {
+                    sess.write_dram(chip, 0u, plan.scratch_dram_addr + DS_PF32_SLOTS_IN_OFF, &sin, sizeof(sin));
+                    uint32_t fence_u32 = 0u;
+                    sess.read_dram(chip, 0u, plan.scratch_dram_addr + DS_PF32_SLOTS_IN_OFF, &fence_u32,
+                                   sizeof(fence_u32));
+                });
+            } else {
+                for (size_t chip = 0; chip < nchips; ++chip) {
+                    sess.write_dram(chip, 0u, plan.scratch_dram_addr + DS_PF32_SLOTS_IN_OFF, &sin, sizeof(sin));
+                    uint32_t fence_u32 = 0u;
+                    sess.read_dram(chip, 0u, plan.scratch_dram_addr + DS_PF32_SLOTS_IN_OFF, &fence_u32,
+                                   sizeof(fence_u32));
+                }
+            }
+
+            sess.write_l1_u32(0u, lead[0], DS_L1_STEP_MB_ADDR + uint32_t(offsetof(DsStepMailbox, cpu_miss_active)),
+                              (num_cold > 0u) ? 1u : 0u);
+            if (num_cold == 0u) {
+                sess.write_l1_u32(0u, lead[0], DS_L1_STEP_MB_ADDR + uint32_t(offsetof(DsStepMailbox, cpu_miss_seq)),
+                                  rseq);
+            }
+            for (size_t chp = 0; chp < nchips; ++chp) {
+                sess.write_l1_u32(chp, lead[chp],
+                                  DS_L1_STEP_MB_ADDR + uint32_t(offsetof(DsStepMailbox, slots_ready_seq)), rseq);
+            }
+
+            if (num_cold > 0u) {
+                if (host_dma.ptr != nullptr) {
+                    std::atomic_thread_fence(std::memory_order_acquire);
+                    std::memcpy(h_norm_cpu.data(), host_dma.ptr, size_t(m_rows) * DS_DIM * sizeof(uint16_t));
+                } else {
+                    for (uint32_t r = 0u; r < m_rows; ++r) {
+                        sess.read_dram(0u, r & 7u,
+                                       plan.scratch_dram_addr + DS_PF32_HNORM_OFF + (r >> 3) * (DS_DIM * 2u),
+                                       h_norm_cpu.data() + size_t(r) * DS_DIM, DS_DIM * sizeof(uint16_t));
+                    }
+                }
+                cpu_experts.compute_layer(l, h_norm_cpu.data(), m_rows, cold_tasks, num_cold, cpu_out_f32.data());
+                const uint32_t out_bytes = m_rows * DS_DIM * uint32_t(sizeof(float));
+                sess.write_dram(0u, 0u, plan.scratch_dram_addr + DS_PF32_CPU_MISS_OUT_OFF, cpu_out_f32.data(),
+                                out_bytes);
+                uint32_t dram_fence = 0u;
+                sess.read_dram(0u, 0u, plan.scratch_dram_addr + DS_PF32_CPU_MISS_OUT_OFF, &dram_fence,
+                               sizeof(dram_fence));
+                sess.write_l1_u32(0u, lead[0], DS_L1_STEP_MB_ADDR + uint32_t(offsetof(DsStepMailbox, cpu_miss_seq)),
+                                  rseq);
+            }
+        }
+    }
+
+    uint32_t run_prefill_32_chunk(const std::vector<uint32_t> &all_ids, uint32_t pos_base, uint32_t m_rows,
+                                  bool do_lm) {
+        stage_engram_rows_pf32(all_ids, pos_base, m_rows);
+        const bool parallel = ds::ds_session_parallel_dram_safe(sess);
+        std::vector<uint16_t> zero_embed;
+        if (embed_bf16 == nullptr) {
+            zero_embed.assign(DS_DIM, 0u);
+        }
+        for (uint32_t r = 0u; r < m_rows; ++r) {
+            const uint32_t tok = all_ids[pos_base + r];
+            const uint16_t *emb_row =
+                (embed_bf16 != nullptr) ? (embed_bf16 + size_t(tok) * DS_DIM) : zero_embed.data();
+            const uint32_t ch = r & 7u;
+            const uint32_t addr = plan.scratch_dram_addr + DS_PF32_EMBED_IN_OFF + (r >> 3) * (DS_DIM * 2u);
+            if (nchips == 4u) {
+                ds::ds_chip_upload_pool().run_4chip(parallel, [&](uint32_t chip, uint8_t * /*staging*/) {
+                    sess.write_dram(chip, ch, addr, emb_row, DS_DIM * sizeof(uint16_t));
+                });
+            } else {
+                for (size_t chip = 0; chip < nchips; ++chip) {
+                    sess.write_dram(chip, ch, addr, emb_row, DS_DIM * sizeof(uint16_t));
+                }
+            }
+        }
+        if (nchips == 4u) {
+            ds::ds_chip_upload_pool().run_4chip(parallel, [&](uint32_t chip, uint8_t * /*staging*/) {
+                uint32_t fence_u32 = 0u;
+                sess.read_dram(chip, 0u, plan.scratch_dram_addr + DS_PF32_EMBED_IN_OFF, &fence_u32, sizeof(fence_u32));
+            });
+        } else {
+            for (size_t chip = 0; chip < nchips; ++chip) {
+                uint32_t fence_u32 = 0u;
+                sess.read_dram(chip, 0u, plan.scratch_dram_addr + DS_PF32_EMBED_IN_OFF, &fence_u32, sizeof(fence_u32));
+            }
+        }
+        ++step_seq;
+        DsStepMailbox cmd{};
+        cmd.op = DS_OP_STEP_PREFILL_32;
+        cmd.m_rows = m_rows;
+        cmd.start_pos = pos_base;
+        cmd.max_layers = active_layers;
+        cmd.flags = do_lm ? 1u : 0u;
+        for (size_t chp = 0; chp < nchips; ++chp) {
+            sess.write_l1(chp, lead[chp], DS_L1_STEP_MB_ADDR + 8u, reinterpret_cast<const uint8_t *>(&cmd) + 8u, 56u);
+            sess.write_l1_u32(chp, lead[chp], DS_L1_STEP_MB_ADDR, step_seq);
+        }
+        service_router_handshakes_pf32(m_rows, active_layers);
+        if (!wait_done(sess, lead, nchips, step_seq, sess.is_silicon() ? 60000 : 120000)) {
+            throw DsApiError(DS_ERR_DEVICE, "Timeout waiting for DS_OP_STEP_PREFILL_32");
+        }
+        if (!do_lm) return 0u;
+        DsStepMailbox out_mb{};
+        sess.read_l1(0u, lead[0], DS_L1_STEP_MB_ADDR, &out_mb, sizeof(out_mb));
+        return out_mb.argmax_token_id;
+    }
+
     void service_router_handshakes(uint32_t m_rows, uint32_t num_layers) {
         constexpr uint32_t kRtrOff = uint32_t(offsetof(DsStepMailbox, router_seq));
         constexpr uint32_t kRtrEnd = uint32_t(offsetof(DsStepMailbox, _pad_rtr));
@@ -572,8 +782,8 @@ ds_status_t ds_engine_create(const ds_engine_config_t *cfg, ds_engine_t **out_en
         eng->enable_dspark = (cfg->enable_dspark != 0u);
         eng->x_in_b1.resize(4u * DS_DIM, 0u);
         eng->x_in_multi.resize(DS_MAX_ROWS * DS_DIM, 0u);
-        eng->h_norm_cpu.resize(DS_MAX_ROWS * DS_DIM, 0u);
-        eng->cpu_out_f32.resize(DS_MAX_ROWS * DS_DIM, 0.0f);
+        eng->h_norm_cpu.resize(DS_PF32_MAX_ROWS * DS_DIM, 0u);
+        eng->cpu_out_f32.resize(DS_PF32_MAX_ROWS * DS_DIM, 0.0f);
         eng->engram_row_bf16.resize(ds::DS_ENGRAM_ROW_WIDTH, 0u);
 
         std::string err;
@@ -596,7 +806,7 @@ ds_status_t ds_engine_create(const ds_engine_config_t *cfg, ds_engine_t **out_en
             eng->sess.apply_dvfs(1350u, true);
         }
 
-        eng->host_dma = eng->sess.alloc_host_dma_buf(0u, 262144u);
+        eng->host_dma = eng->sess.alloc_host_dma_buf(0u, 524288u);
 
         std::vector<std::vector<uint32_t>> core_coords(nchips);
         std::vector<std::vector<uint8_t>> per_chip_cfgs(nchips);
@@ -833,19 +1043,9 @@ ds_status_t ds_engine_prefill(ds_engine_t *engine, const int32_t *token_ids, siz
         size_t pos = 0u;
         while (pos < batch_end) {
             const uint32_t rem = uint32_t(batch_end - pos);
-            const uint32_t chunk_m = (rem >= 6u) ? 6u : rem;
+            const uint32_t chunk_m = (rem >= DS_PF32_MAX_ROWS) ? DS_PF32_MAX_ROWS : rem;
             const bool is_last = (!want_logits && (pos + chunk_m == num_tokens));
-            if (chunk_m >= 2u) {
-                std::array<uint32_t, 6> batch{};
-                for (uint32_t r = 0u; r < chunk_m; ++r) {
-                    batch[r] = engine->history_tokens[pos + r];
-                }
-                std::array<uint32_t, 6> verified{};
-                engine->run_verify_multi(engine->history_tokens, uint32_t(pos), batch, chunk_m, is_last, verified);
-            } else {
-                engine->run_b1_step(engine->history_tokens, uint32_t(pos), engine->history_tokens[pos], is_last,
-                                    nullptr, 0u);
-            }
+            engine->run_prefill_32_chunk(engine->history_tokens, uint32_t(pos), chunk_m, is_last);
             pos += chunk_m;
 
             // 300W TDP live_aiclk_mhz pacing between prefill chunks
