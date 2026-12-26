@@ -1138,9 +1138,12 @@ int main(int argc, char **argv) {
                     }
                 }
 
-                // Write DsPf32SlotsIn to ch0 DRAM on all 4 chips and unblock immediately!
+                // Write DsPf32SlotsIn to ch0 DRAM on all 4 chips + PCIe read fence before ringing slots_ready_seq!
                 ds::ds_chip_upload_pool().run_4chip(parallel, [&](uint32_t chip, uint8_t * /*staging*/) {
                     sess.write_dram(chip, 0u, plan.scratch_dram_addr + DS_PF32_SLOTS_IN_OFF, &sin, sizeof(sin));
+                    uint32_t fence_u32 = 0u;
+                    sess.read_dram(chip, 0u, plan.scratch_dram_addr + DS_PF32_SLOTS_IN_OFF, &fence_u32,
+                                   sizeof(fence_u32));
                 });
                 sess.write_l1_u32(0u, lead[0], DS_L1_STEP_MB_ADDR + uint32_t(offsetof(DsStepMailbox, cpu_miss_active)),
                                   (num_cold > 0u) ? 1u : 0u);
@@ -1200,6 +1203,10 @@ int main(int argc, char **argv) {
                     sess.write_dram(chip, ch, addr, emb_row, DS_DIM * sizeof(uint16_t));
                 });
             }
+            ds::ds_chip_upload_pool().run_4chip(parallel, [&](uint32_t chip, uint8_t * /*staging*/) {
+                uint32_t fence_u32 = 0u;
+                sess.read_dram(chip, 0u, plan.scratch_dram_addr + DS_PF32_EMBED_IN_OFF, &fence_u32, sizeof(fence_u32));
+            });
             ++step_seq;
             DsStepMailbox cmd{};
             cmd.op = DS_OP_STEP_PREFILL_32;
