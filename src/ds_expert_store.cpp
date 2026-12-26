@@ -166,12 +166,16 @@ const DsMxfp4PackLayout &mxfp4_pack_layout() {
 } // namespace
 
 bool ds_pack_expert_from_safetensors(const DsSafetensors &sf, uint16_t layer, uint16_t expert,
-                                     uint8_t *chip_dsts[DS_NUM_CHIPS], std::string *err) {
-    if (layer >= DS_NUM_LAYERS || expert >= DS_NUM_ROUTED_EXPERTS || chip_dsts == nullptr) {
+                                     uint8_t *chip_dsts[DS_NUM_CHIPS], std::string *err, const char *stack) {
+    const bool is_mtp = (stack != nullptr && std::strcmp(stack, "mtp") == 0);
+    const uint32_t max_layers = is_mtp ? DS_MTP_LAYERS : DS_NUM_LAYERS;
+    const uint32_t max_experts = is_mtp ? DS_DSPARK_ROUTED_EXPERTS : DS_NUM_ROUTED_EXPERTS;
+    if (stack == nullptr || layer >= max_layers || expert >= max_experts || chip_dsts == nullptr) {
         if (err) *err = "ds_pack_expert_from_safetensors: invalid arguments";
         return false;
     }
-    const std::string base = "layers." + std::to_string(layer) + ".ffn.experts." + std::to_string(expert) + ".";
+    const std::string base =
+        std::string(stack) + "." + std::to_string(layer) + ".ffn.experts." + std::to_string(expert) + ".";
     const DsTensorView *w1 = sf.find(base + "w1.weight");
     const DsTensorView *s1 = sf.find(base + "w1.scale");
     const DsTensorView *w2 = sf.find(base + "w2.weight");

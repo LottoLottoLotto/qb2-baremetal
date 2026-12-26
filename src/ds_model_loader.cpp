@@ -44,6 +44,13 @@ inline uint32_t bfp8_strip_ch_bytes(uint32_t rows, uint32_t cols) noexcept {
     return align_up_u32(max_per_ch * strip_b, kDramAlign);
 }
 
+inline uint32_t bfp4_strip_ch_bytes(uint32_t rows, uint32_t cols) noexcept {
+    const uint32_t n_strips = rows / kFaceDim;
+    const uint32_t max_per_ch = (n_strips + DS_DRAM_CHANNELS - 1u) / DS_DRAM_CHANNELS;
+    const uint32_t strip_b = (cols / kFaceDim) * 144u;
+    return align_up_u32(max_per_ch * strip_b, kDramAlign);
+}
+
 inline uint64_t fp8_matrix_chip_bytes(uint32_t rows, uint32_t cols) noexcept {
     const uint64_t w_bytes = uint64_t(rows) * uint64_t(cols);
     const uint64_t s_bytes = uint64_t(rows / 32u) * uint64_t(cols / 32u);
@@ -105,6 +112,10 @@ void DsDramPlan::apply_to_config(DsDecodeConfig &cfg) const noexcept {
     cfg.embed_in_dram_addr = embed_in_dram_addr;
     cfg.logits_out_dram_addr = logits_out_dram_addr;
     cfg.scratch_dram_addr = scratch_dram_addr;
+    cfg.dspark_main_proj_dram_addr = dspark_main_proj_dram_addr;
+    cfg.dspark_markov_dram_addr = dspark_markov_dram_addr;
+    cfg.dspark_expert_pool_dram_addr = dspark_expert_pool_dram_addr;
+    cfg.dspark_hidden_ring_dram_addr = dspark_hidden_ring_dram_addr;
 }
 
 bool DsDramPlan::verify(std::string *err) const {
@@ -309,22 +320,24 @@ DsDramPlan compute_dram_plan(const DsDramPlanConfig &cfg) {
     }
 
     if (cfg.include_dspark) {
-        // mtp.0.main_proj ([5120, 15360] FP8) + main_norm.
-        plan.dspark_main_proj_dram_addr = alloc("dspark_main_proj",
-                                                striped_ch_bytes(fp8_matrix_chip_bytes(DS_WIDTH, 3u * DS_WIDTH) +
-                                                                 DS_WIDTH * sizeof(float)),
-                                                plan.dspark_chip_bytes);
-        // mtp.2.markov_head (embed + head: 2 * [32320, 256] BF16) + confidence_head + norm.
-        const uint64_t markov_bytes = 2u * uint64_t(DS_VOCAB_CHIP) * DS_DSPARK_MARKOV_RANK * sizeof(uint16_t) +
-                                      uint64_t(DS_WIDTH + DS_DSPARK_MARKOV_RANK) * sizeof(uint16_t) +
-                                      DS_WIDTH * sizeof(float);
-        plan.dspark_markov_dram_addr = alloc("dspark_markov", striped_ch_bytes(markov_bytes),
+        // mtp.0.main_proj (3 x [5120, 5120] BFP8_STRIP) + main_norm (FP32[5120] on ch0).
+        const uint32_t main_proj_ch =
+            3u * bfp8_strip_ch_bytes(DS_WIDTH, DS_WIDTH) + align_up_u32(DS_WIDTH * sizeof(float), kDramAlign);
+        plan.dspark_main_proj_dram_addr = alloc("dspark_main_proj", main_proj_ch, plan.dspark_chip_bytes);
+        // mtp.2.markov_head (head [32320, 256] BFP8_STRIP + embed [129280, 256] BF16 row-striped)
+        // + ch0 meta (mtp.2.norm FP32[5120] + confidence_head FP32[5376] + embed[NOISE] BF16[5120]).
+        const uint32_t markov_meta_ch =
+            align_up_u32((DS_WIDTH + DS_WIDTH + DS_DSPARK_MARKOV_RANK) * sizeof(float) + DS_WIDTH * sizeof(uint16_t),
+                         kDramAlign);
+        const uint32_t markov_ch = DS_DSPARK_MARKOV_HEAD_CH + DS_DSPARK_MARKOV_EMBED_CH + markov_meta_ch;
+        plan.dspark_markov_dram_addr = alloc("dspark_markov", markov_ch, plan.dspark_chip_bytes);
+        // Draft LM head: [32320, 5120] along-K MSE-optimal BFP4_STRIP (46,080 B/strip, 253 strips/ch = 93.27 MB/chip).
+        plan.draft_lm_head_dram_addr = alloc("draft_lm_head", bfp4_strip_ch_bytes(DS_VOCAB_CHIP, DS_WIDTH),
                                              plan.dspark_chip_bytes);
-        // Draft LM head: [32320, 5120] BFP4 (576 B per 32x32 tile = DS_BFP4_STAGE_TILE_BYTES).
-        const uint64_t draft_head_bytes = uint64_t(DS_VOCAB_CHIP / kTileDim) *
-                                          uint64_t(DS_WIDTH / kTileDim) * DS_BFP4_STAGE_TILE_BYTES;
-        plan.draft_lm_head_dram_addr = alloc("draft_lm_head", striped_ch_bytes(draft_head_bytes),
-                                             plan.dspark_chip_bytes);
+        // 160-row hidden ring for main-model layers 37, 38, 39 (slot s -> ch s&7, [3, 5120] BF16 = 30,720 B/slot).
+        const uint32_t hidden_ring_ch = align_up_u32((DS_SWA_RING / DS_DRAM_CHANNELS) * 3u * DS_WIDTH * sizeof(uint16_t),
+                                                     kDramAlign);
+        plan.dspark_hidden_ring_dram_addr = alloc("dspark_hidden_ring", hidden_ring_ch, plan.dspark_chip_bytes);
         // All 384 DSpark MXFP4 experts permanently resident (3 * 128 slots).
         const uint32_t dspark_exp_slots = DS_DSPARK_LAYERS * DS_DSPARK_EXPERTS;
         plan.dspark_expert_pool_dram_addr = alloc("dspark_mxfp4_experts_384",

@@ -32,8 +32,10 @@ void ds_ttmx_pack(const uint64_t *weights, const uint8_t *scales, const int32_t 
 
 // Packs one routed MXFP4 expert directly from checkpoint safetensors into 4 chip shards
 // (540 * 8,704 B each), bit-exact with experts.bin / store.py::Packer.pack.
+// `stack` is "layers" (main model: 40 layers x 384 experts) or "mtp" (DSpark: 3 layers x 128 experts).
 bool ds_pack_expert_from_safetensors(const DsSafetensors &sf, uint16_t layer, uint16_t expert,
-                                     uint8_t *chip_dsts[DS_NUM_CHIPS], std::string *err = nullptr);
+                                     uint8_t *chip_dsts[DS_NUM_CHIPS], std::string *err = nullptr,
+                                     const char *stack = "layers");
 
 // 2 MiB hugepage-aligned anonymous host memory (MAP_PRIVATE | MAP_ANONYMOUS, MADV_HUGEPAGE, MADV_DONTFORK).
 // Never backed by a file (avoids kernel 7.0 KMD pin hang on file-backed pages).

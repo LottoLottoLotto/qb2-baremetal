@@ -43,6 +43,13 @@
 #define DS_DSPARK_EXPERTS 128u        // routed experts per DSpark layer (3 * 128 = 384 total)
 #define DS_TOP_K 6u                   // active routed experts per token
 #define DS_DSPARK_TOP_K 3u            // active routed experts per DSpark token
+#define DS_DSPARK_BLOCK_SIZE 5u       // 5 drafted tokens per DSpark step
+#define DS_DSPARK_MARKOV_RANK 256u    // Markov head rank
+#define DS_DSPARK_EXPERT_STRIDE 593920u // per-channel byte stride of one MXFP4 expert slot
+#define DS_DSPARK_MAIN_PROJ_PART_CH (40u * (DS_DIM / 16u) * 272u) // 3,481,600 B/ch per [5120, 5120] slice
+#define DS_DSPARK_MARKOV_HEAD_CH (253u * (DS_DSPARK_MARKOV_RANK / 16u) * 272u) // 1,101,056 B/ch
+#define DS_DSPARK_MARKOV_EMBED_CH ((DS_VOCAB / 8u) * DS_DSPARK_MARKOV_RANK * 2u) // 8,273,920 B/ch
+#define DS_DSPARK_META_OFF (DS_DSPARK_MARKOV_HEAD_CH + DS_DSPARK_MARKOV_EMBED_CH) // 9,374,976 B on ch0
 #define DS_MOE_HIDDEN 2304u           // total SwiGLU intermediate dim
 #define DS_MOE_HIDDEN_CHIP 576u       // 2304 / 4 chips (18 tiles of 32 per chip)
 #define DS_MOE_HIDDEN_TILES_CHIP 18u
@@ -211,6 +218,10 @@ struct alignas(16) DsDecodeConfig {
     uint32_t embed_in_dram_addr;      // [DS_MAX_ROWS, 5120] BF16 host-staged token embeddings
     uint32_t logits_out_dram_addr;    // [DS_MAX_ROWS, 32320] FP32 per-chip logits (8-ch striped)
     uint32_t scratch_dram_addr;       // 8-ch striped general decode scratch
+    uint32_t dspark_main_proj_dram_addr;    // 3x[5120,5120] BFP8_STRIP + main_norm FP32[5120]
+    uint32_t dspark_markov_dram_addr;       // markov head + embed + mtp.2.norm + conf + noise
+    uint32_t dspark_expert_pool_dram_addr;  // 384 resident DSpark MXFP4 expert slots
+    uint32_t dspark_hidden_ring_dram_addr;  // 160-slot ring of [3, 5120] BF16 hidden states (L37..39)
 
     uint32_t grid_row;
     uint32_t grid_col;
@@ -324,7 +335,9 @@ struct alignas(64) DsStepMailbox {
     uint32_t compute_cycles;           // cycles spent in HC4/RMSNorm/MXFP4 compute
     uint32_t argmax_token_id;          // per-chip global token ID of max logit (when flags & 1)
     float argmax_logit;                // per-chip max logit value (when flags & 1)
-    uint32_t _pad_tail[2];
+    uint32_t draft_tokens[DS_DSPARK_BLOCK_SIZE];     // DSpark 5 drafted token IDs (DS_OP_STEP_DSPARK)
+    float draft_confidences[DS_DSPARK_BLOCK_SIZE];   // DSpark 5 confidences (DS_OP_STEP_DSPARK)
+    uint32_t _pad_tail[4];
 };
 static_assert(sizeof(DsStepMailbox) <= 2048u, "DsStepMailbox exceeds 2 KiB L1 slot");
 
@@ -400,9 +413,11 @@ struct alignas(64) DsBfp8MvmulDesc {
     uint32_t w_ring_stride;   // byte stride between strips in w_ring_base
     uint32_t w_ring_mask;     // (w_slots - 1) when streaming, ignored when preloaded_w == 1
     uint32_t out_ring_base;   // L1 base of FP32 output ring (DS_L1_OUT_RING_ADDR)
-    uint32_t out_ring_stride; // 4096 when streaming, 64 when preloaded_w == 1
+    uint32_t out_ring_stride; // 4096 when streaming, 64 when preloaded_w == 1 (B=1) or 512 (B<=8)
     uint32_t preloaded_w;     // 1 = all strips already in L1, 0 = BRISC streams from DRAM via w_ready/w_free
-    uint32_t _pad[6];
+    uint32_t m_rows;          // 0 or 1 = B1 single row; 2..8 = B8 (8-row group padded)
+    uint32_t wfmt;            // 0 = BFP8 (272 B/tile, 2-phase HiFi); 1 = BFP4 (144 B/tile, 1-phase LoFi)
+    uint32_t _pad[4];
 };
 static_assert(sizeof(DsBfp8MvmulDesc) <= 256u, "DsBfp8MvmulDesc exceeds 256 B");
 

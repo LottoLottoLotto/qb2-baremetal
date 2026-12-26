@@ -361,7 +361,8 @@ def rules(ctx):
              '-Wl,--no-warn-rwx-segments', '-o', f'_out/{w_name}.elf',
              'src/worker_5r_entry.S', 'src/worker_ds_dec.cpp'],
         )
-    for ds_file in ('ds_safetensors.cpp', 'ds_expert_store.cpp', 'ds_model_loader.cpp', 'test_ds_store.cpp'):
+    for ds_file in ('ds_safetensors.cpp', 'ds_expert_store.cpp', 'ds_model_loader.cpp', 'ds_dspark.cpp',
+                    'test_ds_store.cpp'):
         ds_obj = f'_out/{ds_file.replace(".cpp", ".o")}'
         ctx.rule(ds_obj, f'src/{ds_file}',
                  cmd=['g++', *compile_opts, '-MMD', '-c', f'src/{ds_file}', '-o', ds_obj],
@@ -378,6 +379,9 @@ def rules(ctx):
     ctx.rule('_out/test_ds_stage3_full40.o', ['src/test_ds_stage3_full40.cpp', *ds_fw_incs],
              cmd=['g++', *compile_opts, '-MMD', '-c', 'src/test_ds_stage3_full40.cpp', '-o', '_out/test_ds_stage3_full40.o'],
              depfile='_out/test_ds_stage3_full40.d')
+    ctx.rule('_out/test_ds_stage5_dspark.o', ['src/test_ds_stage5_dspark.cpp', *ds_fw_incs],
+             cmd=['g++', *compile_opts, '-MMD', '-c', 'src/test_ds_stage5_dspark.cpp', '-o', '_out/test_ds_stage5_dspark.o'],
+             depfile='_out/test_ds_stage5_dspark.d')
     ds_store_test_objs = ['_out/test_ds_store.o', '_out/ds_safetensors.o', '_out/ds_expert_store.o', '_out/yyjson.o']
     ctx.rule('_out/test-ds-store', ds_store_test_objs,
              cmd=['g++', *compile_opts, *ds_store_test_objs, '-o', '_out/test-ds-store', '-lpthread'])
@@ -403,4 +407,10 @@ def rules(ctx):
                        '_out/yyjson.o', '_out/json.o']
     ctx.rule('_out/test-ds-stage3-full40', ds_stage3b_objs,
              cmd=['g++', *compile_opts, *ds_stage3b_objs, '-o', '_out/test-ds-stage3-full40', '-ldl', '-lpthread'])
+    ds_stage5_objs = ['_out/test_ds_stage5_dspark.o', '_out/tt_backend.o', '_out/tensor.o', '_out/requant.o',
+                      '_out/unicode.o', '_out/tt_matvec_v3.o', '_out/tt_matvec_v4.o',
+                      '_out/ds_safetensors.o', '_out/ds_expert_store.o', '_out/ds_model_loader.o',
+                      '_out/ds_dspark.o', '_out/yyjson.o', '_out/json.o']
+    ctx.rule('_out/test-ds-stage5-dspark', ds_stage5_objs,
+             cmd=['g++', *compile_opts, *ds_stage5_objs, '-o', '_out/test-ds-stage5-dspark', '-ldl', '-lpthread'])
     # --- /DEEPSEEK_V41_STORE ---

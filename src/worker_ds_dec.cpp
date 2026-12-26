@@ -443,12 +443,14 @@ static void run_bfp8_mvmul_trisc0() {
     const uint32_t w_stride = d.w_ring_stride;
     const uint32_t w_mask = d.w_ring_mask;
     const bool preloaded = (d.preloaded_w != 0u);
+    const bool row1 = (d.m_rows <= 1u);
+    const uint32_t tile_bytes = (d.wfmt == 1u) ? 144u : 272u;
 
     TTI_SETC16(5u, 4u);
     TTI_SETADCXY(3u, 0u, 0u, 0u, 0u, 15u);
     TTI_SETADCZW(3u, 0u, 0u, 0u, 0u, 15u);
     TTI_SETADCXX(1u, 1023u, 0u);
-    TTI_SETADCXX(2u, 63u, 0u);
+    tensix_instruction(TT_OP_SETADCXX(2u, row1 ? 63u : 511u, 0u));
     TTI_ZEROSRC(0u, 0u, 1u, 3u);
     tensix_instruction(TT_OP_SEMINIT(15u, 2u, DS_SEM_EMPTY));
     tensix_instruction(TT_OP_SEMINIT(15u, 0u, DS_SEM_FILLED));
@@ -477,7 +479,7 @@ static void run_bfp8_mvmul_trisc0() {
             tensix_instruction(TT_OP_STALLWAIT(1u | STALL_CFG | STALL_THCON, WAIT_UNPACK0 | WAIT_UNPACK1));
             set_dma_reg((ct << 16) | 16u);
             tensix_instruction(TT_OP_WRCFG(0u, 0u, 65u));
-            set_base_pipelined(L1Base::Unpack0, w_addr + first_t * 272u);
+            set_base_pipelined(L1Base::Unpack0, w_addr + first_t * tile_bytes);
             TTI_NOP;
             TTI_NOP;
             TTI_NOP;
@@ -672,17 +674,23 @@ static void run_bfp8_mvmul_trisc1() {
     const volatile DsBfp8MvmulDesc &d = mm_desc();
     const uint32_t total = d.num_strips;
     const uint32_t quads = d.k_tiles >> 2;
+    const bool row1 = (d.m_rows <= 1u);
+    const bool lofi = (d.wfmt == 1u);
+    const uint32_t bc = row1 ? 1u : 0u;
+    const uint32_t n_ph = lofi ? 1u : 2u;
+    const uint32_t rep_len = n_ph * 4u;
+    const uint32_t lim = row1 ? 4u : 8u;
 
     TTI_SETRWC(0u, 0u, 0u, 0u, 0u, 15u);
     for (uint32_t h = 0u; h < 2u; ++h) {
         const uint32_t db = h ? 64u : 0u;
-        tensix_instruction(TT_OP_REPLAY(h ? 8u : 0u, 8u, 0u, 1u));
-        for (uint32_t p = 0u; p < 2u; ++p) {
-            const bool last = (p == 1u);
-            tensix_instruction(TT_OP_MVMUL(0u, 1u, 2u, db + 0u));
-            tensix_instruction(TT_OP_MVMUL(0u, 1u, 2u, db + 8u));
-            tensix_instruction(TT_OP_MVMUL(0u, 1u, 2u, db + 0u));
-            tensix_instruction(TT_OP_MVMUL(last ? 3u : 0u, 1u, last ? 7u : 4u, db + 8u));
+        tensix_instruction(TT_OP_REPLAY(h ? 8u : 0u, rep_len, 0u, 1u));
+        for (uint32_t p = 0u; p < n_ph; ++p) {
+            const bool last = (p + 1u == n_ph);
+            tensix_instruction(TT_OP_MVMUL(0u, bc, 2u, db + 0u));
+            tensix_instruction(TT_OP_MVMUL(0u, bc, 2u, db + 8u));
+            tensix_instruction(TT_OP_MVMUL(0u, bc, 2u, db + 0u));
+            tensix_instruction(TT_OP_MVMUL(last ? 3u : 0u, bc, last ? 7u : 4u, db + 8u));
         }
     }
     TTI_SFPENCC(0u, 0u, 0u, 10u);
@@ -691,7 +699,7 @@ static void run_bfp8_mvmul_trisc1() {
     while (m.sem_init_done != m.go) {
         FENCE();
     }
-    tensix_instruction(TT_OP_SETC16(14u, 0x0110u));
+    tensix_instruction(TT_OP_SETC16(14u, row1 ? 0x0110u : 0x0810u));
 
     uint32_t half = 0u;
     for (uint32_t pass = 0u; pass < total; ++pass) {
@@ -703,10 +711,10 @@ static void run_bfp8_mvmul_trisc1() {
         tensix_instruction(TT_OP_ZEROACC(1u, 1u, 0u, 0u, zb));
         tensix_instruction(TT_OP_ZEROACC(1u, 1u, 0u, 0u, zb + 1u));
         for (uint32_t q = 0u; q < quads; ++q) {
-            tensix_instruction(TT_OP_REPLAY(rep_slot, 8u, 0u, 0u));
+            tensix_instruction(TT_OP_REPLAY(rep_slot, rep_len, 0u, 0u));
         }
         TTI_STALLWAIT(STALL_SFPU, WAIT_FPU);
-        for (uint32_t eo = 0u; eo < 4u; eo += 2u) {
+        for (uint32_t eo = 0u; eo < lim; eo += 2u) {
             tensix_instruction(TT_OP_SFPLOAD(0u, 3u, 0u, db + eo));
             tensix_instruction(TT_OP_SFPLOAD(2u, 3u, 0u, db + 8u + eo));
             TTI_SFPADD(10u, 0u, 2u, 0u, 0u);
@@ -825,6 +833,7 @@ static void run_bfp8_mvmul_trisc2() {
     const uint32_t out_base_all = d.out_ring_base;
     const uint32_t out_stride = d.out_ring_stride;
     const bool preloaded = (d.preloaded_w != 0u);
+    const bool row1 = (d.m_rows <= 1u);
 
     while (m.sem_init_done != m.go) {
         FENCE();
@@ -847,7 +856,12 @@ static void run_bfp8_mvmul_trisc2() {
         TTI_NOP;
         TTI_NOP;
         TTI_NOP;
-        TTI_PACR(0u, 0u, 0u, 0u, 0u, 0u, 1u, 0u, 0u, 0u, 0u, 1u);
+        if (row1) {
+            TTI_PACR(0u, 0u, 0u, 0u, 0u, 0u, 1u, 0u, 0u, 0u, 0u, 1u);
+        } else {
+            TTI_PACR(0u, 0u, 0u, 1u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u);
+            TTI_PACR(0u, 0u, 0u, 2u, 0u, 0u, 0xFu, 0u, 0u, 0u, 0u, 1u);
+        }
         wait_tensix(WAIT_PACK);
         tensix_instruction(TT_OP_SEMPOST(DS_SEM_EMPTY));
         half ^= 1u;

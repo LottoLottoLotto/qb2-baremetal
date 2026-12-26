@@ -61,6 +61,7 @@ struct DsDramPlan {
     uint32_t dspark_main_proj_dram_addr = 0u;
     uint32_t dspark_markov_dram_addr = 0u;
     uint32_t dspark_expert_pool_dram_addr = 0u;
+    uint32_t dspark_hidden_ring_dram_addr = 0u;
 
     // Exact per-chip byte accounting (sum across all 8 GDDR6 channels):
     uint64_t main_static_chip_bytes = 0u;

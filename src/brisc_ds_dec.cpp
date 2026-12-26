@@ -713,11 +713,12 @@ static inline void noc_drain_all() {
 //   Weight matrix W[N_chip, K] is packed in 16-row BFP8_STRIPs (128-tile chunked),
 //   striped across GDDR6 channels 0..7 (strip s -> ch = s & 7, offset = (s >> 3) * strip_b).
 // ============================================================================
-[[gnu::noinline, gnu::optimize("Os")]] static void setup_bfp8_mvmul_cfg() {
-    if (g_tensix_mode == 1u) {
+[[gnu::noinline, gnu::optimize("Os")]] static void setup_mvmul_cfg(uint32_t wfmt, uint32_t m_rows) {
+    const uint32_t mode = 10u + (wfmt << 1) + ((m_rows <= 1u) ? 0u : 1u);
+    if (g_tensix_mode == mode) {
         return;
     }
-    const uint32_t wdf = uint32_t(DataFormat::BFP8);
+    const uint32_t wdf = (wfmt == 1u) ? uint32_t(DataFormat::BFP4) : uint32_t(DataFormat::BFP8);
     const uint32_t bf16 = uint32_t(DataFormat::BF16);
     const uint32_t fp32 = uint32_t(DataFormat::FP32);
     ten_cfg(1u, (wdf << 17) | (bf16 << 21) | (fp32 << 25) | (1u << 29));
@@ -727,15 +728,19 @@ static inline void noc_drain_all() {
     ten_cfg(68u, 0u);
     ten_cfg(70u, 0x00000001u); // FP32 output pack
     ten_cfg(71u, 0u);
-    ten_cfg(72u, wdf | (1u << 8)); // transpose = 1 for BFP8
+    ten_cfg(72u, wdf | (1u << 8)); // transpose = 1 for BFP8/BFP4
     ten_cfg(73u, 0x03u);
     ten_cfg(86u, (16u << 16) | 16u);
-    ten_cfg(112u, (64u << 16) | 0x10u | bf16);
+    ten_cfg(112u, (((m_rows <= 1u) ? 64u : 512u) << 16) | 0x10u | bf16);
     ten_cfg(120u, bf16);
     ten_cfg(121u, 0x03u);
     (void)PHYS_RD32(TENSIX_CFG_BASE + 121u * 4u);
     FENCE();
-    g_tensix_mode = 1u;
+    g_tensix_mode = mode;
+}
+
+[[gnu::noinline, gnu::optimize("Os")]] static void setup_bfp8_mvmul_cfg() {
+    setup_mvmul_cfg(0u, 1u);
 }
 
 [[gnu::noinline, gnu::optimize("Os")]] static void setup_mxfp4_expand_cfg() {
@@ -792,6 +797,8 @@ static inline void noc_drain_all() {
     md.out_ring_base = DS_L1_OUT_RING_ADDR;
     md.out_ring_stride = 4096u;
     md.preloaded_w = 0u;
+    md.m_rows = 1u;
+    md.wfmt = 0u;
     FENCE();
 
     volatile DsWorkerMailbox &m = wmb();
@@ -913,7 +920,8 @@ static inline void noc_drain_all() {
                                                                                   uint32_t num_pages,
                                                                                   uint32_t layout_mode,
                                                                                   uint32_t x_l1_addr,
-                                                                                  uint32_t out_l1_addr) {
+                                                                                  uint32_t out_l1_addr,
+                                                                                  uint32_t m_rows = 1u) {
     const volatile DsDecodeConfig &c = cfg_ro();
     volatile DsWorkerMailbox &m = wmb();
 
@@ -969,7 +977,7 @@ static inline void noc_drain_all() {
     FENCE();
 
     // 2. Single 5-RISC BFP8 MVMUL pass over all expanded BFP8 chunks (chunk_tiles = 4)
-    setup_bfp8_mvmul_cfg();
+    setup_mvmul_cfg(0u, m_rows);
     volatile DsBfp8MvmulDesc &md = mm_desc();
     if (layout_mode == 0u) {
         md.num_strips = 2u;
@@ -989,8 +997,10 @@ static inline void noc_drain_all() {
     md.w_ring_base = DS_L1_MXFP4_EXP_ADDR;
     md.w_ring_mask = 0xFFFFFFFFu;
     md.out_ring_base = out_l1_addr;
-    md.out_ring_stride = 64u;
+    md.out_ring_stride = (m_rows <= 1u) ? 64u : 512u;
     md.preloaded_w = 1u;
+    md.m_rows = m_rows;
+    md.wfmt = 0u;
     FENCE();
     run_workers(DS_WCMD_BFP8_MVMUL);
 }
@@ -2131,6 +2141,28 @@ static inline void apply_rope_64(float *vec64, const float cos32[32], const floa
     for (uint32_t l = 0u; l < n_layers; ++l) {
         const volatile DsLayerDesc &ld = layer_desc(l);
 
+        // 0a. DSpark hook: at layers 37, 38, 39 save mean of the 4 streams [5120] BF16 into DSpark's 160-row hidden ring
+        if (l >= 37u && l <= 39u && c.dspark_hidden_ring_dram_addr != 0u) {
+            if (rank == 0u) {
+                const auto *s0 = (const uint16_t *)(DS_L1_X_STREAMS_ADDR + 0u * DS_DIM * 2u);
+                const auto *s1 = (const uint16_t *)(DS_L1_X_STREAMS_ADDR + 1u * DS_DIM * 2u);
+                const auto *s2 = (const uint16_t *)(DS_L1_X_STREAMS_ADDR + 2u * DS_DIM * 2u);
+                const auto *s3 = (const uint16_t *)(DS_L1_X_STREAMS_ADDR + 3u * DS_DIM * 2u);
+                auto *mean_stg = (uint16_t *)DS_L1_H_NORM_ADDR;
+                for (uint32_t d = 0u; d < DS_DIM; ++d) {
+                    const float mv = 0.25f * ((ds_math::bf16_to_f32(s0[d]) + ds_math::bf16_to_f32(s1[d])) +
+                                              (ds_math::bf16_to_f32(s2[d]) + ds_math::bf16_to_f32(s3[d])));
+                    mean_stg[d] = ds_math::f32_to_bf16(mv);
+                }
+                FENCE();
+                const uint32_t hslot = pos % DS_SWA_RING;
+                const uint32_t haddr =
+                    c.dspark_hidden_ring_dram_addr + (hslot >> 3) * (3u * DS_DIM * 2u) + (l - 37u) * (DS_DIM * 2u);
+                noc0_write_sync(c.dram_noc0[hslot & 7u], haddr, DS_L1_H_NORM_ADDR, DS_DIM * 2u);
+            }
+            sync_chip();
+        }
+
         // 0. Optional Engram residual injection (layers 1 and 14)
         if ((ld.flags & DS_LAYER_FLAG_HAS_ENGRAM) != 0u) {
             const uint32_t ts = wall_clock();
@@ -2483,6 +2515,8 @@ static inline void apply_rope_64(float *vec64, const float cos32[32], const floa
 
 } // namespace
 
+#include "ds_dspark_brisc.h"
+
 extern "C" uint32_t __bss_start[];
 extern "C" uint32_t __bss_end[];
 
@@ -2561,6 +2595,8 @@ extern "C" [[gnu::optimize("Os")]] void brisc_main() {
 
         if (local_cmd.op == DS_OP_STEP_DECODE) {
             run_decode_step(local_cmd);
+        } else if (local_cmd.op == DS_OP_STEP_DSPARK) {
+            run_dspark_step(local_cmd);
         } else if (local_cmd.op == DS_OP_UNIT_HC4_RMSNORM_AR) {
             const uint32_t t0 = wall_clock();
             g_eth_cycles = 0u;
