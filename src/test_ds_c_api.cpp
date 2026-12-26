@@ -230,6 +230,7 @@ void test_silicon_kv_cache() {
     ds_engine_config_t cfg{};
     cfg.checkpoint_dir = "/home/ttuser/work/models/DeepSeek-V4.1-Flash-1214";
     cfg.packed_experts_path = "/home/ttuser/work/scratch/deepseek_packed/experts.bin";
+    cfg.expert_use_path = "/home/ttuser/work/nemochonk-ds-fast-int/ttmx/models/deepseek_v41/expert_use.npy";
     cfg.num_chips = 4u;
     cfg.max_context = 4096u;
     cfg.use_sim = 0u;
@@ -254,7 +255,17 @@ void test_silicon_kv_cache() {
         prompt[static_cast<size_t>(i)] = 1000 + ((i * 73) % 4000);
     }
 
-    // 1. Cold prefill of 256-token prefix + save to Host-RAM KV slot 0
+    // 1. Full continuous 272-token prefill (ground-truth reference next token)
+    std::vector<float> ref_logits(129280u, 0.0f);
+    CHECK(ds_engine_prefill(eng, prompt.data(), static_cast<size_t>(n_total),
+                            ref_logits.data(), ref_logits.size()) == DS_OK);
+    int ref_tok = 0;
+    for (size_t i = 1; i < ref_logits.size(); ++i) {
+        if (ref_logits[i] > ref_logits[static_cast<size_t>(ref_tok)]) ref_tok = static_cast<int>(i);
+    }
+
+    // 2. Reset, cold prefill of 256-token prefix + save to Host-RAM KV slot 0
+    CHECK(ds_engine_reset(eng) == DS_OK);
     int cached0 = -1;
     DsStepStats st_cold{};
     int tok_prefix = ds_engine_prefill_cached(eng, 0, prompt.data(), n_prefix, 1, &cached0, &st_cold);
@@ -262,15 +273,6 @@ void test_silicon_kv_cache() {
     CHECK(cached0 == 0);
     std::printf("[silicon-kv] Cold 256-tok prefix: tok=%d wall=%.2f ms (%.2f tok/s)\n",
                 tok_prefix, st_cold.wall_ms, st_cold.tokens_per_sec);
-
-    // 2. Continue directly with 16 suffix tokens (reference without reset)
-    std::vector<float> ref_logits(129280u, 0.0f);
-    CHECK(ds_engine_prefill(eng, prompt.data() + n_prefix, static_cast<size_t>(n_suffix),
-                            ref_logits.data(), ref_logits.size()) == DS_OK);
-    int ref_tok = 0;
-    for (size_t i = 1; i < ref_logits.size(); ++i) {
-        if (ref_logits[i] > ref_logits[static_cast<size_t>(ref_tok)]) ref_tok = static_cast<int>(i);
-    }
 
     // 3. Reset & clobber chip DRAM KV with a completely different prompt
     CHECK(ds_engine_reset(eng) == DS_OK);
