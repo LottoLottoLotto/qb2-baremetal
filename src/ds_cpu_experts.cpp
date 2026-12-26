@@ -87,57 +87,197 @@ inline __m512 dpbf16_acc(__m512 acc, __m512i a, __m512i b) noexcept {
     return _mm512_dpbf16_ps(acc, reinterpret_cast<__m512bh>(a), reinterpret_cast<__m512bh>(b));
 }
 
-// Dot product of 1 MXFP4 weight row of length `KBlocks * 32` against `N` BF16 input vectors.
+// Fused 2-output-row x (w1 + w3) = 4 weight rows per xs[n] load!
+// Cuts L1D activation loads by 4x and saturates Zen-5's dual 512-bit FMA pipes.
+// Used for N <= 4 (4 * N <= 16 ZMM accumulators, zero register spills).
 template <uint32_t N, uint32_t KBlocks>
-inline void dot_row_n(const uint8_t *nib_row, const uint8_t *sc_row, const uint16_t *const *xs,
-                      float *out_n) noexcept {
-    constexpr uint32_t kChains = (N == 1u) ? 4u : ((N == 2u) ? 2u : 1u);
-    __m512 acc[N][kChains];
+inline void dot_p1_2rows_n(const uint8_t *w1_n0, const uint8_t *w1_s0, const uint8_t *w1_n1, const uint8_t *w1_s1,
+                           const uint8_t *w3_n0, const uint8_t *w3_s0, const uint8_t *w3_n1, const uint8_t *w3_s1,
+                           const uint16_t *const *xs, float *g0, float *g1, float *u0, float *u1) noexcept {
+    __m512 ag0[N], ag1[N], au0[N], au1[N];
     for (uint32_t n = 0u; n < N; ++n) {
-        for (uint32_t c = 0u; c < kChains; ++c) {
-            acc[n][c] = _mm512_setzero_ps();
-        }
+        ag0[n] = _mm512_setzero_ps();
+        ag1[n] = _mm512_setzero_ps();
+        au0[n] = _mm512_setzero_ps();
+        au1[n] = _mm512_setzero_ps();
     }
 
     for (uint32_t k = 0u; k < KBlocks; ++k) {
-        if (k + 2u < KBlocks) {
-            _mm_prefetch(reinterpret_cast<const char *>(nib_row + (k + 2u) * 16u), _MM_HINT_T0);
-            _mm_prefetch(reinterpret_cast<const char *>(xs[0] + (k + 2u) * 32u), _MM_HINT_T0);
-        }
-        const __m512i w = load_mxfp4_32(nib_row + k * 16u, sc_row[k]);
+        const __m512i wg0 = load_mxfp4_32(w1_n0 + k * 16u, w1_s0[k]);
+        const __m512i wg1 = load_mxfp4_32(w1_n1 + k * 16u, w1_s1[k]);
+        const __m512i wu0 = load_mxfp4_32(w3_n0 + k * 16u, w3_s0[k]);
+        const __m512i wu1 = load_mxfp4_32(w3_n1 + k * 16u, w3_s1[k]);
         for (uint32_t n = 0u; n < N; ++n) {
             const __m512i xv = _mm512_loadu_si512(xs[n] + k * 32u);
-            acc[n][k % kChains] = dpbf16_acc(acc[n][k % kChains], w, xv);
+            ag0[n] = dpbf16_acc(ag0[n], wg0, xv);
+            ag1[n] = dpbf16_acc(ag1[n], wg1, xv);
+            au0[n] = dpbf16_acc(au0[n], wu0, xv);
+            au1[n] = dpbf16_acc(au1[n], wu1, xv);
         }
     }
 
     for (uint32_t n = 0u; n < N; ++n) {
-        __m512 sum = acc[n][0];
-        for (uint32_t c = 1u; c < kChains; ++c) {
-            sum = _mm512_add_ps(sum, acc[n][c]);
+        g0[n] = _mm512_reduce_add_ps(ag0[n]);
+        g1[n] = _mm512_reduce_add_ps(ag1[n]);
+        u0[n] = _mm512_reduce_add_ps(au0[n]);
+        u1[n] = _mm512_reduce_add_ps(au1[n]);
+    }
+}
+
+// Fused 1-output-row x (w1 + w3) = 2 weight rows per xs[n] load (used for N = 5..8, 2 * N <= 16 ZMMs).
+template <uint32_t N, uint32_t KBlocks>
+inline void dot_p1_1row_n(const uint8_t *w1_n, const uint8_t *w1_s, const uint8_t *w3_n, const uint8_t *w3_s,
+                          const uint16_t *const *xs, float *g_out, float *u_out) noexcept {
+    __m512 ag[N], au[N];
+    for (uint32_t n = 0u; n < N; ++n) {
+        ag[n] = _mm512_setzero_ps();
+        au[n] = _mm512_setzero_ps();
+    }
+
+    for (uint32_t k = 0u; k < KBlocks; ++k) {
+        const __m512i wg = load_mxfp4_32(w1_n + k * 16u, w1_s[k]);
+        const __m512i wu = load_mxfp4_32(w3_n + k * 16u, w3_s[k]);
+        for (uint32_t n = 0u; n < N; ++n) {
+            const __m512i xv = _mm512_loadu_si512(xs[n] + k * 32u);
+            ag[n] = dpbf16_acc(ag[n], wg, xv);
+            au[n] = dpbf16_acc(au[n], wu, xv);
         }
-        out_n[n] = _mm512_reduce_add_ps(sum);
+    }
+
+    for (uint32_t n = 0u; n < N; ++n) {
+        g_out[n] = _mm512_reduce_add_ps(ag[n]);
+        u_out[n] = _mm512_reduce_add_ps(au[n]);
     }
 }
 
 template <uint32_t KBlocks>
-inline void dot_row_dispatch(const uint8_t *nib_row, const uint8_t *sc_row, const uint16_t *const *xs,
-                             uint32_t n_rows, float *out_n) noexcept {
+inline void dot_p1_2rows_dispatch(const uint8_t *w1_n0, const uint8_t *w1_s0, const uint8_t *w1_n1,
+                                  const uint8_t *w1_s1, const uint8_t *w3_n0, const uint8_t *w3_s0,
+                                  const uint8_t *w3_n1, const uint8_t *w3_s1, const uint16_t *const *xs,
+                                  uint32_t n_rows, float *g0, float *g1, float *u0, float *u1) noexcept {
     switch (n_rows) {
-        case 1u: dot_row_n<1u, KBlocks>(nib_row, sc_row, xs, out_n); break;
-        case 2u: dot_row_n<2u, KBlocks>(nib_row, sc_row, xs, out_n); break;
-        case 3u: dot_row_n<3u, KBlocks>(nib_row, sc_row, xs, out_n); break;
-        case 4u: dot_row_n<4u, KBlocks>(nib_row, sc_row, xs, out_n); break;
-        case 5u: dot_row_n<5u, KBlocks>(nib_row, sc_row, xs, out_n); break;
-        case 6u: dot_row_n<6u, KBlocks>(nib_row, sc_row, xs, out_n); break;
-        case 7u: dot_row_n<7u, KBlocks>(nib_row, sc_row, xs, out_n); break;
-        default: dot_row_n<8u, KBlocks>(nib_row, sc_row, xs, out_n); break;
+        case 1u: dot_p1_2rows_n<1u, KBlocks>(w1_n0, w1_s0, w1_n1, w1_s1, w3_n0, w3_s0, w3_n1, w3_s1, xs, g0, g1, u0, u1); break;
+        case 2u: dot_p1_2rows_n<2u, KBlocks>(w1_n0, w1_s0, w1_n1, w1_s1, w3_n0, w3_s0, w3_n1, w3_s1, xs, g0, g1, u0, u1); break;
+        case 3u: dot_p1_2rows_n<3u, KBlocks>(w1_n0, w1_s0, w1_n1, w1_s1, w3_n0, w3_s0, w3_n1, w3_s1, xs, g0, g1, u0, u1); break;
+        case 4u: dot_p1_2rows_n<4u, KBlocks>(w1_n0, w1_s0, w1_n1, w1_s1, w3_n0, w3_s0, w3_n1, w3_s1, xs, g0, g1, u0, u1); break;
+        case 5u:
+            dot_p1_1row_n<5u, KBlocks>(w1_n0, w1_s0, w3_n0, w3_s0, xs, g0, u0);
+            dot_p1_1row_n<5u, KBlocks>(w1_n1, w1_s1, w3_n1, w3_s1, xs, g1, u1);
+            break;
+        case 6u:
+            dot_p1_1row_n<6u, KBlocks>(w1_n0, w1_s0, w3_n0, w3_s0, xs, g0, u0);
+            dot_p1_1row_n<6u, KBlocks>(w1_n1, w1_s1, w3_n1, w3_s1, xs, g1, u1);
+            break;
+        case 7u:
+            dot_p1_1row_n<7u, KBlocks>(w1_n0, w1_s0, w3_n0, w3_s0, xs, g0, u0);
+            dot_p1_1row_n<7u, KBlocks>(w1_n1, w1_s1, w3_n1, w3_s1, xs, g1, u1);
+            break;
+        default:
+            dot_p1_1row_n<8u, KBlocks>(w1_n0, w1_s0, w3_n0, w3_s0, xs, g0, u0);
+            dot_p1_1row_n<8u, KBlocks>(w1_n1, w1_s1, w3_n1, w3_s1, xs, g1, u1);
+            break;
     }
 }
 
-inline void prefetch_row(const uint8_t *p, uint32_t bytes) noexcept {
-    for (uint32_t i = 0u; i < bytes; i += 64u) {
-        _mm_prefetch(reinterpret_cast<const char *>(p + i), _MM_HINT_T1);
+// 4-output-row simultaneous dot product for Phase 2 (w2): loads hs[n] ONCE for 4 consecutive output rows!
+template <uint32_t N, uint32_t KBlocks>
+inline void dot_row4_n(const uint8_t *nib0, const uint8_t *sc0, uint32_t nib_stride, uint32_t sc_stride,
+                       const uint16_t *const *xs, float *out0, float *out1, float *out2, float *out3) noexcept {
+    const uint8_t *n0 = nib0;
+    const uint8_t *n1 = nib0 + nib_stride;
+    const uint8_t *n2 = nib0 + 2u * nib_stride;
+    const uint8_t *n3 = nib0 + 3u * nib_stride;
+    const uint8_t *s0 = sc0;
+    const uint8_t *s1 = sc0 + sc_stride;
+    const uint8_t *s2 = sc0 + 2u * sc_stride;
+    const uint8_t *s3 = sc0 + 3u * sc_stride;
+
+    __m512 a0[N], a1[N], a2[N], a3[N];
+    for (uint32_t n = 0u; n < N; ++n) {
+        a0[n] = _mm512_setzero_ps();
+        a1[n] = _mm512_setzero_ps();
+        a2[n] = _mm512_setzero_ps();
+        a3[n] = _mm512_setzero_ps();
+    }
+
+    for (uint32_t k = 0u; k < KBlocks; ++k) {
+        const __m512i w0 = load_mxfp4_32(n0 + k * 16u, s0[k]);
+        const __m512i w1 = load_mxfp4_32(n1 + k * 16u, s1[k]);
+        const __m512i w2 = load_mxfp4_32(n2 + k * 16u, s2[k]);
+        const __m512i w3 = load_mxfp4_32(n3 + k * 16u, s3[k]);
+        for (uint32_t n = 0u; n < N; ++n) {
+            const __m512i xv = _mm512_loadu_si512(xs[n] + k * 32u);
+            a0[n] = dpbf16_acc(a0[n], w0, xv);
+            a1[n] = dpbf16_acc(a1[n], w1, xv);
+            a2[n] = dpbf16_acc(a2[n], w2, xv);
+            a3[n] = dpbf16_acc(a3[n], w3, xv);
+        }
+    }
+
+    for (uint32_t n = 0u; n < N; ++n) {
+        out0[n] = _mm512_reduce_add_ps(a0[n]);
+        out1[n] = _mm512_reduce_add_ps(a1[n]);
+        out2[n] = _mm512_reduce_add_ps(a2[n]);
+        out3[n] = _mm512_reduce_add_ps(a3[n]);
+    }
+}
+
+// 2-output-row simultaneous dot product for Phase 2 (w2) when N >= 5 (2 * N <= 16 ZMMs).
+template <uint32_t N, uint32_t KBlocks>
+inline void dot_row2_n(const uint8_t *nib0, const uint8_t *sc0, uint32_t nib_stride, uint32_t sc_stride,
+                       const uint16_t *const *xs, float *out0, float *out1) noexcept {
+    const uint8_t *n0 = nib0;
+    const uint8_t *n1 = nib0 + nib_stride;
+    const uint8_t *s0 = sc0;
+    const uint8_t *s1 = sc0 + sc_stride;
+
+    __m512 a0[N], a1[N];
+    for (uint32_t n = 0u; n < N; ++n) {
+        a0[n] = _mm512_setzero_ps();
+        a1[n] = _mm512_setzero_ps();
+    }
+
+    for (uint32_t k = 0u; k < KBlocks; ++k) {
+        const __m512i w0 = load_mxfp4_32(n0 + k * 16u, s0[k]);
+        const __m512i w1 = load_mxfp4_32(n1 + k * 16u, s1[k]);
+        for (uint32_t n = 0u; n < N; ++n) {
+            const __m512i xv = _mm512_loadu_si512(xs[n] + k * 32u);
+            a0[n] = dpbf16_acc(a0[n], w0, xv);
+            a1[n] = dpbf16_acc(a1[n], w1, xv);
+        }
+    }
+
+    for (uint32_t n = 0u; n < N; ++n) {
+        out0[n] = _mm512_reduce_add_ps(a0[n]);
+        out1[n] = _mm512_reduce_add_ps(a1[n]);
+    }
+}
+
+template <uint32_t KBlocks>
+inline void dot_row4_dispatch(const uint8_t *nib0, const uint8_t *sc0, uint32_t nib_stride, uint32_t sc_stride,
+                              const uint16_t *const *xs, uint32_t n_rows, float *out0, float *out1, float *out2,
+                              float *out3) noexcept {
+    switch (n_rows) {
+        case 1u: dot_row4_n<1u, KBlocks>(nib0, sc0, nib_stride, sc_stride, xs, out0, out1, out2, out3); break;
+        case 2u: dot_row4_n<2u, KBlocks>(nib0, sc0, nib_stride, sc_stride, xs, out0, out1, out2, out3); break;
+        case 3u: dot_row4_n<3u, KBlocks>(nib0, sc0, nib_stride, sc_stride, xs, out0, out1, out2, out3); break;
+        case 4u: dot_row4_n<4u, KBlocks>(nib0, sc0, nib_stride, sc_stride, xs, out0, out1, out2, out3); break;
+        case 5u:
+            dot_row2_n<5u, KBlocks>(nib0, sc0, nib_stride, sc_stride, xs, out0, out1);
+            dot_row2_n<5u, KBlocks>(nib0 + 2u * nib_stride, sc0 + 2u * sc_stride, nib_stride, sc_stride, xs, out2, out3);
+            break;
+        case 6u:
+            dot_row2_n<6u, KBlocks>(nib0, sc0, nib_stride, sc_stride, xs, out0, out1);
+            dot_row2_n<6u, KBlocks>(nib0 + 2u * nib_stride, sc0 + 2u * sc_stride, nib_stride, sc_stride, xs, out2, out3);
+            break;
+        case 7u:
+            dot_row2_n<7u, KBlocks>(nib0, sc0, nib_stride, sc_stride, xs, out0, out1);
+            dot_row2_n<7u, KBlocks>(nib0 + 2u * nib_stride, sc0 + 2u * sc_stride, nib_stride, sc_stride, xs, out2, out3);
+            break;
+        default:
+            dot_row2_n<8u, KBlocks>(nib0, sc0, nib_stride, sc_stride, xs, out0, out1);
+            dot_row2_n<8u, KBlocks>(nib0 + 2u * nib_stride, sc0 + 2u * sc_stride, nib_stride, sc_stride, xs, out2, out3);
+            break;
     }
 }
 
@@ -172,22 +312,22 @@ void run_p1_chunk(const JobState &job, uint32_t chunk_global) noexcept {
     }
 
     alignas(64) float h_tmp[kMaxRows][kP1Chunk];
-    for (uint32_t j = 0u; j < kP1Chunk; ++j) {
+    for (uint32_t j = 0u; j < kP1Chunk; j += 2u) {
         const uint32_t o = o0 + j;
-        if (j + 1u < kP1Chunk) {
-            prefetch_row(task.ptrs.w1_nib + size_t(o + 1u) * kWidthNib, kWidthNib);
-            prefetch_row(task.ptrs.w3_nib + size_t(o + 1u) * kWidthNib, kWidthNib);
-        }
-        float g_vals[kMaxRows];
-        float u_vals[kMaxRows];
-        dot_row_dispatch<kWidthSc>(task.ptrs.w1_nib + size_t(o) * kWidthNib,
-                                   task.ptrs.w1_sc + size_t(o) * kWidthSc, xs, nr, g_vals);
-        dot_row_dispatch<kWidthSc>(task.ptrs.w3_nib + size_t(o) * kWidthNib,
-                                   task.ptrs.w3_sc + size_t(o) * kWidthSc, xs, nr, u_vals);
+        float g0[kMaxRows], g1[kMaxRows], u0[kMaxRows], u1[kMaxRows];
+        dot_p1_2rows_dispatch<kWidthSc>(
+            task.ptrs.w1_nib + size_t(o) * kWidthNib, task.ptrs.w1_sc + size_t(o) * kWidthSc,
+            task.ptrs.w1_nib + size_t(o + 1u) * kWidthNib, task.ptrs.w1_sc + size_t(o + 1u) * kWidthSc,
+            task.ptrs.w3_nib + size_t(o) * kWidthNib, task.ptrs.w3_sc + size_t(o) * kWidthSc,
+            task.ptrs.w3_nib + size_t(o + 1u) * kWidthNib, task.ptrs.w3_sc + size_t(o + 1u) * kWidthSc,
+            xs, nr, g0, g1, u0, u1);
         for (uint32_t n = 0u; n < nr; ++n) {
-            const float gv = std::min(g_vals[n], DS_SWIGLU_LIMIT);
-            const float uv = std::clamp(u_vals[n], -DS_SWIGLU_LIMIT, DS_SWIGLU_LIMIT);
-            h_tmp[n][j] = f32_silu(gv) * uv * task.row_w[n];
+            const float gv0 = std::min(g0[n], DS_SWIGLU_LIMIT);
+            const float uv0 = std::clamp(u0[n], -DS_SWIGLU_LIMIT, DS_SWIGLU_LIMIT);
+            h_tmp[n][j] = f32_silu(gv0) * uv0 * task.row_w[n];
+            const float gv1 = std::min(g1[n], DS_SWIGLU_LIMIT);
+            const float uv1 = std::clamp(u1[n], -DS_SWIGLU_LIMIT, DS_SWIGLU_LIMIT);
+            h_tmp[n][j + 1u] = f32_silu(gv1) * uv1 * task.row_w[n];
         }
     }
 
@@ -215,16 +355,18 @@ void run_p2_chunk(const JobState &job, uint32_t chunk_idx) noexcept {
         for (uint32_t n = 0u; n < nr; ++n) {
             hs[n] = job.hidden_buf + size_t(task.hidden_base + n) * kInner;
         }
-        for (uint32_t j = 0u; j < kP2Chunk; ++j) {
+        for (uint32_t j = 0u; j < kP2Chunk; j += 4u) {
             const uint32_t o = o0 + j;
-            if (j + 1u < kP2Chunk) {
-                prefetch_row(task.ptrs.w2_nib + size_t(o + 1u) * kInnerNib, kInnerNib);
-            }
-            float y_vals[kMaxRows];
-            dot_row_dispatch<kInnerSc>(task.ptrs.w2_nib + size_t(o) * kInnerNib,
-                                       task.ptrs.w2_sc + size_t(o) * kInnerSc, hs, nr, y_vals);
+            float y0[kMaxRows], y1[kMaxRows], y2[kMaxRows], y3[kMaxRows];
+            dot_row4_dispatch<kInnerSc>(task.ptrs.w2_nib + size_t(o) * kInnerNib,
+                                        task.ptrs.w2_sc + size_t(o) * kInnerSc, kInnerNib, kInnerSc, hs, nr,
+                                        y0, y1, y2, y3);
             for (uint32_t n = 0u; n < nr; ++n) {
-                acc[task.row_idx[n]][j] += y_vals[n];
+                float *dst_r = acc[task.row_idx[n]];
+                dst_r[j] += y0[n];
+                dst_r[j + 1u] += y1[n];
+                dst_r[j + 2u] += y2[n];
+                dst_r[j + 3u] += y3[n];
             }
         }
     }
@@ -272,7 +414,8 @@ struct DsCpuExperts::Impl {
     std::mutex mu;
     std::condition_variable cv;
     bool stop = false;
-    std::atomic<uint64_t> epoch{0u};
+    alignas(64) std::atomic<uint64_t> epoch{0u};
+    alignas(64) std::atomic<uint32_t> sleeping_workers{0u};
     JobState job{};
     std::vector<std::thread> workers;
 
@@ -320,13 +463,15 @@ struct DsCpuExperts::Impl {
     void worker_loop() {
         uint64_t seen = 0u;
         for (;;) {
-            // Brief spin (~0.5 ms) to avoid futex wakeup latency between consecutive layers.
-            for (int spin = 0; spin < 25000 && epoch.load(std::memory_order_acquire) == seen; ++spin) {
+            // Brief spin (~4.5 ms on Zen 5) to stay hot across all 40 layers of a step with zero futex wakeups.
+            for (int spin = 0; spin < 350000 && epoch.load(std::memory_order_acquire) == seen; ++spin) {
                 _mm_pause();
             }
             if (epoch.load(std::memory_order_acquire) == seen) {
                 std::unique_lock<std::mutex> lk(mu);
+                sleeping_workers.fetch_add(1u, std::memory_order_seq_cst);
                 cv.wait(lk, [&]() { return stop || epoch.load(std::memory_order_acquire) != seen; });
+                sleeping_workers.fetch_sub(1u, std::memory_order_relaxed);
                 if (stop) return;
             } else if (stop) {
                 return;
@@ -377,8 +522,8 @@ bool DsCpuExperts::init(const DsSafetensors &sf, uint32_t num_threads, std::stri
     uint32_t threads = num_threads;
     if (threads == 0u) {
         const uint32_t hw = std::thread::hardware_concurrency();
-        // On 8C/16T Zen 5 (Ryzen 7 9700X), 14 threads (13 workers + caller) saturates DDR5 + AVX-512.
-        threads = (hw >= 16u) ? 14u : std::max(1u, hw);
+        // On 8C/16T Zen 5 (Ryzen 7 9700X), 8 physical-core threads saturate DDR5 without SMT L1D/L2 thrash.
+        threads = (hw >= 16u) ? 8u : std::max(1u, hw);
     }
     impl_->start_pool(threads);
     impl_->ready = true;
@@ -558,12 +703,14 @@ void DsCpuExperts::compute_layer(uint32_t layer, const uint16_t *h_norm_bf16, ui
     job.done_p2.store(0u, std::memory_order_relaxed);
 
     if (!impl_->workers.empty()) {
-        // Wake spinning/sleeping workers
-        impl_->epoch.fetch_add(1u, std::memory_order_release);
-        {
-            std::lock_guard<std::mutex> lk(impl_->mu);
+        // Wake spinning workers lock-free; only touch mutex/cv if any worker fell asleep.
+        impl_->epoch.fetch_add(1u, std::memory_order_seq_cst);
+        if (impl_->sleeping_workers.load(std::memory_order_seq_cst) > 0u) {
+            {
+                std::lock_guard<std::mutex> lk(impl_->mu);
+            }
+            impl_->cv.notify_all();
         }
-        impl_->cv.notify_all();
     }
 
     // Caller thread also executes chunks!

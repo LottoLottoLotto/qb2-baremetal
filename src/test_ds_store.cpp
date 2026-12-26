@@ -426,17 +426,21 @@ void test_cpu_experts_avx512(const ds::DsSafetensors &st) {
                 "1-exp=%.3f ms, 3-exp(6-row)=%.3f ms (%.3f ms/exp)\n",
                 cpu.num_threads(), init_ms, pcc, max_abs, multi_pcc, ms_1exp, ms_3exp, ms_3exp / 3.0);
 
-    // 4. Verify pin_cold_experts_in_ram on 8 experts (DDR5-pinned hugepage arena) -> PCC = 1.000000!
+    // 4. Verify pin_cold_experts_in_ram on 20 experts (376 MiB DDR5 hugepage arena, >> 32 MiB L3!) -> PCC = 1.000000!
+    constexpr size_t kPinCount = 20u;
     std::vector<std::pair<uint16_t, uint16_t>> pin_list = {
-        {0u, 102u}, {0u, 17u}, {0u, 255u}, {1u, 0u}, {2u, 3u}, {5u, 42u}, {10u, 100u}, {39u, 383u},
+        {0u, 102u}, {0u, 17u},  {0u, 255u}, {0u, 1u},   {0u, 12u},
+        {0u, 33u},  {0u, 48u},  {0u, 64u},  {0u, 79u},  {0u, 91u},
+        {0u, 115u}, {0u, 130u}, {0u, 147u}, {0u, 162u}, {0u, 188u},
+        {0u, 204u}, {0u, 221u}, {0u, 270u}, {0u, 311u}, {0u, 350u},
     };
     const auto t_pin0 = std::chrono::steady_clock::now();
-    if (!cpu.pin_cold_experts_in_ram(pin_list, 8u, 4u, &err)) {
+    if (!cpu.pin_cold_experts_in_ram(pin_list, kPinCount, 8u, &err)) {
         fail("pin_cold_experts_in_ram failed: " + err);
     }
     const double pin_ms =
         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_pin0).count();
-    if (cpu.pinned_expert_count() != 8u || cpu.pinned_arena_bytes() < 8u * 18800640u) {
+    if (cpu.pinned_expert_count() != kPinCount || cpu.pinned_arena_bytes() < kPinCount * 18800640u) {
         fail("pin_cold_experts_in_ram count/bytes mismatch");
     }
 
@@ -454,9 +458,37 @@ void test_cpu_experts_avx512(const ds::DsSafetensors &st) {
         fail("pin_cold_experts_in_ram output diverged: PCC=" + std::to_string(pinned_pcc) +
              " max_diff=" + std::to_string(p_max_diff));
     }
-    std::printf("[PASS] pin_cold_experts_in_ram: 8 experts (%.1f MiB DDR5 arena) pinned in %.1f ms | "
-                "bit-exact PCC=%.6f (max_diff=%.6f)\n",
-                double(cpu.pinned_arena_bytes()) / double(1ull << 20), pin_ms, pinned_pcc, p_max_diff);
+
+    // 5. Realistic uncached DDR5-pinned 20-expert (6-row) streaming benchmark (376 MiB >> 32 MiB L3)
+    ds::DsCpuExpertTask batch20[kPinCount]{};
+    for (size_t i = 0u; i < kPinCount; ++i) {
+        batch20[i].expert_id = pin_list[i].second;
+        // Mix of 1-row (~60%) and 2-3 row (~40%) experts matching real 6-row speculative verify
+        batch20[i].weights[i % kRows] = 0.35f;
+        if (i % 3u == 0u) {
+            batch20[i].weights[(i + 2u) % kRows] = 0.25f;
+        }
+        if (i % 5u == 0u) {
+            batch20[i].weights[(i + 4u) % kRows] = 0.20f;
+        }
+    }
+    // Warmup 1 pass
+    cpu.compute_layer(kLayer, x_bf16.data(), kRows, batch20, uint32_t(kPinCount), pinned_out.data());
+    constexpr int kDdrIters = 10;
+    const auto t_ddr0 = std::chrono::steady_clock::now();
+    for (int it = 0; it < kDdrIters; ++it) {
+        cpu.compute_layer(kLayer, x_bf16.data(), kRows, batch20, uint32_t(kPinCount), pinned_out.data());
+    }
+    const double ms_20exp =
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_ddr0).count() /
+        double(kDdrIters);
+    const double ms_per_exp = ms_20exp / double(kPinCount);
+    const double gbps = (double(kPinCount) * 18800640.0 / 1.0e9) / (ms_20exp / 1000.0);
+
+    std::printf("[PASS] pin_cold_experts_in_ram: %zu experts (%.1f MiB DDR5 arena) pinned in %.1f ms | "
+                "bit-exact PCC=%.6f (max_diff=%.6f) | 20-exp DDR5(6-row)=%.3f ms (%.3f ms/exp, %.1f GB/s)\n",
+                kPinCount, double(cpu.pinned_arena_bytes()) / double(1ull << 20), pin_ms, pinned_pcc, p_max_diff,
+                ms_20exp, ms_per_exp, gbps);
 }
 
 } // namespace
