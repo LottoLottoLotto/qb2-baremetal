@@ -1921,22 +1921,13 @@ static_assert(sizeof(Pf32BatchPlan) <= 1536u, "Pf32BatchPlan fits in DS_L1_SCALA
             sync_chip();
         }
 
-        // Stage-7E: Parallel m_rows-core cold-miss fold (Lead Core 0 waits & broadcasts flag, all m_rows cores fold!)
-        if (rank == 0u) {
-            if (has_cpu_miss) {
-                const uint32_t t_w0 = wall_clock();
-                while (mb.cpu_miss_seq != target_seq) {
-                    FENCE();
-                }
-                host_wait_cyc += (wall_clock() - t_w0);
+        if (rank == 0u && has_cpu_miss) {
+            const uint32_t t_w0 = wall_clock();
+            while (mb.cpu_miss_seq != target_seq) {
+                FENCE();
             }
-            *(volatile uint32_t *)DS_L1_SCALAR_ADDR = has_cpu_miss ? 1u : 0u;
-            FENCE();
-            noc0_mcast_all(DS_L1_SCALAR_ADDR, DS_L1_SCALAR_ADDR, 16u, false);
-        }
-        sync_chip();
-        if (*(const volatile uint32_t *)DS_L1_SCALAR_ADDR != 0u) {
-            for (uint32_t r = rank; r < m_rows; r += nc) {
+            host_wait_cyc += (wall_clock() - t_w0);
+            for (uint32_t r = 0u; r < m_rows; ++r) {
                 const uint32_t ffn_off = scr + DS_PF32_FFN_ACC_OFF + (r >> 3) * (DS_DIM * 4u);
                 noc0_read_sync(c.dram_noc0[r & 7u], ffn_off, DS_L1_SCRATCH_ADDR, DS_DIM * 4u);
                 noc0_read_sync(c.dram_noc0[0], scr + DS_PF32_CPU_MISS_OUT_OFF + r * DS_DIM * 4u,
