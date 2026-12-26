@@ -1212,7 +1212,7 @@ static void run_mxfp4_expand_trisc2() {
     const volatile DsMxfp4OpDesc &d = mx_desc();
     const uint32_t num_pages = d.num_pages;
     const uint32_t layout_mode = d.layout_mode;
-    const uint32_t exp_base = DS_L1_MXFP4_EXP_ADDR;
+    const uint32_t exp_base = d.exp_out_l1;
 
     while (m.sem_init_done != m.go) {
         FENCE();

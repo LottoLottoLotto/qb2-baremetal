@@ -1130,7 +1130,8 @@ static inline void noc_drain_all() {
 //     layout_mode == 1: w2[16..17] (16 strips x 4 K-tiles -> 1,024 B out)
 //     layout_mode == 2: w2[0..15] across `num_pages` pages (2*num_pages strips x 32 K-tiles -> 128*num_pages B out)
 [[gnu::noinline, gnu::optimize("Os")]] static void run_mxfp4_expand_only(uint32_t slot_dram_addr, uint32_t page_base,
-                                                                          uint32_t num_pages, uint32_t layout_mode) {
+                                                                          uint32_t num_pages, uint32_t layout_mode,
+                                                                          uint32_t exp_l1_addr = DS_L1_MXFP4_EXP_ADDR) {
     const volatile DsDecodeConfig &c = cfg_ro();
     volatile DsWorkerMailbox &m = wmb();
 
@@ -1139,6 +1140,7 @@ static inline void noc_drain_all() {
     setup_mxfp4_expand_cfg();
     mx_desc().num_pages = num_pages;
     mx_desc().layout_mode = layout_mode;
+    mx_desc().exp_out_l1 = exp_l1_addr;
     FENCE();
 
     const uint32_t seq = ++g_worker_seq;
@@ -1190,7 +1192,8 @@ static inline void noc_drain_all() {
 
 [[gnu::noinline, gnu::optimize("Os")]] static void run_mxfp4_mm_only(uint32_t num_pages, uint32_t layout_mode,
                                                                       uint32_t x_l1_addr, uint32_t out_l1_addr,
-                                                                      uint32_t m_rows = 1u, uint32_t x_grp_bytes = 0u) {
+                                                                      uint32_t m_rows = 1u, uint32_t x_grp_bytes = 0u,
+                                                                      uint32_t exp_l1_addr = DS_L1_MXFP4_EXP_ADDR) {
     const volatile DsDecodeConfig &c = cfg_ro();
 
     // 2. Single 5-RISC BFP8 MVMUL pass over all expanded BFP8 chunks (chunk_tiles = 4)
@@ -1213,7 +1216,7 @@ static inline void noc_drain_all() {
     const uint32_t rg = (m_rows <= 1u) ? 1u : ((m_rows + 7u) >> 3);
     md.chunk_tiles = 4u;
     md.x_l1_addr = x_l1_addr;
-    md.w_ring_base = DS_L1_MXFP4_EXP_ADDR;
+    md.w_ring_base = exp_l1_addr;
     md.w_ring_mask = 0xFFFFFFFFu;
     md.out_ring_base = out_l1_addr;
     md.out_ring_stride = (m_rows <= 1u) ? 64u : (rg * 512u);

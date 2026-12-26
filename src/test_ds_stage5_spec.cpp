@@ -1095,11 +1095,35 @@ int main(int argc, char **argv) {
                 }
             }
 
-            // Stage-10A: Parity test DS_OP_STEP_PREFILL_256 (m_rows=40 = 32+8 chunks, 1L+LMHead) vs DS_OP_STEP_PREFILL_32!
+            // Stage-10A + Stage-15A: Parity test DS_OP_STEP_PREFILL_256 (m_rows=40 = 32+8 chunks, 1L+LMHead) vs DS_OP_STEP_PREFILL_32
+            // with NON-ZERO synthetic MXFP4 expert weights (slots 0..5) so multi-chunk expand-once w1/w3/w2 & 8-ch DRAM striping are verified!
             {
                 constexpr uint32_t kTotalRows = 40u;
-                std::printf("[ds-stage5-spec:SIM] Testing DS_OP_STEP_PREFILL_256 (m_rows=%u = 32+8, 1L+LMHead) vs PREFILL_32 parity...\n",
+                std::printf("[ds-stage5-spec:SIM] Testing DS_OP_STEP_PREFILL_256 (m_rows=%u = 32+8, NON-ZERO MXFP4, 1L+LMHead) vs PREFILL_32 parity...\n",
                             kTotalRows);
+                {
+                    std::vector<uint8_t> page_buf(DS_MXFP4_PAGE_BYTES);
+                    for (uint32_t s = 0u; s < 6u; ++s) {
+                        const uint32_t slot_addr = plan.expert_pool_dram_addr + s * plan.expert_slot_stride;
+                        for (uint32_t p = 0u; p < DS_MXFP4_SLOT_PAGES; ++p) {
+                            for (uint32_t t = 0u; t < DS_MXFP4_TILES_PER_PAGE; ++t) {
+                                uint8_t *tile = page_buf.data() + t * DS_BFP4_STAGE_TILE_BYTES;
+                                const uint8_t exp_val = uint8_t(118u + ((s + p + t) & 3u)); // ~2^-9..2^-6 (finite non-zero!)
+                                std::memset(tile, exp_val, 64u);
+                                // Balanced signed E2M1 nibbles (bit 3 = sign) so dot products are non-zero and finite!
+                                const uint8_t lo_p = uint8_t(1u + ((s * 3u + p + t) % 5u));
+                                const uint8_t hi_n = uint8_t(0x8u | (1u + ((s * 5u + p * 3u + t) % 5u)));
+                                const uint8_t nib_a = uint8_t(lo_p | (hi_n << 4));
+                                const uint8_t nib_b = uint8_t(hi_n | (lo_p << 4));
+                                for (uint32_t b = 0u; b < 512u; ++b) {
+                                    tile[64u + b] = (((b + t) & 1u) == 0u) ? nib_a : nib_b;
+                                }
+                            }
+                            sess.write_dram(0u, p & 7u, slot_addr + (p >> 3) * DS_MXFP4_PAGE_BYTES, page_buf.data(),
+                                            DS_MXFP4_PAGE_BYTES);
+                        }
+                    }
+                }
                 std::vector<uint16_t> test_emb(size_t(kTotalRows) * DS_DIM);
                 for (uint32_t r = 0u; r < kTotalRows; ++r) {
                     for (uint32_t d = 0u; d < DS_DIM; ++d) {
@@ -1156,6 +1180,9 @@ int main(int argc, char **argv) {
                 std::vector<uint16_t> pf32_last_x(4u * DS_DIM);
                 sess.read_dram(0u, 7u, plan.scratch_dram_addr + DS_PF32_X_STREAMS_OFF, pf32_last_x.data(),
                                pf32_last_x.size() * sizeof(uint16_t));
+                std::vector<float> pf32_last_ffn(DS_DIM);
+                sess.read_dram(0u, 7u, plan.scratch_dram_addr + DS_PF32_FFN_ACC_OFF, pf32_last_ffn.data(),
+                               pf32_last_ffn.size() * sizeof(float));
 
                 // 2. Candidate: single DS_OP_STEP_PREFILL_256 (m_rows=40, pos=0, 1L+LMHead)
                 for (uint32_t r = 0u; r < kTotalRows; ++r) {
@@ -1208,6 +1235,28 @@ int main(int argc, char **argv) {
                 sess.read_dram(0u, 39u & 7u,
                                plan.scratch_dram_addr + DS_PF256_X_STREAMS_OFF + (39u >> 3) * (4u * DS_DIM * 2u),
                                pf256_last_x.data(), pf256_last_x.size() * sizeof(uint16_t));
+                std::vector<float> pf256_last_ffn(DS_DIM);
+                sess.read_dram(0u, 39u & 7u,
+                               plan.scratch_dram_addr + DS_PF256_FFN_ACC_OFF + (39u >> 3) * (DS_DIM * 4u),
+                               pf256_last_ffn.data(), pf256_last_ffn.size() * sizeof(float));
+
+                double f_sa = 0.0, f_sb = 0.0, f_sab = 0.0, f_sa2 = 0.0, f_sb2 = 0.0;
+                float ffn_max_abs = 0.0f, ffn_max_diff = 0.0f;
+                for (size_t i = 0; i < pf32_last_ffn.size(); ++i) {
+                    const float a = pf32_last_ffn[i];
+                    const float b = pf256_last_ffn[i];
+                    ffn_max_abs = std::max(ffn_max_abs, std::fabs(b));
+                    ffn_max_diff = std::max(ffn_max_diff, std::fabs(a - b));
+                    f_sa += double(a);
+                    f_sb += double(b);
+                    f_sab += double(a) * double(b);
+                    f_sa2 += double(a) * double(a);
+                    f_sb2 += double(b) * double(b);
+                }
+                const double f_n = double(pf32_last_ffn.size());
+                const double f_num = f_n * f_sab - f_sa * f_sb;
+                const double f_den = std::sqrt((f_n * f_sa2 - f_sa * f_sa) * (f_n * f_sb2 - f_sb * f_sb));
+                const double ffn_pcc = (f_den > 0.0) ? (f_num / f_den) : ((ffn_max_diff == 0.0f) ? 1.0 : 0.0);
 
                 double sum_a = 0.0, sum_b = 0.0, sum_ab = 0.0, sum_a2 = 0.0, sum_b2 = 0.0;
                 uint32_t n_diff = 0u;
@@ -1226,12 +1275,14 @@ int main(int argc, char **argv) {
                 const double den = std::sqrt((n_el * sum_a2 - sum_a * sum_a) * (n_el * sum_b2 - sum_b * sum_b));
                 const double pcc = (den > 0.0) ? (num / den) : ((n_diff == 0u) ? 1.0 : 0.0);
                 std::printf(
-                    "[PASS:SIM] DS_OP_STEP_PREFILL_256 (m_rows=%u, 1L+LMHead) parity vs PREFILL_32: "
-                    "tok=%u/%u logit=%.5f/%.5f pcc=%.6f diff_bf16=%u/%zu cycles=%u\n",
+                    "[PASS:SIM] DS_OP_STEP_PREFILL_256 (m_rows=%u, NON-ZERO MXFP4, 1L+LMHead) parity vs PREFILL_32: "
+                    "tok=%u/%u logit=%.5f/%.5f x_pcc=%.6f diff_bf16=%u/%zu ffn_pcc=%.6f ffn_max_abs=%.4f ffn_max_diff=%.2e cycles=%u\n",
                     kTotalRows, pf256_mb.argmax_token_id, pf32_mb.argmax_token_id, double(pf256_mb.argmax_logit),
-                    double(pf32_mb.argmax_logit), pcc, n_diff, pf32_last_x.size(), pf256_mb.total_cycles);
-                if (pf256_mb.argmax_token_id != pf32_mb.argmax_token_id || pcc < 0.99999) {
-                    throw std::runtime_error("SIM PREFILL_256 vs PREFILL_32 parity FAILED!");
+                    double(pf32_mb.argmax_logit), pcc, n_diff, pf32_last_x.size(), ffn_pcc, double(ffn_max_abs),
+                    double(ffn_max_diff), pf256_mb.total_cycles);
+                if (pf256_mb.argmax_token_id != pf32_mb.argmax_token_id || pcc < 0.99999 || ffn_pcc < 0.99999 ||
+                    ffn_max_abs < 1.0e-4f) {
+                    throw std::runtime_error("SIM PREFILL_256 vs PREFILL_32 NON-ZERO MXFP4 parity FAILED!");
                 }
 
                 // 3. Stage-12A: Exercise use_dram_acc (flags bit 3) + 8-ch striped cpu_miss_out fold!
