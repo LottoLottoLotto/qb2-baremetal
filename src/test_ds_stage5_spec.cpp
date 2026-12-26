@@ -554,22 +554,28 @@ int main(int argc, char **argv) {
             std::printf("[ds-stage5-spec] WARNING: Host NOC-DMA buffer unavailable; falling back to read_l1\n");
         }
 
-        // Stage-13C: Allocate per-chip 12-slot (~60.2 MiB) Host NOC-DMA buffers on ALL 4 chips for
-        // device-initiated 64-core PCIe NOC-DMA expert pull (true 2x6 double-buffered pipeline).
+        // Stage-13C + Stage-15C: Allocate per-chip 12-slot Host NOC-DMA buffers on ALL 4 chips for
+        // device-initiated 120-core dual-NOC PCIe pull; Chip 0 gets 64 MiB so it also fits zero-copy
+        // prefill cpu_miss h_norm (20 MiB) + cpu_miss_out (40 MiB) side-by-side!
         constexpr uint32_t kPciePullBufSlots = DS_PF256_PCIE_PULL_MAX_BATCH;
         constexpr uint32_t kPciePullBufBytes =
             kPciePullBufSlots * uint32_t(ds::DS_EXPERT_CHIP_STAGING_BYTES);
+        constexpr uint32_t kPcieCpuMissMinBytes =
+            DS_PF256_PCIE_CPU_MISS_OUT_OFF + DS_PF256_MAX_ROWS * DS_DIM * uint32_t(sizeof(float));
+        constexpr uint32_t kPciePullBufBytesChip0 =
+            (kPciePullBufBytes >= kPcieCpuMissMinBytes) ? kPciePullBufBytes : (64u * 1024u * 1024u);
         TtQb2Session::HostDmaBuf pcie_pull_buf[4]{};
         bool pcie_pull_ready = sess.is_silicon() && (nchips == 4u);
         if (pcie_pull_ready) {
             for (size_t r = 0; r < nchips; ++r) {
-                pcie_pull_buf[r] = sess.alloc_host_dma_buf(r, kPciePullBufBytes);
+                const uint32_t req_bytes = (r == 0u) ? kPciePullBufBytesChip0 : kPciePullBufBytes;
+                pcie_pull_buf[r] = sess.alloc_host_dma_buf(r, req_bytes);
                 if (pcie_pull_buf[r].ptr == nullptr || pcie_pull_buf[r].noc_addr == 0ull ||
                     pcie_pull_buf[r].pcie_noc0_coord == 0u) {
                     pcie_pull_ready = false;
                     std::printf("[ds-stage5-spec] WARNING: chip %zu PCIe pull HostDmaBuf (%u B) unavailable; "
                                 "falling back to write_dram\n",
-                                r, kPciePullBufBytes);
+                                r, req_bytes);
                     break;
                 }
             }
@@ -588,6 +594,7 @@ int main(int argc, char **argv) {
                 }
             }
         }
+        const bool pcie_cpu_miss_ready = pcie_pull_ready && (pcie_pull_buf[0].size >= kPcieCpuMissMinBytes);
 
         sess.hold_all_brisc();
         for (size_t r = 0; r < nchips; ++r) {
@@ -2777,7 +2784,7 @@ int main(int argc, char **argv) {
         std::vector<float> pf256_ch_cpu_out((DS_PF256_MAX_ROWS / 8u) * DS_DIM);
         auto service_router_handshakes_pf256 = [&](uint32_t total_rows, uint32_t pos_dbg, uint32_t &uniq_sum_out,
                                                    uint64_t &hits_out, uint64_t &cpu_misses_out,
-                                                   CpuMissTiming &cpu_timing_out) {
+                                                   CpuMissTiming &cpu_timing_out, bool use_pcie_cpu_miss) {
             uniq_sum_out = 0u;
             const auto &slot_tbl = store.slot_table();
             const bool parallel = ds::ds_session_parallel_dram_safe(sess);
@@ -2898,52 +2905,76 @@ int main(int argc, char **argv) {
                                       DS_L1_STEP_MB_ADDR + uint32_t(offsetof(DsStepMailbox, slots_ready_seq)), rseq);
                 }
 
-                // Run Zen-5 AVX-512 cold experts (kMaxRows=256) in parallel with shared + hot GDDR6 experts!
+                // Run Zen-5 AVX-512 cold experts in parallel with shared + hot GDDR6 experts!
                 if (num_cold > 0u) {
                     const auto t_c0 = std::chrono::steady_clock::now();
-                    // Bulk-read h_norm across 8 DRAM channels (8 reads of <= 320 KiB instead of 256 small reads!)
-                    for (uint32_t ch = 0u; ch < 8u; ++ch) {
-                        const uint32_t n_ch = (total_rows > ch) ? ((total_rows - 1u - ch) / 8u + 1u) : 0u;
-                        if (n_ch == 0u) continue;
-                        sess.read_dram(0u, ch, plan.scratch_dram_addr + DS_PF256_HNORM_OFF, pf256_ch_hnorm.data(),
-                                       size_t(n_ch) * DS_DIM * sizeof(uint16_t));
-                        for (uint32_t i = 0u; i < n_ch; ++i) {
-                            const uint32_t r = (i << 3) | ch;
-                            std::memcpy(h_norm_cpu.data() + size_t(r) * DS_DIM,
-                                        pf256_ch_hnorm.data() + size_t(i) * DS_DIM, DS_DIM * sizeof(uint16_t));
+                    if (use_pcie_cpu_miss && !use_pcie_stream) {
+                        // Stage-15C: ZERO-COPY h_norm (already pushed to pcie_pull_buf[0] by Chip 0 120 cores!)
+                        // and ZERO-COPY cpu_miss_out (written directly to pcie_pull_buf[0] + 20 MiB for Chip 0 pull!)
+                        std::atomic_thread_fence(std::memory_order_acquire);
+                        const auto *h_norm_dma = reinterpret_cast<const uint16_t *>(
+                            static_cast<const uint8_t *>(pcie_pull_buf[0].ptr) + DS_PF256_PCIE_HNORM_OFF);
+                        auto *cpu_out_dma = reinterpret_cast<float *>(
+                            static_cast<uint8_t *>(pcie_pull_buf[0].ptr) + DS_PF256_PCIE_CPU_MISS_OUT_OFF);
+                        const auto t_c1 = std::chrono::steady_clock::now();
+                        prepacker.set_cpu_busy(true);
+                        cpu_experts.compute_layer(l, h_norm_dma, total_rows, pf256_cold_tasks.data(), num_cold,
+                                                  cpu_out_dma);
+                        prepacker.set_cpu_busy(false);
+                        const auto t_c2 = std::chrono::steady_clock::now();
+                        std::atomic_thread_fence(std::memory_order_release);
+                        sess.write_l1_u32(0u, lead[0],
+                                          DS_L1_STEP_MB_ADDR + uint32_t(offsetof(DsStepMailbox, cpu_miss_seq)), rseq);
+                        const auto t_c3 = std::chrono::steady_clock::now();
+                        cpu_timing_out.rd_ms += std::chrono::duration<double, std::milli>(t_c1 - t_c0).count();
+                        cpu_timing_out.cpu_ms += std::chrono::duration<double, std::milli>(t_c2 - t_c1).count();
+                        cpu_timing_out.wr_ms += std::chrono::duration<double, std::milli>(t_c3 - t_c2).count();
+                        cpu_timing_out.total_ms += std::chrono::duration<double, std::milli>(t_c3 - t_c0).count();
+                    } else {
+                        // BAR4 fallback (simulator or HostDmaBuf unavailable): bulk-read h_norm across 8 DRAM channels
+                        for (uint32_t ch = 0u; ch < 8u; ++ch) {
+                            const uint32_t n_ch = (total_rows > ch) ? ((total_rows - 1u - ch) / 8u + 1u) : 0u;
+                            if (n_ch == 0u) continue;
+                            sess.read_dram(0u, ch, plan.scratch_dram_addr + DS_PF256_HNORM_OFF, pf256_ch_hnorm.data(),
+                                           size_t(n_ch) * DS_DIM * sizeof(uint16_t));
+                            for (uint32_t i = 0u; i < n_ch; ++i) {
+                                const uint32_t r = (i << 3) | ch;
+                                std::memcpy(h_norm_cpu.data() + size_t(r) * DS_DIM,
+                                            pf256_ch_hnorm.data() + size_t(i) * DS_DIM, DS_DIM * sizeof(uint16_t));
+                            }
                         }
-                    }
-                    const auto t_c1 = std::chrono::steady_clock::now();
-                    prepacker.set_cpu_busy(true);
-                    cpu_experts.compute_layer(l, h_norm_cpu.data(), total_rows, pf256_cold_tasks.data(), num_cold,
-                                              cpu_out_f32.data());
-                    prepacker.set_cpu_busy(false);
-                    const auto t_c2 = std::chrono::steady_clock::now();
-                    // Stage-12A: Write cpu_miss_out striped across all 8 DRAM channels (ch=r&7, off=(r>>3)*20480)!
-                    for (uint32_t ch = 0u; ch < 8u; ++ch) {
-                        const uint32_t n_ch = (total_rows > ch) ? ((total_rows - 1u - ch) / 8u + 1u) : 0u;
-                        if (n_ch == 0u) continue;
-                        for (uint32_t i = 0u; i < n_ch; ++i) {
-                            const uint32_t r = (i << 3) | ch;
-                            std::memcpy(pf256_ch_cpu_out.data() + size_t(i) * DS_DIM,
-                                        cpu_out_f32.data() + size_t(r) * DS_DIM, DS_DIM * sizeof(float));
+                        const auto t_c1 = std::chrono::steady_clock::now();
+                        prepacker.set_cpu_busy(true);
+                        cpu_experts.compute_layer(l, h_norm_cpu.data(), total_rows, pf256_cold_tasks.data(), num_cold,
+                                                  cpu_out_f32.data());
+                        prepacker.set_cpu_busy(false);
+                        const auto t_c2 = std::chrono::steady_clock::now();
+                        // Stage-12A: Write cpu_miss_out striped across all 8 DRAM channels (ch=r&7, off=(r>>3)*20480)!
+                        for (uint32_t ch = 0u; ch < 8u; ++ch) {
+                            const uint32_t n_ch = (total_rows > ch) ? ((total_rows - 1u - ch) / 8u + 1u) : 0u;
+                            if (n_ch == 0u) continue;
+                            for (uint32_t i = 0u; i < n_ch; ++i) {
+                                const uint32_t r = (i << 3) | ch;
+                                std::memcpy(pf256_ch_cpu_out.data() + size_t(i) * DS_DIM,
+                                            cpu_out_f32.data() + size_t(r) * DS_DIM, DS_DIM * sizeof(float));
+                            }
+                            sess.write_dram(0u, ch, plan.scratch_dram_addr + DS_PF256_CPU_MISS_OUT_OFF,
+                                            pf256_ch_cpu_out.data(), size_t(n_ch) * DS_DIM * sizeof(float));
                         }
-                        sess.write_dram(0u, ch, plan.scratch_dram_addr + DS_PF256_CPU_MISS_OUT_OFF,
-                                        pf256_ch_cpu_out.data(), size_t(n_ch) * DS_DIM * sizeof(float));
+                        for (uint32_t ch = 0u; ch < 8u; ++ch) {
+                            if (total_rows <= ch) continue;
+                            uint32_t dram_fence = 0u;
+                            sess.read_dram(0u, ch, plan.scratch_dram_addr + DS_PF256_CPU_MISS_OUT_OFF, &dram_fence,
+                                           sizeof(dram_fence));
+                        }
+                        sess.write_l1_u32(0u, lead[0],
+                                          DS_L1_STEP_MB_ADDR + uint32_t(offsetof(DsStepMailbox, cpu_miss_seq)), rseq);
+                        const auto t_c3 = std::chrono::steady_clock::now();
+                        cpu_timing_out.rd_ms += std::chrono::duration<double, std::milli>(t_c1 - t_c0).count();
+                        cpu_timing_out.cpu_ms += std::chrono::duration<double, std::milli>(t_c2 - t_c1).count();
+                        cpu_timing_out.wr_ms += std::chrono::duration<double, std::milli>(t_c3 - t_c2).count();
+                        cpu_timing_out.total_ms += std::chrono::duration<double, std::milli>(t_c3 - t_c0).count();
                     }
-                    for (uint32_t ch = 0u; ch < 8u; ++ch) {
-                        if (total_rows <= ch) continue;
-                        uint32_t dram_fence = 0u;
-                        sess.read_dram(0u, ch, plan.scratch_dram_addr + DS_PF256_CPU_MISS_OUT_OFF, &dram_fence,
-                                       sizeof(dram_fence));
-                    }
-                    sess.write_l1_u32(0u, lead[0],
-                                      DS_L1_STEP_MB_ADDR + uint32_t(offsetof(DsStepMailbox, cpu_miss_seq)), rseq);
-                    const auto t_c3 = std::chrono::steady_clock::now();
-                    cpu_timing_out.rd_ms += std::chrono::duration<double, std::milli>(t_c1 - t_c0).count();
-                    cpu_timing_out.cpu_ms += std::chrono::duration<double, std::milli>(t_c2 - t_c1).count();
-                    cpu_timing_out.wr_ms += std::chrono::duration<double, std::milli>(t_c3 - t_c2).count();
-                    cpu_timing_out.total_ms += std::chrono::duration<double, std::milli>(t_c3 - t_c0).count();
                 }
             }
         };
@@ -2982,18 +3013,20 @@ int main(int argc, char **argv) {
                 sess.read_dram(chip, 0u, plan.scratch_dram_addr + DS_PF256_EMBED_IN_OFF, &fence_u32, sizeof(fence_u32));
             });
             ++step_seq;
+            const bool use_pcie_cpu_miss =
+                pcie_cpu_miss_ready && (total_rows <= DS_PF256_MAX_ROWS) && (total_rows < 4096u);
             DsStepMailbox cmd{};
             cmd.op = DS_OP_STEP_PREFILL_256;
             cmd.m_rows = total_rows;
             cmd.start_pos = pos_base;
             cmd.max_layers = DS_NUM_LAYERS;
-            cmd.flags = (do_lm ? 1u : 0u) | extra_pf_flags;
+            cmd.flags = (do_lm ? 1u : 0u) | extra_pf_flags | (use_pcie_cpu_miss ? DS_PF_FLAG_PCIE_CPU_MISS : 0u);
             for (size_t chp = 0; chp < 4; ++chp) {
                 sess.write_l1(chp, lead[chp], DS_L1_STEP_MB_ADDR + 8u, reinterpret_cast<const uint8_t *>(&cmd) + 8u, 56u);
                 sess.write_l1_u32(chp, lead[chp], DS_L1_STEP_MB_ADDR, step_seq);
             }
             service_router_handshakes_pf256(total_rows, pos_base, uniq_sum_out, hits_out, cpu_misses_out,
-                                            cpu_timing_out);
+                                            cpu_timing_out, use_pcie_cpu_miss);
             if (!wait_done(sess, lead, 4u, step_seq, 120000)) {
                 throw std::runtime_error("Timeout waiting for DS_OP_STEP_PREFILL_256 (total_rows=" +
                                          std::to_string(total_rows) + ") at pos=" + std::to_string(pos_base));

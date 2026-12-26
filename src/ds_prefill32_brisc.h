@@ -3170,7 +3170,8 @@ static inline uint32_t pf256_hu_off(uint32_t scr, uint32_t u, uint32_t g) {
 }
 
 // ============================================================================
-// Stage-13C: Device-Initiated 64-Core PCIe NOC-DMA Expert Pull (Host RAM -> L1 -> GDDR6)
+// Stage-13C + Stage-15C: Device-Initiated 120-Core Dual-NOC PCIe NOC-DMA Expert Pull
+// (Host RAM -> L1 via NOC0 PCIe read, L1 -> GDDR6 via NOC1 DRAM write: full-duplex!)
 // ============================================================================
 [[gnu::noinline, gnu::optimize("Os")]] static void pf256_pull_pcie_batch(uint32_t count, uint32_t buf_base_idx,
                                                                           const uint32_t *slot_addrs) {
@@ -3181,23 +3182,23 @@ static inline uint32_t pf256_hu_off(uint32_t scr, uint32_t u, uint32_t g) {
     }
     const uint32_t rank = c.core_rank;
     const uint32_t nc = c.num_cores;
-    const uint32_t n_sub = (nc >= 64u) ? 8u : 1u;
+    const uint32_t n_sub = nc >> 3; // 15 cores/ch on 120-core silicon (all 120 cores active!), 1/ch on 8-core sim
     const uint32_t active_cores = 8u * n_sub;
-    if (rank >= active_cores) {
+    if (n_sub == 0u || rank >= active_cores) {
         return;
     }
 
     const uint32_t ch = rank & 7u;
     const uint32_t sub = rank >> 3;
     const uint32_t n_pages = (ch < 4u) ? 68u : 67u;
-    const uint32_t dram_noc0 = c.dram_noc0[ch];
+    const uint32_t dram_noc1 = c.dram_noc1[ch];
     const uint64_t pcie_base64 = uint64_t(c.pcie_pull_noc_lo) | (uint64_t(c.pcie_pull_noc_hi) << 32);
     const uint64_t ch_base_off = uint64_t(ch) * uint64_t(DS_EXPERT_BANK_STRIDE_FW);
     const uint32_t vc_rd = rank & 3u;
     const uint32_t vc_wr = rank & 3u;
 
     uint32_t rd_issued = PHYS_RD32(kNoc0RdResp);
-    uint32_t wr_issued = PHYS_RD32(kNoc0WrAck);
+    uint32_t wr_issued = PHYS_RD32(kNoc1WrAck);
     uint32_t slot_rd_target[2] = {0u, 0u};
     uint32_t slot_wr_target[2] = {0u, 0u};
     bool slot_wr_pending[2] = {false, false};
@@ -3211,8 +3212,7 @@ static inline uint32_t pf256_hu_off(uint32_t scr, uint32_t u, uint32_t g) {
     auto issue_read = [&](uint32_t slot, uint32_t e_idx, uint32_t p_idx) {
         if (slot_wr_pending[slot]) {
             const uint32_t wr_id = 9u + slot;
-            while ((int32_t)(PHYS_RD32(kNoc0WrAck) - slot_wr_target[slot]) < 0 || !noc_id_idle(kNoc0, wr_id)) {
-            }
+            noc1_wait_wr_ack(slot_wr_target[slot], wr_id);
             slot_wr_pending[slot] = false;
         }
         const uint64_t host_addr = pcie_base64 +
@@ -3228,7 +3228,7 @@ static inline uint32_t pf256_hu_off(uint32_t scr, uint32_t u, uint32_t g) {
     issue_read(cur_slot, cur_e, cur_p);
 
     while (cur_e < count) {
-        // Compute next (next_e, next_p) owned by this core
+        // Compute next (next_e, next_p) owned by this core (n_sub <= 15 < 67 == min(n_pages))
         uint32_t next_e = cur_e;
         uint32_t next_p = cur_p + n_sub;
         if (next_p >= n_pages) {
@@ -3245,11 +3245,11 @@ static inline uint32_t pf256_hu_off(uint32_t scr, uint32_t u, uint32_t g) {
         }
         FENCE();
 
-        // Write 9,216 B page from cur_slot -> GDDR6 channel `ch` (async, overlapped with next PCIe read!)
+        // Write 9,216 B page from cur_slot -> GDDR6 channel `ch` via NOC1 (full-duplex with NOC0 PCIe read!)
         const uint32_t src_l1 = DS_L1_MXFP4_EXP_ADDR + cur_slot * 16384u;
         const uint32_t dram_dst = slot_addrs[cur_e] + cur_p * DS_MXFP4_PAGE_BYTES;
         const uint32_t wr_id = 9u + cur_slot;
-        noc0_write_async(dram_noc0, dram_dst, src_l1, DS_MXFP4_PAGE_BYTES, wr_id, vc_wr);
+        noc1_write_async(dram_noc1, dram_dst, src_l1, DS_MXFP4_PAGE_BYTES, wr_id, vc_wr);
         ++wr_issued;
         slot_wr_target[cur_slot] = wr_issued;
         slot_wr_pending[cur_slot] = true;
@@ -3259,12 +3259,151 @@ static inline uint32_t pf256_hu_off(uint32_t scr, uint32_t u, uint32_t g) {
         cur_slot = next_slot;
     }
 
-    // Drain all in-flight DRAM writes before sync_chip()
+    // Drain all in-flight NOC1 DRAM writes before sync_chip()
+    if (slot_wr_pending[0]) {
+        noc1_wait_wr_ack(slot_wr_target[0], 9u);
+    }
+    if (slot_wr_pending[1]) {
+        noc1_wait_wr_ack(slot_wr_target[1], 10u);
+    }
+    FENCE();
+}
+
+// ============================================================================
+// Stage-15C: Device-Initiated 120-Core Dual-NOC Push of h_norm (GDDR6 NOC1 -> HostDmaBuf NOC0)
+// ============================================================================
+[[gnu::noinline, gnu::optimize("Os")]] static void pf256_push_hnorm_pcie(uint32_t total_rows) {
+    const volatile DsDecodeConfig &c = cfg_ro();
+    const uint32_t pcie_noc0 = c.pcie_pull_pcie_noc0;
+    const uint32_t rank = c.core_rank;
+    const uint32_t nc = c.num_cores;
+    if (c.chip_rank != 0u || pcie_noc0 == 0u || total_rows == 0u || rank >= total_rows) {
+        return;
+    }
+
+    constexpr uint32_t kRowBytes = DS_DIM * 2u; // 10,240 B BF16 (<= 16,384 B single NOC1 read)
+    const uint32_t scr = c.scratch_dram_addr;
+    const uint64_t pcie_base64 =
+        (uint64_t(c.pcie_pull_noc_lo) | (uint64_t(c.pcie_pull_noc_hi) << 32)) + uint64_t(DS_PF256_PCIE_HNORM_OFF);
+    const uint32_t vc = rank & 3u;
+
+    uint32_t rd_issued = PHYS_RD32(kNoc1RdResp);
+    uint32_t wr_issued = PHYS_RD32(kNoc0WrAck);
+    uint32_t slot_rd_target[2] = {0u, 0u};
+    uint32_t slot_wr_target[2] = {0u, 0u};
+    bool slot_wr_pending[2] = {false, false};
+
+    auto issue_read = [&](uint32_t slot, uint32_t row) {
+        if (slot_wr_pending[slot]) {
+            noc0_wait_wr_ack(slot_wr_target[slot], 9u + slot);
+            slot_wr_pending[slot] = false;
+        }
+        const uint32_t dst_l1 = DS_L1_MXFP4_EXP_ADDR + slot * 16384u;
+        const uint32_t dram_src = scr + DS_PF256_HNORM_OFF + (row >> 3) * kRowBytes;
+        noc1_read_chunked(c.dram_noc1[row & 7u], dram_src, dst_l1, kRowBytes, slot, vc, rd_issued);
+        slot_rd_target[slot] = rd_issued;
+    };
+
+    uint32_t cur_r = rank;
+    uint32_t cur_slot = 0u;
+    issue_read(cur_slot, cur_r);
+
+    while (cur_r < total_rows) {
+        const uint32_t next_r = cur_r + nc;
+        const uint32_t next_slot = cur_slot ^ 1u;
+        if (next_r < total_rows) {
+            issue_read(next_slot, next_r);
+        }
+
+        while ((int32_t)(PHYS_RD32(kNoc1RdResp) - slot_rd_target[cur_slot]) < 0 || !noc_id_idle(kNoc1, cur_slot)) {
+        }
+        FENCE();
+
+        const uint32_t src_l1 = DS_L1_MXFP4_EXP_ADDR + cur_slot * 16384u;
+        const uint64_t host_dst = pcie_base64 + uint64_t(cur_r) * uint64_t(kRowBytes);
+        noc0_write_64_chunked(pcie_noc0, host_dst, src_l1, kRowBytes, 9u + cur_slot, vc, wr_issued);
+        slot_wr_target[cur_slot] = wr_issued;
+        slot_wr_pending[cur_slot] = true;
+
+        cur_r = next_r;
+        cur_slot = next_slot;
+    }
+
     if (slot_wr_pending[0]) {
         noc0_wait_wr_ack(slot_wr_target[0], 9u);
     }
     if (slot_wr_pending[1]) {
         noc0_wait_wr_ack(slot_wr_target[1], 10u);
+    }
+    FENCE();
+}
+
+// ============================================================================
+// Stage-15C: Device-Initiated 120-Core Dual-NOC Pull of cpu_miss_out (HostDmaBuf NOC0 -> GDDR6 NOC1)
+// ============================================================================
+[[gnu::noinline, gnu::optimize("Os")]] static void pf256_pull_cpu_miss_pcie(uint32_t total_rows) {
+    const volatile DsDecodeConfig &c = cfg_ro();
+    const uint32_t pcie_noc0 = c.pcie_pull_pcie_noc0;
+    const uint32_t rank = c.core_rank;
+    const uint32_t nc = c.num_cores;
+    if (c.chip_rank != 0u || pcie_noc0 == 0u || total_rows == 0u || rank >= total_rows) {
+        return;
+    }
+
+    constexpr uint32_t kRowBytes = DS_DIM * 4u; // 20,480 B FP32
+    constexpr uint32_t kSlotStride = 24576u;    // 24 KiB >= 20,480 B (2 slots = 48 KiB <= 224 KiB)
+    const uint32_t scr = c.scratch_dram_addr;
+    const uint64_t pcie_base64 =
+        (uint64_t(c.pcie_pull_noc_lo) | (uint64_t(c.pcie_pull_noc_hi) << 32)) + uint64_t(DS_PF256_PCIE_CPU_MISS_OUT_OFF);
+    const uint32_t vc = rank & 3u;
+
+    uint32_t rd_issued = PHYS_RD32(kNoc0RdResp);
+    uint32_t wr_issued = PHYS_RD32(kNoc1WrAck);
+    uint32_t slot_rd_target[2] = {0u, 0u};
+    uint32_t slot_wr_target[2] = {0u, 0u};
+    bool slot_wr_pending[2] = {false, false};
+
+    auto issue_read = [&](uint32_t slot, uint32_t row) {
+        if (slot_wr_pending[slot]) {
+            noc1_wait_wr_ack(slot_wr_target[slot], 9u + slot);
+            slot_wr_pending[slot] = false;
+        }
+        const uint32_t dst_l1 = DS_L1_MXFP4_EXP_ADDR + slot * kSlotStride;
+        const uint64_t host_src = pcie_base64 + uint64_t(row) * uint64_t(kRowBytes);
+        noc0_read_64_chunked(pcie_noc0, host_src, dst_l1, kRowBytes, slot, vc, rd_issued);
+        slot_rd_target[slot] = rd_issued;
+    };
+
+    uint32_t cur_r = rank;
+    uint32_t cur_slot = 0u;
+    issue_read(cur_slot, cur_r);
+
+    while (cur_r < total_rows) {
+        const uint32_t next_r = cur_r + nc;
+        const uint32_t next_slot = cur_slot ^ 1u;
+        if (next_r < total_rows) {
+            issue_read(next_slot, next_r);
+        }
+
+        while ((int32_t)(PHYS_RD32(kNoc0RdResp) - slot_rd_target[cur_slot]) < 0 || !noc_id_idle(kNoc0, cur_slot)) {
+        }
+        FENCE();
+
+        const uint32_t src_l1 = DS_L1_MXFP4_EXP_ADDR + cur_slot * kSlotStride;
+        const uint32_t dram_dst = scr + DS_PF256_CPU_MISS_OUT_OFF + (cur_r >> 3) * kRowBytes;
+        noc1_write_chunked(c.dram_noc1[cur_r & 7u], dram_dst, src_l1, kRowBytes, 9u + cur_slot, vc, wr_issued);
+        slot_wr_target[cur_slot] = wr_issued;
+        slot_wr_pending[cur_slot] = true;
+
+        cur_r = next_r;
+        cur_slot = next_slot;
+    }
+
+    if (slot_wr_pending[0]) {
+        noc1_wait_wr_ack(slot_wr_target[0], 9u);
+    }
+    if (slot_wr_pending[1]) {
+        noc1_wait_wr_ack(slot_wr_target[1], 10u);
     }
     FENCE();
 }
@@ -3287,6 +3426,8 @@ static inline uint32_t pf256_hu_off(uint32_t scr, uint32_t u, uint32_t g) {
     const bool force_scalar_attn = (cmd.flags & 4u) != 0u;
     const bool use_dram_acc = (total_rows > 256u) || ((cmd.flags & 8u) != 0u);
     const bool fast_topk4 = (cmd.flags & DS_PF_FLAG_FAST_TOPK4) != 0u;
+    const bool use_pcie_cpu_miss =
+        ((cmd.flags & DS_PF_FLAG_PCIE_CPU_MISS) != 0u) && (c.chip_rank == 0u) && (c.pcie_pull_pcie_noc0 != 0u);
     const bool use_fused_rtr_sh = (nc >= 96u && n_chunks >= 2u);
 
     uint32_t t_prev = wall_clock();
@@ -3592,9 +3733,15 @@ static inline uint32_t pf256_hu_off(uint32_t scr, uint32_t u, uint32_t g) {
 
         // Phase B0: Deduplicate ALL total_rows * 6 router picks -> write DsPf256RouterOut & ring router_seq!
         // Rings BEFORE Shared MLP so Host slot lookup + Zen-5 AVX-512 cold misses overlap with Shared MLP!
+        // Stage-15C: When use_pcie_cpu_miss (Chip 0), push h_norm (GDDR6 NOC1 -> HostDmaBuf NOC0) across all 120 cores
+        // BEFORE ringing router_seq so Host reads h_norm ZERO-COPY!
         uint32_t n_uniq_layer = 0u;
         {
             const uint32_t ts = wall_clock();
+            if (use_pcie_cpu_miss) {
+                pf256_push_hnorm_pcie(total_rows);
+            }
+            uint32_t rseq = 0u;
             if (rank == 0u) {
                 noc0_read_sync(c.dram_noc0[0], scr + DS_PF256_STATE_OFF + 0x40000u, DS_L1_SCRATCH_ADDR,
                                n_chunks * 1536u);
@@ -3622,7 +3769,7 @@ static inline uint32_t pf256_hu_off(uint32_t scr, uint32_t u, uint32_t g) {
                         rout->unique_experts[n_u++] = uint16_t(e);
                     }
                 }
-                const uint32_t rseq = mb.router_seq + 1u;
+                rseq = mb.router_seq + 1u;
                 rout->router_seq = rseq;
                 rout->router_layer = l;
                 rout->num_unique_experts = n_u;
@@ -3636,11 +3783,17 @@ static inline uint32_t pf256_hu_off(uint32_t scr, uint32_t u, uint32_t g) {
                 mb.num_unique_experts = n_u;
                 mb.next_layer_hint_cnt = 0u;
                 FENCE();
-                mb.router_seq = rseq;
-                FENCE();
-                router_cyc += uint64_t(wall_clock() - ts);
+                if (!use_pcie_cpu_miss) {
+                    mb.router_seq = rseq;
+                    FENCE();
+                }
             }
             sync_chip();
+            if (use_pcie_cpu_miss && rank == 0u) {
+                mb.router_seq = rseq;
+                FENCE();
+            }
+            if (rank == 0u) router_cyc += uint64_t(wall_clock() - ts);
         }
 
         // Phase B1: Overlapped Shared Expert MLP -> writes directly to DS_PF256_FFN_ACC_OFF!
@@ -4057,6 +4210,12 @@ static inline uint32_t pf256_hu_off(uint32_t scr, uint32_t u, uint32_t g) {
         }
         sync_chip();
         const bool layer_has_cpu_miss = (*(const volatile uint32_t *)DS_L1_SCALAR_ADDR != 0u);
+
+        // Stage-15C: Pull cpu_miss_out from Chip 0 HostDmaBuf (NOC0 PCIe read -> L1 -> NOC1 GDDR6 write) across all 120 cores!
+        if (layer_has_cpu_miss && use_pcie_cpu_miss) {
+            pf256_pull_cpu_miss_pcie(total_rows);
+            sync_chip();
+        }
 
         if (nc >= 20u) {
             if (rank < 20u) {

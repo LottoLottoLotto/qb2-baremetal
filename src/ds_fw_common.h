@@ -192,6 +192,10 @@
 #define DS_EXPERT_BANK_STRIDE_FW     626688u  // 68 * 9,216 B per-channel stride
 #define DS_EXPERT_CHIP_STAGING_FW    5013504u // 8 * 626,688 B per-chip staging bytes
 
+// Stage-15C: Chip 0 HostDmaBuf offsets for zero-copy prefill cpu_miss h_norm (20 MiB) & cpu_miss_out (40 MiB)
+#define DS_PF256_PCIE_HNORM_OFF        0x0000000u // [total_rows, 5120] BF16 row-major (max 20.00 MiB)
+#define DS_PF256_PCIE_CPU_MISS_OUT_OFF 0x1400000u // [total_rows, 5120] FP32 row-major (max 40.00 MiB, ends 0x3C00000 = 60 MiB)
+
 // Boot sentinel written to DsStepMailbox::done on Lead Core 0 after all 120 cores + 4 workers are ready.
 #define DS_BOOT_READY_MAGIC 0xB007D541u
 
@@ -240,6 +244,7 @@
 
 // Step / Prefill flags in DsStepMailbox::flags
 #define DS_PF_FLAG_FAST_TOPK4       (1u << 4) // Cold prefill fast mode: select top-4 routed experts (renormalized)
+#define DS_PF_FLAG_PCIE_CPU_MISS    (1u << 5) // Stage-15C: Device NOC-DMA push h_norm / pull cpu_miss_out via Chip 0 HostDmaBuf
 
 // ============================================================================
 // Shared Host/Device ABI Structs

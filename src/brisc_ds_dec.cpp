@@ -201,6 +201,40 @@ static inline void noc0_read_chunked(uint32_t src_coord, uint32_t src_addr, uint
     FENCE();
 }
 
+[[gnu::noinline, gnu::optimize("Os")]] static void noc1_read_raw(uint32_t src_coord, uint32_t src_addr,
+                                                                  uint32_t dst_l1, uint32_t bytes, uint32_t id,
+                                                                  uint32_t vc) {
+    const uint32_t base = kNoc1 + 0u * NOC_CMD_BUF_OFFSET;
+    g_noc1_active |= (1u << id);
+    while (PHYS_RD32(base + NOC_CMD_CTRL) != 0u) {
+    }
+    PHYS_WR32(base + NOC_TARG_ADDR_LO, src_addr);
+    PHYS_WR32(base + NOC_TARG_ADDR_MID, 0u);
+    PHYS_WR32(base + NOC_TARG_ADDR_HI, src_coord);
+    PHYS_WR32(base + NOC_RET_ADDR_LO, dst_l1);
+    PHYS_WR32(base + NOC_RET_ADDR_MID, 0u);
+    PHYS_WR32(base + NOC_RET_ADDR_HI, g_my_noc1);
+    PHYS_WR32(base + NOC_PACKET_TAG, id << 10);
+    PHYS_WR32(base + NOC_CTRL, 0x10u | 0x80u | ((vc & 3u) << 13));
+    PHYS_WR32(base + NOC_AT_LEN_BE, bytes);
+    PHYS_WR32(base + NOC_CMD_CTRL, 1u);
+}
+
+static inline void noc1_read_chunked(uint32_t src_coord, uint32_t src_addr, uint32_t dst_l1, uint32_t bytes,
+                                     uint32_t id, uint32_t vc, uint32_t &rd_issued) {
+    constexpr uint32_t kMaxChunk = 16384u;
+    uint32_t off = 0u;
+    while (off < bytes) {
+        while ((int32_t)(rd_issued - PHYS_RD32(kNoc1RdResp)) >= 6) {
+        }
+        const uint32_t rem = bytes - off;
+        const uint32_t c = (rem > kMaxChunk) ? kMaxChunk : rem;
+        noc1_read_raw(src_coord, src_addr + off, dst_l1 + off, c, id, vc);
+        ++rd_issued;
+        off += c;
+    }
+}
+
 [[gnu::noinline, gnu::optimize("Os")]] static void noc1_read_sync(uint32_t src_coord, uint32_t src_addr,
                                                                    uint32_t dst_l1, uint32_t bytes) {
     const uint32_t base = kNoc1 + 0u * NOC_CMD_BUF_OFFSET;
@@ -333,6 +367,41 @@ static inline void noc0_read_64_chunked(uint32_t src_coord, uint64_t src_addr64,
     }
 }
 
+// Stage-15C: 64-bit NOC0 Device-to-Host PCIe DMA write (async chunked, <= 8192 B/chunk, non-posted).
+[[gnu::noinline, gnu::optimize("Os")]] static void noc0_write_64_raw(uint32_t dst_coord, uint64_t dst_addr64,
+                                                                      uint32_t src_l1, uint32_t bytes, uint32_t id,
+                                                                      uint32_t vc) {
+    const uint32_t base = kNoc0 + 1u * NOC_CMD_BUF_OFFSET;
+    g_noc0_active |= (1u << id);
+    while (PHYS_RD32(base + NOC_CMD_CTRL) != 0u) {
+    }
+    PHYS_WR32(base + NOC_TARG_ADDR_LO, src_l1);
+    PHYS_WR32(base + NOC_TARG_ADDR_MID, 0u);
+    PHYS_WR32(base + NOC_TARG_ADDR_HI, g_my_noc0);
+    PHYS_WR32(base + NOC_RET_ADDR_LO, uint32_t(dst_addr64));
+    PHYS_WR32(base + NOC_RET_ADDR_MID, uint32_t(dst_addr64 >> 32));
+    PHYS_WR32(base + NOC_RET_ADDR_HI, dst_coord);
+    PHYS_WR32(base + NOC_PACKET_TAG, id << 10);
+    PHYS_WR32(base + NOC_CTRL, 0x02u | 0x10u | 0x80u | ((vc & 3u) << 13));
+    PHYS_WR32(base + NOC_AT_LEN_BE, bytes);
+    PHYS_WR32(base + NOC_CMD_CTRL, 1u);
+}
+
+static inline void noc0_write_64_chunked(uint32_t dst_coord, uint64_t dst_addr64, uint32_t src_l1, uint32_t bytes,
+                                         uint32_t id, uint32_t vc, uint32_t &wr_issued) {
+    constexpr uint32_t kMaxPcieWr = 8192u;
+    uint32_t off = 0u;
+    while (off < bytes) {
+        while ((int32_t)(wr_issued - PHYS_RD32(kNoc0WrAck)) >= 6) {
+        }
+        const uint32_t rem = bytes - off;
+        const uint32_t c = (rem > kMaxPcieWr) ? kMaxPcieWr : rem;
+        noc0_write_64_raw(dst_coord, dst_addr64 + uint64_t(off), src_l1 + off, c, id, vc);
+        ++wr_issued;
+        off += c;
+    }
+}
+
 // Push h_norm (+0x00000) and router mailbox slice (+0x10000) to Host RAM on Chip 0 Lead Core 0 before ringing router_seq.
 [[gnu::noinline, gnu::optimize("Os")]] static void push_router_host_dma(uint32_t h_norm_l1, uint32_t h_norm_bytes) {
     const volatile DsDecodeConfig &c = cfg_ro();
@@ -413,6 +482,26 @@ static inline void noc0_wait_wr_ack(uint32_t expected_ack, uint32_t id = 9u) {
     PHYS_WR32(base + NOC_CTRL, 0x02u | 0x10u | 0x80u | ((vc & 3u) << 13));
     PHYS_WR32(base + NOC_AT_LEN_BE, bytes);
     PHYS_WR32(base + NOC_CMD_CTRL, 1u);
+}
+
+static inline void noc1_write_chunked(uint32_t dst_coord, uint32_t dst_addr, uint32_t src_l1, uint32_t bytes,
+                                      uint32_t id, uint32_t vc, uint32_t &wr_issued) {
+    constexpr uint32_t kMaxChunk = 16384u;
+    uint32_t off = 0u;
+    while (off < bytes) {
+        while ((int32_t)(wr_issued - PHYS_RD32(kNoc1WrAck)) >= 6) {
+        }
+        const uint32_t rem = bytes - off;
+        const uint32_t c = (rem > kMaxChunk) ? kMaxChunk : rem;
+        noc1_write_async(dst_coord, dst_addr + off, src_l1 + off, c, id, vc);
+        ++wr_issued;
+        off += c;
+    }
+}
+
+static inline void noc1_wait_wr_ack(uint32_t expected_ack, uint32_t id = 9u) {
+    while ((int32_t)(PHYS_RD32(kNoc1WrAck) - expected_ack) < 0 || !noc_id_idle(kNoc1, id)) {
+    }
 }
 
 [[maybe_unused, gnu::noinline, gnu::optimize("Os")]] static void noc1_write_sync(uint32_t dst_coord, uint32_t dst_addr,
