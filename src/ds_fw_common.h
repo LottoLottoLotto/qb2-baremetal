@@ -385,7 +385,7 @@ struct alignas(64) DsMxfp4OpDesc {
     uint32_t exp_out_l1;     // L1 destination for expanded weight tiles (DS_L1_MXFP4_EXP_ADDR)
     uint32_t mm_out_l1;      // L1 destination for FP32 matmul output (DS_L1_OUT_RING_ADDR)
     uint32_t k_tiles;        // K tiles for MVMUL (multiple of 4)
-    uint32_t layout_mode;    // 0 = w1/w3/w2[0..15] (2 strips x 512 cols), 1 = w2[16..17] (16 strips x 64 cols)
+    uint32_t layout_mode;    // 0 = w1/w3 (2 strips x P*512 cols), 1 = w2[16..17] (16 strips x 64 cols), 2 = w2[0..15] (2*P strips x 512 cols)
     uint32_t _pad[5];
 };
 static_assert(sizeof(DsMxfp4OpDesc) <= 256u, "DsMxfp4OpDesc exceeds 256 B");

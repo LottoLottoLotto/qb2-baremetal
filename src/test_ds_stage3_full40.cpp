@@ -234,6 +234,7 @@ void stage_engram_rows(TtQb2Session &sess, const ds::DsSafetensors &st, const En
 
 bool wait_done(TtQb2Session &sess, const uint32_t lead[4], uint32_t want, int timeout_ms) {
     const auto t0 = std::chrono::steady_clock::now();
+    uint32_t spins = 0u;
     for (;;) {
         bool all = true;
         for (size_t r = 0; r < 4; ++r) {
@@ -243,27 +244,30 @@ bool wait_done(TtQb2Session &sess, const uint32_t lead[4], uint32_t want, int ti
             }
         }
         if (all) return true;
-        const auto ms =
-            std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
-        if (ms > timeout_ms) {
-            for (size_t r = 0; r < 4; ++r) {
-                const uint32_t rseq =
-                    sess.read_l1_u32(r, lead[r], DS_L1_STEP_MB_ADDR + uint32_t(offsetof(DsStepMailbox, router_seq)));
-                const uint32_t rlay =
-                    sess.read_l1_u32(r, lead[r], DS_L1_STEP_MB_ADDR + uint32_t(offsetof(DsStepMailbox, router_layer)));
-                const uint32_t sseq = sess.read_l1_u32(
-                    r, lead[r], DS_L1_STEP_MB_ADDR + uint32_t(offsetof(DsStepMailbox, slots_ready_seq)));
-                std::fprintf(stderr, "  [timeout] chip %zu router_layer=%u router_seq=%u slots_ready=%u\n",
-                             r, rlay, rseq, sseq);
+        if (++spins > 256u) {
+            const auto ms =
+                std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+            if (ms > timeout_ms) {
+                for (size_t r = 0; r < 4; ++r) {
+                    const uint32_t rseq =
+                        sess.read_l1_u32(r, lead[r], DS_L1_STEP_MB_ADDR + uint32_t(offsetof(DsStepMailbox, router_seq)));
+                    const uint32_t rlay =
+                        sess.read_l1_u32(r, lead[r], DS_L1_STEP_MB_ADDR + uint32_t(offsetof(DsStepMailbox, router_layer)));
+                    const uint32_t sseq = sess.read_l1_u32(
+                        r, lead[r], DS_L1_STEP_MB_ADDR + uint32_t(offsetof(DsStepMailbox, slots_ready_seq)));
+                    std::fprintf(stderr, "  [timeout] chip %zu router_layer=%u router_seq=%u slots_ready=%u\n",
+                                 r, rlay, rseq, sseq);
+                }
+                return false;
             }
-            return false;
+            if (ms >= 5) usleep(20);
         }
-        usleep(20);
     }
 }
 
 bool wait_router_seq(TtQb2Session &sess, const uint32_t lead[4], uint32_t want, int timeout_ms) {
     const auto t0 = std::chrono::steady_clock::now();
+    uint32_t spins = 0u;
     for (;;) {
         bool all = true;
         for (size_t r = 0; r < 4; ++r) {
@@ -274,10 +278,12 @@ bool wait_router_seq(TtQb2Session &sess, const uint32_t lead[4], uint32_t want, 
             }
         }
         if (all) return true;
-        const auto ms =
-            std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
-        if (ms > timeout_ms) return false;
-        usleep(10);
+        if (++spins > 256u) {
+            const auto ms =
+                std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+            if (ms > timeout_ms) return false;
+            if (ms >= 5) usleep(10);
+        }
     }
 }
 

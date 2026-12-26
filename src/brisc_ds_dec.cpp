@@ -81,6 +81,7 @@ static uint32_t g_my_noc0 = 0u;
 static uint32_t g_my_noc1 = 0u;
 static uint32_t g_noc0_active = 0u;
 static uint32_t g_noc1_active = 0u;
+static uint32_t g_tensix_mode = 0u; // 0 = unknown, 1 = BFP8 MVMUL, 2 = MXFP4 expand
 
 static inline const volatile DsDecodeConfig &cfg_ro() {
     return *(const volatile DsDecodeConfig *)DS_L1_CFG_ADDR;
@@ -143,28 +144,50 @@ static inline void noc_wait_id(uint32_t base, uint32_t id) {
     }
 }
 
+[[gnu::noinline, gnu::optimize("Os")]] static void noc0_read_raw(uint32_t src_coord, uint32_t src_addr,
+                                                                  uint32_t dst_l1, uint32_t bytes, uint32_t id,
+                                                                  uint32_t vc) {
+    const uint32_t base = kNoc0 + 0u * NOC_CMD_BUF_OFFSET;
+    g_noc0_active |= (1u << id);
+    while (PHYS_RD32(base + NOC_CMD_CTRL) != 0u) {
+    }
+    PHYS_WR32(base + NOC_TARG_ADDR_LO, src_addr);
+    PHYS_WR32(base + NOC_TARG_ADDR_MID, 0u);
+    PHYS_WR32(base + NOC_TARG_ADDR_HI, src_coord);
+    PHYS_WR32(base + NOC_RET_ADDR_LO, dst_l1);
+    PHYS_WR32(base + NOC_RET_ADDR_MID, 0u);
+    PHYS_WR32(base + NOC_RET_ADDR_HI, g_my_noc0);
+    PHYS_WR32(base + NOC_PACKET_TAG, id << 10);
+    PHYS_WR32(base + NOC_CTRL, 0x10u | 0x80u | ((vc & 3u) << 13));
+    PHYS_WR32(base + NOC_AT_LEN_BE, bytes);
+    PHYS_WR32(base + NOC_CMD_CTRL, 1u);
+}
+
+// Blackhole Hard Law #1: cap in-flight NOC0 read chunks strictly < 6 (< 8) to avoid NIU deadlock.
+static inline void noc0_read_chunked(uint32_t src_coord, uint32_t src_addr, uint32_t dst_l1, uint32_t bytes,
+                                     uint32_t id, uint32_t vc, uint32_t &rd_issued) {
+    constexpr uint32_t kMaxChunk = 16384u;
+    uint32_t off = 0u;
+    while (off < bytes) {
+        while ((uint32_t)(rd_issued - PHYS_RD32(kNoc0RdResp)) >= 6u) {
+        }
+        const uint32_t rem = bytes - off;
+        const uint32_t c = (rem > kMaxChunk) ? kMaxChunk : rem;
+        noc0_read_raw(src_coord, src_addr + off, dst_l1 + off, c, id, vc);
+        ++rd_issued;
+        off += c;
+    }
+}
+
 [[gnu::noinline, gnu::optimize("Os")]] static void noc0_read_sync(uint32_t src_coord, uint32_t src_addr,
                                                                    uint32_t dst_l1, uint32_t bytes) {
-    const uint32_t base = kNoc0 + 0u * NOC_CMD_BUF_OFFSET;
     constexpr uint32_t kMaxChunk = 16384u;
-    g_noc0_active |= (1u << 8u);
     uint32_t off = 0u;
     while (off < bytes) {
         const uint32_t rem = bytes - off;
         const uint32_t c = (rem > kMaxChunk) ? kMaxChunk : rem;
-        while (PHYS_RD32(base + NOC_CMD_CTRL) != 0u) {
-        }
         const uint32_t expected = PHYS_RD32(kNoc0RdResp) + 1u;
-        PHYS_WR32(base + NOC_TARG_ADDR_LO, src_addr + off);
-        PHYS_WR32(base + NOC_TARG_ADDR_MID, 0u);
-        PHYS_WR32(base + NOC_TARG_ADDR_HI, src_coord);
-        PHYS_WR32(base + NOC_RET_ADDR_LO, dst_l1 + off);
-        PHYS_WR32(base + NOC_RET_ADDR_MID, 0u);
-        PHYS_WR32(base + NOC_RET_ADDR_HI, g_my_noc0);
-        PHYS_WR32(base + NOC_PACKET_TAG, 8u << 10);
-        PHYS_WR32(base + NOC_CTRL, 0x10u | 0x80u);
-        PHYS_WR32(base + NOC_AT_LEN_BE, c);
-        PHYS_WR32(base + NOC_CMD_CTRL, 1u);
+        noc0_read_raw(src_coord, src_addr + off, dst_l1 + off, c, 8u, 0u);
         while (PHYS_RD32(kNoc0RdResp) != expected) {
         }
         off += c;
@@ -654,6 +677,7 @@ static inline void noc_drain_all() {
                                                                       uint32_t do_matmul, uint32_t k_tiles,
                                                                       uint32_t dram_src_addr = 0u) {
     // Configure Unpack0 for BFP4_b -> FP32 Dst, Unpack1 for BF16, Pack for FP32/BFP8
+    g_tensix_mode = 0u;
     const uint32_t bfp4 = uint32_t(DataFormat::BFP4);
     const uint32_t bf16 = uint32_t(DataFormat::BF16);
     const uint32_t fp32 = uint32_t(DataFormat::FP32);
@@ -690,6 +714,9 @@ static inline void noc_drain_all() {
 //   striped across GDDR6 channels 0..7 (strip s -> ch = s & 7, offset = (s >> 3) * strip_b).
 // ============================================================================
 [[gnu::noinline, gnu::optimize("Os")]] static void setup_bfp8_mvmul_cfg() {
+    if (g_tensix_mode == 1u) {
+        return;
+    }
     const uint32_t wdf = uint32_t(DataFormat::BFP8);
     const uint32_t bf16 = uint32_t(DataFormat::BF16);
     const uint32_t fp32 = uint32_t(DataFormat::FP32);
@@ -708,9 +735,13 @@ static inline void noc_drain_all() {
     ten_cfg(121u, 0x03u);
     (void)PHYS_RD32(TENSIX_CFG_BASE + 121u * 4u);
     FENCE();
+    g_tensix_mode = 1u;
 }
 
 [[gnu::noinline, gnu::optimize("Os")]] static void setup_mxfp4_expand_cfg() {
+    if (g_tensix_mode == 2u) {
+        return;
+    }
     const uint32_t bfp4 = uint32_t(DataFormat::BFP4);
     const uint32_t bf16 = uint32_t(DataFormat::BF16);
     const uint32_t fp32 = uint32_t(DataFormat::FP32);
@@ -727,101 +758,133 @@ static inline void noc_drain_all() {
     ten_cfg(86u, (16u << 16) | 16u);
     (void)PHYS_RD32(TENSIX_CFG_BASE + 86u * 4u);
     FENCE();
+    g_tensix_mode = 2u;
+}
+
+// Per-core async multi-slot BFP8 MVMUL kernel (shared by generic & fused dual-matrix passes).
+[[gnu::noinline, gnu::optimize("Os")]] static void run_bfp8_mvmul_core(uint32_t w_dram_base, uint32_t n_out,
+                                                                        uint32_t k_in, uint32_t x_l1_addr,
+                                                                        uint32_t out_lead_l1, uint32_t local_rank,
+                                                                        uint32_t group_cores) {
+    const volatile DsDecodeConfig &c = cfg_ro();
+    const uint32_t n_strips = n_out >> 4;
+    const uint32_t k_tiles = k_in >> 4;
+    const uint32_t strip_b = k_tiles * 272u;
+    const uint32_t my_strips = (n_strips > local_rank) ? ((n_strips - 1u - local_rank) / group_cores + 1u) : 0u;
+    if (my_strips == 0u) {
+        return;
+    }
+
+    setup_bfp8_mvmul_cfg();
+    const uint32_t w_slots = (strip_b <= 57344u) ? 4u : 2u;
+    const uint32_t w_stride = (strip_b <= 57344u) ? 57344u : 114688u;
+    const uint32_t w_mask = w_slots - 1u;
+    const uint32_t dst_base = (out_lead_l1 != DS_L1_OUT_RING_ADDR) ? out_lead_l1 : DS_L1_SCRATCH_ADDR;
+
+    volatile DsBfp8MvmulDesc &md = mm_desc();
+    md.num_strips = my_strips;
+    md.k_tiles = k_tiles;
+    md.chunk_tiles = 128u;
+    md.x_l1_addr = x_l1_addr;
+    md.w_ring_base = DS_L1_MXFP4_EXP_ADDR;
+    md.w_ring_stride = w_stride;
+    md.w_ring_mask = w_mask;
+    md.out_ring_base = DS_L1_OUT_RING_ADDR;
+    md.out_ring_stride = 4096u;
+    md.preloaded_w = 0u;
+    FENCE();
+
+    volatile DsWorkerMailbox &m = wmb();
+    const uint32_t seq = ++g_worker_seq;
+    m.cmd = DS_WCMD_BFP8_MVMUL;
+    m.w_ready = 0u;
+    m.w_free = 0u;
+    m.out_ready = 0u;
+    m.out_free = 0u;
+    m.sem_init_done = 0u;
+    FENCE();
+    m.go = seq;
+    FENCE();
+
+    const uint32_t vc = c.core_rank & 3u;
+    uint32_t w_issued = 0u;
+    uint32_t w_landed = 0u;
+    uint32_t out_done = 0u;
+    uint32_t rd_issued = PHYS_RD32(kNoc0RdResp);
+    uint32_t slot_rd_target[4]{};
+
+    while (w_landed < my_strips || out_done < my_strips) {
+        if (w_issued < my_strips && (w_issued - w_landed) < w_slots && (w_issued - m.w_free) < w_slots) {
+            const uint32_t global_s = local_rank + w_issued * group_cores;
+            const uint32_t ch = global_s & 7u;
+            const uint32_t ch_slot = global_s >> 3;
+            const uint32_t slot = w_issued & w_mask;
+            noc0_read_chunked(c.dram_noc0[ch], w_dram_base + ch_slot * strip_b,
+                              DS_L1_MXFP4_EXP_ADDR + slot * w_stride, strip_b, slot, vc, rd_issued);
+            slot_rd_target[slot] = rd_issued;
+            ++w_issued;
+        }
+        while (w_landed < w_issued) {
+            const uint32_t lslot = w_landed & w_mask;
+            if ((int32_t)(PHYS_RD32(kNoc0RdResp) - slot_rd_target[lslot]) < 0 || !noc_id_idle(kNoc0, lslot)) {
+                break;
+            }
+            ++w_landed;
+            m.w_ready = w_landed;
+            FENCE();
+        }
+        while (out_done < my_strips && m.out_ready > out_done) {
+            const uint32_t global_s = local_rank + out_done * group_cores;
+            const uint32_t out_slot = DS_L1_OUT_RING_ADDR + (out_done & (DS_OUT_RING_SLOTS - 1u)) * 4096u;
+            const uint32_t dst_lead = dst_base + (global_s << 4) * 4u;
+            if (c.core_rank == 0u) {
+                memcpy((void *)dst_lead, (const void *)out_slot, 64u);
+            } else {
+                noc0_write_sync(c.lead_coord, dst_lead, out_slot, 64u);
+            }
+            ++out_done;
+            m.out_free = out_done;
+            FENCE();
+        }
+    }
+    for (uint32_t r = 1u; r <= 4u; ++r) {
+        while (m.done[r] != seq) {
+            FENCE();
+        }
+    }
+    FENCE();
 }
 
 [[gnu::noinline, gnu::optimize("Os")]] static void run_bfp8_mvmul_generic(uint32_t w_dram_base, uint32_t n_out,
                                                                            uint32_t k_in, uint32_t x_l1_addr,
-                                                                           uint32_t out_lead_l1, bool do_ar) {
+                                                                           uint32_t out_lead_l1, bool do_ar,
+                                                                           bool bcast_x = true) {
     const volatile DsDecodeConfig &c = cfg_ro();
     const uint32_t rank = c.core_rank;
-    const uint32_t nc = c.num_cores;
-    const uint32_t n_strips = n_out >> 4;
-    const uint32_t k_tiles = k_in >> 4;
-    const uint32_t strip_b = k_tiles * 272u;
 
-    if (rank == 0u) {
-        noc0_mcast_all(x_l1_addr, x_l1_addr, k_in * 2u, false);
+    if (bcast_x) {
+        if (rank == 0u) {
+            noc0_mcast_all(x_l1_addr, x_l1_addr, k_in * 2u, false);
+        }
+        sync_chip();
     }
+
+    run_bfp8_mvmul_core(w_dram_base, n_out, k_in, x_l1_addr, out_lead_l1, rank, c.num_cores);
     sync_chip();
 
-    const uint32_t my_strips = (n_strips > rank) ? ((n_strips - 1u - rank) / nc + 1u) : 0u;
-    if (my_strips > 0u) {
-        setup_bfp8_mvmul_cfg();
-        const uint32_t w_slots = (strip_b <= 57344u) ? 4u : 2u;
-        const uint32_t w_stride = (strip_b <= 57344u) ? 57344u : 114688u;
-        const uint32_t w_mask = w_slots - 1u;
-
-        volatile DsBfp8MvmulDesc &md = mm_desc();
-        md.num_strips = my_strips;
-        md.k_tiles = k_tiles;
-        md.chunk_tiles = 128u;
-        md.x_l1_addr = x_l1_addr;
-        md.w_ring_base = DS_L1_MXFP4_EXP_ADDR;
-        md.w_ring_stride = w_stride;
-        md.w_ring_mask = w_mask;
-        md.out_ring_base = DS_L1_OUT_RING_ADDR;
-        md.out_ring_stride = 4096u;
-        md.preloaded_w = 0u;
-        FENCE();
-
-        volatile DsWorkerMailbox &m = wmb();
-        const uint32_t seq = ++g_worker_seq;
-        m.cmd = DS_WCMD_BFP8_MVMUL;
-        m.w_ready = 0u;
-        m.w_free = 0u;
-        m.out_ready = 0u;
-        m.out_free = 0u;
-        m.sem_init_done = 0u;
-        FENCE();
-        m.go = seq;
-        FENCE();
-
-        uint32_t w_loaded = 0u;
-        uint32_t out_done = 0u;
-        while (w_loaded < my_strips || out_done < my_strips) {
-            if (w_loaded < my_strips && (w_loaded - m.w_free) < w_slots) {
-                const uint32_t global_s = rank + w_loaded * nc;
-                const uint32_t ch = global_s & 7u;
-                const uint32_t ch_slot = global_s >> 3;
-                const uint32_t dst_slot = DS_L1_MXFP4_EXP_ADDR + (w_loaded & w_mask) * w_stride;
-                noc0_read_sync(c.dram_noc0[ch], w_dram_base + ch_slot * strip_b, dst_slot, strip_b);
-                ++w_loaded;
-                m.w_ready = w_loaded;
+    const bool direct_out = (out_lead_l1 != DS_L1_OUT_RING_ADDR);
+    if (!direct_out || (do_ar && c.num_chips > 1u)) {
+        if (rank == 0u) {
+            if (!direct_out) {
+                memcpy((void *)out_lead_l1, (const void *)DS_L1_SCRATCH_ADDR, n_out * 4u);
                 FENCE();
             }
-            while (out_done < my_strips && m.out_ready > out_done) {
-                const uint32_t global_s = rank + out_done * nc;
-                const uint32_t out_slot = DS_L1_OUT_RING_ADDR + (out_done & (DS_OUT_RING_SLOTS - 1u)) * 4096u;
-                const uint32_t dst_lead = DS_L1_SCRATCH_ADDR + (global_s << 4) * 4u;
-                if (rank == 0u) {
-                    memcpy((void *)dst_lead, (const void *)out_slot, 64u);
-                } else {
-                    noc0_write_sync(c.lead_coord, dst_lead, out_slot, 64u);
-                }
-                ++out_done;
-                m.out_free = out_done;
-                FENCE();
+            if (do_ar && c.num_chips > 1u) {
+                erisc_all_reduce_f32_lead(out_lead_l1, n_out);
             }
         }
-        for (uint32_t r = 1u; r <= 4u; ++r) {
-            while (m.done[r] != seq) {
-                FENCE();
-            }
-        }
-        FENCE();
+        sync_chip();
     }
-    sync_chip();
-
-    if (rank == 0u) {
-        if (out_lead_l1 != DS_L1_SCRATCH_ADDR) {
-            memcpy((void *)out_lead_l1, (const void *)DS_L1_SCRATCH_ADDR, n_out * 4u);
-            FENCE();
-        }
-        if (do_ar && c.num_chips > 1u) {
-            erisc_all_reduce_f32_lead(out_lead_l1, n_out);
-        }
-    }
-    sync_chip();
 }
 
 [[gnu::noinline, gnu::optimize("Os")]] static void run_bfp8_mvmul_unit(uint32_t w_dram_base, uint32_t n_out,
@@ -838,40 +901,103 @@ static inline void noc_drain_all() {
 //     pages 520..539 : w2 [5120,  64] (20 pages x 8 out tiles, input tiles 16..17)
 //   Computes y = (SiLU(x @ w1^T) * (x @ w3^T)) @ w2^T + 4-chip ERISC1 All-Reduce.
 // ============================================================================
-[[gnu::noinline, gnu::optimize("Os")]] static void run_mxfp4_page_mvmul(uint32_t slot_dram_addr, uint32_t page_idx,
-                                                                         uint32_t layout_mode, uint32_t x_l1_addr) {
+// Stage-4B Batched Double-Buffered MXFP4 Expand + BFP8 MVMUL:
+//   Streams `num_pages` consecutive 8,704 B MXFP4 pages asynchronously via noc0_read_chunked into
+//   the 2-slot raw ring while NCRISC/TRISC0/TRISC1/TRISC2 expand all `num_pages * 16` tiles into
+//   DS_L1_MXFP4_EXP_ADDR (224 KiB), then runs ONE DS_WCMD_BFP8_MVMUL pass over the entire batch!
+//     layout_mode == 0: K-cat across `num_pages` pages (2 strips x (32*num_pages) K-tiles -> 128 B out)
+//     layout_mode == 1: w2[16..17] (16 strips x 4 K-tiles -> 1,024 B out)
+//     layout_mode == 2: w2[0..15] across `num_pages` pages (2*num_pages strips x 32 K-tiles -> 128*num_pages B out)
+[[gnu::noinline, gnu::optimize("Os")]] static void run_mxfp4_pages_mvmul_batched(uint32_t slot_dram_addr,
+                                                                                  uint32_t page_base,
+                                                                                  uint32_t num_pages,
+                                                                                  uint32_t layout_mode,
+                                                                                  uint32_t x_l1_addr,
+                                                                                  uint32_t out_l1_addr) {
     const volatile DsDecodeConfig &c = cfg_ro();
-    const uint32_t ch = page_idx & 7u;
-    const uint32_t dram_off = slot_dram_addr + (page_idx >> 3) * DS_MXFP4_PAGE_BYTES;
-    noc0_read_sync(c.dram_noc0[ch], dram_off, DS_L1_MXFP4_RING_ADDR, DS_MXFP4_PAGE_BYTES);
+    volatile DsWorkerMailbox &m = wmb();
 
-    // 1. Expand 8,704 B MXFP4 page -> 16 x 1,088 B BFP8 4-face chunks via Tensix SFPU + Packer
+    // 1. Batched double-buffered async DRAM read + 5-RISC MXFP4 -> BFP8 expand
     setup_mxfp4_expand_cfg();
+    mx_desc().num_pages = num_pages;
     mx_desc().layout_mode = layout_mode;
     FENCE();
-    run_workers(DS_WCMD_MXFP4_EXPAND);
 
-    // 2. Run proven 5-RISC BFP8 MVMUL over expanded chunks (chunk_tiles = 4)
+    const uint32_t seq = ++g_worker_seq;
+    m.cmd = DS_WCMD_MXFP4_EXPAND;
+    m.w_ready = 0u;
+    m.w_free = 0u;
+    m.out_ready = 0u;
+    m.out_free = 0u;
+    m.sem_init_done = 0u;
+    FENCE();
+    m.go = seq;
+    FENCE();
+
+    const uint32_t vc = c.core_rank & 3u;
+    uint32_t p_issued = 0u;
+    uint32_t p_landed = 0u;
+    uint32_t rd_issued = PHYS_RD32(kNoc0RdResp);
+    uint32_t slot_rd_target[2]{};
+    while (p_landed < num_pages) {
+        while (p_issued < num_pages && (p_issued - p_landed) < 2u && (p_issued - m.w_free) < 2u) {
+            const uint32_t slot = p_issued & 1u;
+            const uint32_t pidx = page_base + p_issued;
+            const uint32_t ch = pidx & 7u;
+            const uint32_t dram_off = slot_dram_addr + (pidx >> 3) * DS_MXFP4_PAGE_BYTES;
+            noc0_read_chunked(c.dram_noc0[ch], dram_off,
+                              DS_L1_MXFP4_RING_ADDR + slot * DS_MXFP4_RAW_SLOT_STRIDE,
+                              DS_MXFP4_PAGE_BYTES, slot, vc, rd_issued);
+            slot_rd_target[slot] = rd_issued;
+            ++p_issued;
+        }
+        while (p_landed < p_issued) {
+            const uint32_t lslot = p_landed & 1u;
+            if ((int32_t)(PHYS_RD32(kNoc0RdResp) - slot_rd_target[lslot]) < 0 || !noc_id_idle(kNoc0, lslot)) {
+                break;
+            }
+            ++p_landed;
+            m.w_ready = p_landed;
+            FENCE();
+        }
+    }
+    for (uint32_t r = 1u; r <= 4u; ++r) {
+        while (m.done[r] != seq) {
+            FENCE();
+        }
+    }
+    FENCE();
+
+    // 2. Single 5-RISC BFP8 MVMUL pass over all expanded BFP8 chunks (chunk_tiles = 4)
     setup_bfp8_mvmul_cfg();
     volatile DsBfp8MvmulDesc &md = mm_desc();
     if (layout_mode == 0u) {
         md.num_strips = 2u;
+        md.k_tiles = 32u * num_pages;
+        md.w_ring_stride = (8u * num_pages) * DS_BFP8_TILE_BYTES;
+    } else if (layout_mode == 2u) {
+        md.num_strips = 2u * num_pages;
         md.k_tiles = 32u;
-        md.w_ring_stride = 8u * DS_BFP8_TILE_BYTES; // 8,704 B/strip
+        md.w_ring_stride = 8u * DS_BFP8_TILE_BYTES;
     } else {
         md.num_strips = 16u;
         md.k_tiles = 4u;
-        md.w_ring_stride = DS_BFP8_TILE_BYTES;      // 1,088 B/strip
+        md.w_ring_stride = DS_BFP8_TILE_BYTES;
     }
     md.chunk_tiles = 4u;
     md.x_l1_addr = x_l1_addr;
     md.w_ring_base = DS_L1_MXFP4_EXP_ADDR;
     md.w_ring_mask = 0xFFFFFFFFu;
-    md.out_ring_base = DS_L1_OUT_RING_ADDR;
+    md.out_ring_base = out_l1_addr;
     md.out_ring_stride = 64u;
     md.preloaded_w = 1u;
     FENCE();
     run_workers(DS_WCMD_BFP8_MVMUL);
+}
+
+[[gnu::noinline, gnu::optimize("Os")]] static void run_mxfp4_page_mvmul(uint32_t slot_dram_addr, uint32_t page_idx,
+                                                                         uint32_t layout_mode, uint32_t x_l1_addr) {
+    run_mxfp4_pages_mvmul_batched(slot_dram_addr, page_idx, 1u, layout_mode, x_l1_addr, DS_L1_OUT_RING_ADDR);
 }
 
 [[gnu::noinline, gnu::optimize("Os")]] static void run_mxfp4_expert_unit(uint32_t slot_dram_addr) {
@@ -1081,8 +1207,28 @@ static inline void noc_drain_all() {
     sync_chip();
 
     // Parallel Phase 1:
+    //   - Async prefetch first fn[24, 20480] slice (16 KiB) + norm weight slice BEFORE hc_pre loop!
     //   - All 120 cores: 24 rows x 5 slices = 120 tasks of fn[24, 20480] (4,096 MACs/core in -O2!)
-    //   - Cores 0..active_hc-1: hc_pre[hc_elems] + partial sum_sq + parallel norm weight DRAM load!
+    //   - Cores 0..active_hc-1: hc_pre[hc_elems] + partial sum_sq overlapped with GDDR6 read!
+    const uint32_t vc = rank & 3u;
+    uint32_t rd_issued = PHYS_RD32(kNoc0RdResp);
+    uint32_t fn0_rd_target = rd_issued;
+    if (rank < 120u) {
+        const uint32_t r0 = rank / 5u;
+        const uint32_t part0 = rank - r0 * 5u;
+        const uint32_t ch0 = r0 & 7u;
+        const uint32_t dram_off0 = hc_dram_addr + (r0 >> 3) * kRowBytes + part0 * kSliceBytes;
+        noc0_read_chunked(c.dram_noc0[ch0], dram_off0, DS_L1_MXFP4_EXP_ADDR, kSliceBytes, 0u, vc, rd_issued);
+        fn0_rd_target = rd_issued;
+    }
+    if (rank < active_hc) {
+        const uint32_t nw_bytes = hc_elems * 4u;
+        const uint32_t nw_ch = (active_hc == 80u) ? (rank / 10u) : rank;
+        const uint32_t nw_off = (active_hc == 80u) ? ((rank - nw_ch * 10u) * 256u) : 0u;
+        noc0_read_chunked(c.dram_noc0[nw_ch], hc_dram_addr + kFnChBytes + nw_off,
+                          DS_L1_HC4_STREAMS_ADDR + 0x1000u, nw_bytes, 1u, vc, rd_issued);
+    }
+
     float hc_sq = 0.0f;
     if (rank < active_hc) {
         const float p0 = ds_math::u2f(*(const volatile uint32_t *)(kBcastBase + 0u));
@@ -1102,21 +1248,21 @@ static inline void noc_drain_all() {
             tmp_f32[i] = vb;
             hc_sq += vb * vb;
         }
-        // Load this core's slice of norm[5120] FP32 (8 channels x 2,560 B = 20,480 B)
-        const uint32_t nw_bytes = hc_elems * 4u;
-        const uint32_t nw_ch = (active_hc == 80u) ? (rank / 10u) : rank;
-        const uint32_t nw_off = (active_hc == 80u) ? ((rank - nw_ch * 10u) * 256u) : 0u;
-        noc0_read_sync(c.dram_noc0[nw_ch], hc_dram_addr + kFnChBytes + nw_off,
-                       DS_L1_HC4_STREAMS_ADDR + 0x1000u, nw_bytes);
     }
 
     const auto *x_flat = (const uint16_t *)DS_L1_X_STREAMS_ADDR;
     for (uint32_t task = rank; task < 120u; task += nc) {
         const uint32_t r = task / 5u;
         const uint32_t part = task - r * 5u;
-        const uint32_t ch = r & 7u;
-        const uint32_t dram_off = hc_dram_addr + (r >> 3) * kRowBytes + part * kSliceBytes;
-        noc0_read_sync(c.dram_noc0[ch], dram_off, DS_L1_MXFP4_EXP_ADDR, kSliceBytes);
+        if (task == rank) {
+            while ((int32_t)(PHYS_RD32(kNoc0RdResp) - fn0_rd_target) < 0 || !noc_id_idle(kNoc0, 0u)) {
+            }
+            FENCE();
+        } else {
+            const uint32_t ch = r & 7u;
+            const uint32_t dram_off = hc_dram_addr + (r >> 3) * kRowBytes + part * kSliceBytes;
+            noc0_read_sync(c.dram_noc0[ch], dram_off, DS_L1_MXFP4_EXP_ADDR, kSliceBytes);
+        }
 
         const auto *fn_s = (const float *)DS_L1_MXFP4_EXP_ADDR;
         float sq = 0.0f;
@@ -1358,11 +1504,14 @@ static inline void apply_rope_64(float *vec64, const float cos32[32], const floa
 }
 
 // ============================================================================
-// Stage-3B Fused 6-Expert MXFP4 Parallel SwiGLU (108/120/120 Core Utilization)
+// Stage-4B Batched Double-Buffered 6-Expert MXFP4 SwiGLU (108/120/120 Cores!)
 //   Phase 1 : 108 cores each own (expert_k = task/18, out_tile = task%18),
-//             running 10 w1 + 10 w3 pages + SwiGLU(limit=10) * weight locally -> 64 B BF16!
-//   Phase 2A: 120 cores each run 8 w2[0..511] pages (960/120 = exact 100% balance!).
+//             running ONE 10-page batched w1 + ONE 10-page batched w3 (async double-buffered!)
+//             -> SwiGLU(limit=10) * weight locally -> 64 B BF16!
+//   Phase 2A: 120 cores each own 1 expert's 8 contiguous out_tiles (grp = k*20 + q_blk),
+//             running ONE 8-page batched w2[0..511] (async double-buffered!) -> 1,024 B write!
 //   Phase 2B: 120 cores each run 1 w2[512..575] page (120/120 = exact 100% balance!).
+//   Cuts worker launches + Tensix reconfigs from 58/layer -> 8/layer!
 // ============================================================================
 [[gnu::noinline, gnu::optimize("Os")]] static void run_mxfp4_6experts_fused(uint32_t x_in_l1,
                                                                              uint32_t acc_lead_f32_l1) {
@@ -1383,24 +1532,10 @@ static inline void apply_rope_64(float *vec64, const float cos32[32], const floa
                 h_stg[r] = 0u;
             }
         } else {
-            auto *s1 = (float *)(DS_L1_HC4_STREAMS_ADDR + 0u);
-            auto *s3 = (float *)(DS_L1_HC4_STREAMS_ADDR + 128u);
-            for (uint32_t r = 0u; r < 32u; ++r) {
-                s1[r] = 0.0f;
-                s3[r] = 0.0f;
-            }
-            for (uint32_t kc = 0u; kc < 10u; ++kc) {
-                run_mxfp4_page_mvmul(slot_addr, ot * 10u + kc, 0u, x_in_l1 + kc * 512u * 2u);
-                const auto *o1 = (const float *)DS_L1_OUT_RING_ADDR;
-                for (uint32_t r = 0u; r < 32u; ++r) {
-                    s1[r] += o1[r];
-                }
-                run_mxfp4_page_mvmul(slot_addr, 180u + ot * 10u + kc, 0u, x_in_l1 + kc * 512u * 2u);
-                const auto *o3 = (const float *)DS_L1_OUT_RING_ADDR;
-                for (uint32_t r = 0u; r < 32u; ++r) {
-                    s3[r] += o3[r];
-                }
-            }
+            run_mxfp4_pages_mvmul_batched(slot_addr, ot * 10u, 10u, 0u, x_in_l1, DS_L1_OUT_RING_ADDR);
+            run_mxfp4_pages_mvmul_batched(slot_addr, 180u + ot * 10u, 10u, 0u, x_in_l1, DS_L1_OUT_RING_ADDR + 128u);
+            const auto *s1 = (const float *)DS_L1_OUT_RING_ADDR;
+            const auto *s3 = (const float *)(DS_L1_OUT_RING_ADDR + 128u);
             const float w_k = mb.router_weights[0][k];
             for (uint32_t r = 0u; r < 32u; ++r) {
                 float gv = s1[r];
@@ -1434,21 +1569,22 @@ static inline void apply_rope_64(float *vec64, const float cos32[32], const floa
     }
     sync_chip();
 
-    // Phase 2A: w2[0..511] across all 6 experts = 960 pages (8 pages/core on 120 cores!)
-    for (uint32_t task = rank; task < 960u; task += nc) {
-        const uint32_t k = task / 160u;
-        const uint32_t q = task - k * 160u;
+    // Phase 2A: w2[0..511] across all 6 experts = 120 groups of 8 contiguous out_tiles (1 batch/core on 120 cores!)
+    for (uint32_t grp = rank; grp < 120u; grp += nc) {
+        const uint32_t k = grp / 20u;
+        const uint32_t q_base = (grp - k * 20u) * 8u;
         const uint32_t slot_addr = mb.slot_addrs[k];
         if ((mb.missing_mask & (1u << k)) != 0u || slot_addr == 0u) {
-            memset((void *)DS_L1_OUT_RING_ADDR, 0, 128u);
+            memset((void *)DS_L1_OUT_RING_ADDR, 0, 1024u);
         } else {
-            run_mxfp4_page_mvmul(slot_addr, 360u + q, 0u, DS_L1_ATTN_ACT_ADDR + k * 1152u);
+            run_mxfp4_pages_mvmul_batched(slot_addr, 360u + q_base, 8u, 2u, DS_L1_ATTN_ACT_ADDR + k * 1152u,
+                                          DS_L1_OUT_RING_ADDR);
         }
-        const uint32_t dst_lead = DS_L1_SCRATCH_ADDR + task * 128u;
+        const uint32_t dst_lead = DS_L1_SCRATCH_ADDR + (k * 160u + q_base) * 128u;
         if (rank == 0u) {
-            memcpy((void *)dst_lead, (const void *)DS_L1_OUT_RING_ADDR, 128u);
+            memcpy((void *)dst_lead, (const void *)DS_L1_OUT_RING_ADDR, 1024u);
         } else {
-            noc0_write_sync(c.lead_coord, dst_lead, DS_L1_OUT_RING_ADDR, 128u);
+            noc0_write_sync(c.lead_coord, dst_lead, DS_L1_OUT_RING_ADDR, 1024u);
         }
     }
     sync_chip();
@@ -1467,7 +1603,8 @@ static inline void apply_rope_64(float *vec64, const float cos32[32], const floa
         if ((mb.missing_mask & (1u << k)) != 0u || slot_addr == 0u) {
             memset((void *)DS_L1_OUT_RING_ADDR, 0, 1024u);
         } else {
-            run_mxfp4_page_mvmul(slot_addr, 520u + r, 1u, DS_L1_ATTN_ACT_ADDR + k * 1152u + 512u * 2u);
+            run_mxfp4_pages_mvmul_batched(slot_addr, 520u + r, 1u, 1u, DS_L1_ATTN_ACT_ADDR + k * 1152u + 512u * 2u,
+                                          DS_L1_OUT_RING_ADDR);
         }
         const uint32_t dst_lead = DS_L1_SCRATCH_ADDR + task * 1024u;
         if (rank == 0u) {
@@ -1508,11 +1645,11 @@ static inline void apply_rope_64(float *vec64, const float cos32[32], const floa
 
     for (uint32_t s = 0u; s < 4u; ++s) {
         run_bfp8_mvmul_generic(ld.engram_wkv_addr + s * kPartChStride, DS_DIM, 6144u, DS_L1_ATTN_ACT_ADDR,
-                               DS_L1_OUT_RING_ADDR, false);
+                               DS_L1_FFN_ACC_ADDR, false, (s == 0u));
         if (rank == 0u) {
             noc0_read_sync(c.dram_noc0[0], ld.engram_gate_addr + s * DS_DIM * 4u, DS_L1_NORM_W_ADDR, DS_DIM * 4u);
             const auto *xs = (const uint16_t *)(DS_L1_X_STREAMS_ADDR + s * DS_DIM * 2u);
-            const auto *ks = (const float *)DS_L1_OUT_RING_ADDR;
+            const auto *ks = (const float *)DS_L1_FFN_ACC_ADDR;
             const auto *ws = (const float *)DS_L1_NORM_W_ADDR;
             float sq_x = 0.0f;
             float sq_k = 0.0f;
@@ -1537,9 +1674,9 @@ static inline void apply_rope_64(float *vec64, const float cos32[32], const floa
 
     // Value projection (part 4) -> add gate[s] * value to all 4 streams
     run_bfp8_mvmul_generic(ld.engram_wkv_addr + 4u * kPartChStride, DS_DIM, 6144u, DS_L1_ATTN_ACT_ADDR,
-                           DS_L1_OUT_RING_ADDR, false);
+                           DS_L1_FFN_ACC_ADDR, false, false);
     if (rank == 0u) {
-        const auto *val = (const float *)DS_L1_OUT_RING_ADDR;
+        const auto *val = (const float *)DS_L1_FFN_ACC_ADDR;
         for (uint32_t s = 0u; s < 4u; ++s) {
             auto *xs = (uint16_t *)(DS_L1_X_STREAMS_ADDR + s * DS_DIM * 2u);
             const float gs = gates[s];
@@ -1563,10 +1700,10 @@ static inline void apply_rope_64(float *vec64, const float cos32[32], const floa
     // 0. Optional Far-KV Compressor (layers 2, 8, 14, 20)
     if (is_far_src) {
         constexpr uint32_t kCompMatCh = 4u * (DS_DIM / 16u) * 272u; // 348,160 B/ch
-        run_bfp8_mvmul_generic(ld.far_proj_addr, DS_HEAD_DIM, DS_DIM, DS_L1_H_NORM_ADDR, DS_L1_Q_F32_ADDR, false);
+        run_bfp8_mvmul_generic(ld.far_proj_addr, DS_HEAD_DIM, DS_DIM, DS_L1_H_NORM_ADDR, DS_L1_Q_F32_ADDR, false, true);
         if (is_ratio2) {
             run_bfp8_mvmul_generic(ld.far_proj_addr + kCompMatCh, DS_HEAD_DIM, DS_DIM, DS_L1_H_NORM_ADDR,
-                                   DS_L1_OUT_RING_ADDR, false);
+                                   DS_L1_OUT_RING_ADDR, false, false);
             if (rank == 0u) {
                 const uint32_t norm_dram = ld.far_proj_addr + 2u * kCompMatCh;
                 const uint32_t half_dram = norm_dram + DS_HEAD_DIM * 4u;
@@ -1643,37 +1780,6 @@ static inline void apply_rope_64(float *vec64, const float cos32[32], const floa
         }
     }
 
-    // 1. Load attn_meta (q_norm[1280] + kv_norm[512] + attn_sink[64] = 7,424 B) on Lead Core 0
-    if (rank == 0u) {
-        noc0_read_sync(c.dram_noc0[0], ld.attn_meta_addr, DS_L1_ATTN_META_ADDR, 7424u);
-    }
-
-    // 2. q_a = h_attn @ wq_a^T ([1280, 5120]) -> q_norm -> BF16 qr[1280] at DS_L1_ATTN_ACT_ADDR
-    run_bfp8_mvmul_generic(ld.attn_wq_a_addr, 1280u, DS_DIM, DS_L1_H_NORM_ADDR, DS_L1_OUT_RING_ADDR, false);
-    if (rank == 0u) {
-        const auto *qa = (const float *)DS_L1_OUT_RING_ADDR;
-        const auto *qn_w = (const float *)DS_L1_ATTN_META_ADDR;
-        auto *qr_bf16 = (uint16_t *)DS_L1_ATTN_ACT_ADDR;
-        float sq = 0.0f;
-        for (uint32_t i = 0u; i < 1280u; ++i) {
-            const float v = ds_math::bf16_to_f32(ds_math::f32_to_bf16(qa[i]));
-            sq += v * v;
-        }
-        const float inv_rms = ds_math::fast_rsqrt(sq * (1.0f / 1280.0f) + 1.0e-20f);
-        for (uint32_t i = 0u; i < 1280u; ++i) {
-            const float v = ds_math::bf16_to_f32(ds_math::f32_to_bf16(qa[i]));
-            qr_bf16[i] = ds_math::f32_to_bf16(v * inv_rms * qn_w[i]);
-        }
-        FENCE();
-    }
-    sync_chip();
-
-    // 3. q_b = qr @ wq_b^T ([8192, 1280]/chip -> 16 heads x 512) -> DS_L1_Q_F32_ADDR (32 KiB)
-    run_bfp8_mvmul_generic(ld.attn_wq_b_addr, 8192u, 1280u, DS_L1_ATTN_ACT_ADDR, DS_L1_Q_F32_ADDR, false);
-
-    // 4. kv = h_attn @ wkv^T ([512, 5120]) -> kv_norm -> RoPE -> SWA-128 (+ Far-KV) -> 64-Core MLA Attention
-    run_bfp8_mvmul_generic(ld.attn_wkv_addr, 512u, DS_DIM, DS_L1_H_NORM_ADDR, DS_L1_OUT_RING_ADDR, false);
-
     struct alignas(16) AttnBcastMeta {
         uint32_t t_start;
         uint32_t n_swa;
@@ -1696,14 +1802,55 @@ static inline void apply_rope_64(float *vec64, const float cos32[32], const floa
     };
     static_assert(sizeof(AttnChunkPartial) == 2064u, "AttnChunkPartial must be 2064 B");
 
+    // 1. Load attn_meta (7,424 B) on Lead Core 0 + broadcast H_NORM (if not already broadcast by Far-KV)
     if (rank == 0u) {
+        noc0_read_sync(c.dram_noc0[0], ld.attn_meta_addr, DS_L1_ATTN_META_ADDR, 7424u);
+        if (!is_far_src) {
+            noc0_mcast_all(DS_L1_H_NORM_ADDR, DS_L1_H_NORM_ADDR, DS_DIM * 2u, false);
+        }
+    }
+    if (!is_far_src) {
+        sync_chip();
+    }
+
+    // 2. Fused wq_a ([1280, 5120] = 80 cores) + wkv ([512, 5120] = 32 cores) in ONE 112-core pass!
+    if (c.num_cores >= 112u) {
+        if (rank < 80u) {
+            run_bfp8_mvmul_core(ld.attn_wq_a_addr, 1280u, DS_DIM, DS_L1_H_NORM_ADDR, DS_L1_SCRATCH_ADDR, rank, 80u);
+        } else if (rank < 112u) {
+            run_bfp8_mvmul_core(ld.attn_wkv_addr, 512u, DS_DIM, DS_L1_H_NORM_ADDR, DS_L1_SCRATCH_ADDR + 0x2000u,
+                                rank - 80u, 32u);
+        }
+        sync_chip();
+    } else {
+        run_bfp8_mvmul_generic(ld.attn_wq_a_addr, 1280u, DS_DIM, DS_L1_H_NORM_ADDR, DS_L1_SCRATCH_ADDR, false, false);
+        run_bfp8_mvmul_generic(ld.attn_wkv_addr, 512u, DS_DIM, DS_L1_H_NORM_ADDR, DS_L1_SCRATCH_ADDR + 0x2000u, false,
+                               false);
+    }
+
+    if (rank == 0u) {
+        // q_norm -> BF16 qr[1280] at DS_L1_ATTN_ACT_ADDR
+        const auto *qa = (const float *)DS_L1_SCRATCH_ADDR;
+        const auto *qn_w = (const float *)DS_L1_ATTN_META_ADDR;
+        auto *qr_bf16 = (uint16_t *)DS_L1_ATTN_ACT_ADDR;
+        float sq_q = 0.0f;
+        for (uint32_t i = 0u; i < 1280u; ++i) {
+            const float v = ds_math::bf16_to_f32(ds_math::f32_to_bf16(qa[i]));
+            sq_q += v * v;
+        }
+        const float inv_rms_q = ds_math::fast_rsqrt(sq_q * (1.0f / 1280.0f) + 1.0e-20f);
+        for (uint32_t i = 0u; i < 1280u; ++i) {
+            const float v = ds_math::bf16_to_f32(ds_math::f32_to_bf16(qa[i]));
+            qr_bf16[i] = ds_math::f32_to_bf16(v * inv_rms_q * qn_w[i]);
+        }
+
+        // kv_norm + RoPE -> write BF16 kv[512] (1,024 B) into DRAM SWA ring slot (pos % 160)
         auto *meta = (AttnBcastMeta *)DS_L1_SCALAR_ADDR;
         compute_rope_sincos(pos, use_far_rope, meta->cos32, meta->sin32);
 
-        // kv_norm + RoPE -> write BF16 kv[512] (1,024 B) into DRAM SWA ring slot (pos % 160)
-        const auto *kv_raw = (const float *)DS_L1_OUT_RING_ADDR;
+        const auto *kv_raw = (const float *)(DS_L1_SCRATCH_ADDR + 0x2000u);
         const auto *kvn_w = (const float *)(DS_L1_ATTN_META_ADDR + 1280u * 4u);
-        auto *kv_cur = (float *)(DS_L1_SCRATCH_ADDR + 0x1000u);
+        auto *kv_cur = (float *)(DS_L1_SCRATCH_ADDR + 0x3000u);
         float sq = 0.0f;
         for (uint32_t i = 0u; i < 512u; ++i) {
             const float v = ds_math::bf16_to_f32(ds_math::f32_to_bf16(kv_raw[i]));
@@ -1716,14 +1863,14 @@ static inline void apply_rope_64(float *vec64, const float cos32[32], const floa
         }
         apply_rope_64(kv_cur + 448u, meta->cos32, meta->sin32, false);
 
-        auto *kv_bf16_stg = (uint16_t *)DS_L1_SCRATCH_ADDR;
+        auto *kv_bf16_stg = (uint16_t *)(DS_L1_SCRATCH_ADDR + 0x4000u);
         for (uint32_t i = 0u; i < 512u; ++i) {
             kv_bf16_stg[i] = ds_math::f32_to_bf16(kv_cur[i]);
         }
         FENCE();
         const uint32_t cur_slot = pos % DS_SWA_RING;
-        noc0_write_sync(c.dram_noc0[cur_slot & 7u], ld.swa_ring_addr + (cur_slot >> 3) * 1024u, DS_L1_SCRATCH_ADDR,
-                        1024u);
+        noc0_write_sync(c.dram_noc0[cur_slot & 7u], ld.swa_ring_addr + (cur_slot >> 3) * 1024u,
+                        DS_L1_SCRATCH_ADDR + 0x4000u, 1024u);
 
         const uint32_t t_start = (pos >= (DS_SWA_WINDOW - 1u)) ? (pos - (DS_SWA_WINDOW - 1u)) : 0u;
         const uint32_t n_swa = pos - t_start + 1u;
@@ -1747,7 +1894,14 @@ static inline void apply_rope_64(float *vec64, const float cos32[32], const floa
             meta->sinks[h] = sinks_src[h];
         }
         FENCE();
+        noc0_mcast_all(DS_L1_ATTN_ACT_ADDR, DS_L1_ATTN_ACT_ADDR, 1280u * 2u, false);
         noc0_mcast_all(DS_L1_SCALAR_ADDR, DS_L1_SCALAR_ADDR, sizeof(AttnBcastMeta), false);
+    }
+    sync_chip();
+
+    // 3. q_b = qr @ wq_b^T ([8192, 1280]/chip -> 16 heads x 512) -> DS_L1_Q_F32_ADDR (32 KiB)
+    run_bfp8_mvmul_generic(ld.attn_wq_b_addr, 8192u, 1280u, DS_L1_ATTN_ACT_ADDR, DS_L1_Q_F32_ADDR, false, false);
+    if (rank == 0u) {
         noc0_mcast_all(DS_L1_Q_F32_ADDR, DS_L1_Q_F32_ADDR, 32768u, false);
     }
     sync_chip();
@@ -1779,18 +1933,25 @@ static inline void apply_rope_64(float *vec64, const float cos32[32], const floa
             }
             apply_rope_64(qh + 448u, meta.cos32, meta.sin32, false);
 
-            // Stream this chunk's KV rows from 8-bank striped GDDR6 in parallel across all 64 cores
+            // Stream this chunk's KV rows asynchronously from 8-bank striped GDDR6 in parallel across 64 cores
+            const uint32_t kv_vc = rank & 3u;
+            uint32_t kv_rd_issued = PHYS_RD32(kNoc0RdResp);
             for (uint32_t j = 0u; j < nk; ++j) {
                 const uint32_t k = k0 + j;
                 if (k < n_swa) {
                     const uint32_t sl = (meta.t_start + k) % DS_SWA_RING;
-                    noc0_read_sync(c.dram_noc0[sl & 7u], meta.swa_ring_addr + (sl >> 3) * 1024u,
-                                   kv_local + j * 1024u, 1024u);
+                    noc0_read_chunked(c.dram_noc0[sl & 7u], meta.swa_ring_addr + (sl >> 3) * 1024u,
+                                      kv_local + j * 1024u, 1024u, 0u, kv_vc, kv_rd_issued);
                 } else {
                     const uint32_t fk = k - n_swa;
-                    noc0_read_sync(c.dram_noc0[fk & 7u], meta.far_addr + (fk >> 3) * 1024u,
-                                   kv_local + j * 1024u, 1024u);
+                    noc0_read_chunked(c.dram_noc0[fk & 7u], meta.far_addr + (fk >> 3) * 1024u,
+                                      kv_local + j * 1024u, 1024u, 0u, kv_vc, kv_rd_issued);
                 }
+            }
+            if (nk > 0u) {
+                while ((int32_t)(PHYS_RD32(kNoc0RdResp) - kv_rd_issued) < 0 || !noc_id_idle(kNoc0, 0u)) {
+                }
+                FENCE();
             }
 
             float lmax = (chunk == 0u) ? meta.sinks[h] : -1.0e30f;
@@ -1891,32 +2052,57 @@ static inline void apply_rope_64(float *vec64, const float cos32[32], const floa
         g_attn_core_cycles += uint64_t(wall_clock() - t_ac0);
     }
 
-    // 5. Block-diagonal wo_a (2 groups/chip: [1024, 4096] each) -> BF16 o_a[2048] at DS_L1_H_NORM_ADDR
-    run_bfp8_mvmul_generic(ld.attn_wo_a_addr, 1024u, 4096u, DS_L1_ATTN_ACT_ADDR, DS_L1_OUT_RING_ADDR, false);
-    if (rank == 0u) {
-        const auto *src = (const float *)DS_L1_OUT_RING_ADDR;
-        auto *dst = (uint16_t *)DS_L1_H_NORM_ADDR;
-        for (uint32_t i = 0u; i < 1024u; ++i) {
-            dst[i] = ds_math::f32_to_bf16(src[i]);
+    // 5. Fused Block-diagonal wo_a (2 groups/chip: [1024, 4096] each -> 60+60=120 cores in ONE pass!)
+    if (c.num_cores >= 120u) {
+        if (rank == 0u) {
+            noc0_mcast_all(DS_L1_ATTN_ACT_ADDR, DS_L1_ATTN_ACT_ADDR, 16384u, false);
         }
-        FENCE();
-    }
-    sync_chip();
+        sync_chip();
+        if (rank < 60u) {
+            run_bfp8_mvmul_core(ld.attn_wo_a_addr, 1024u, 4096u, DS_L1_ATTN_ACT_ADDR, DS_L1_SCRATCH_ADDR, rank, 60u);
+        } else if (rank < 120u) {
+            run_bfp8_mvmul_core(ld.attn_wo_a_addr + 8u * (4096u * 17u), 1024u, 4096u, DS_L1_ATTN_ACT_ADDR + 8192u,
+                                DS_L1_SCRATCH_ADDR + 4096u, rank - 60u, 60u);
+        }
+        sync_chip();
+        if (rank == 0u) {
+            const auto *src = (const float *)DS_L1_SCRATCH_ADDR;
+            auto *dst = (uint16_t *)DS_L1_H_NORM_ADDR;
+            for (uint32_t i = 0u; i < 2048u; ++i) {
+                dst[i] = ds_math::f32_to_bf16(src[i]);
+            }
+            FENCE();
+            noc0_mcast_all(DS_L1_H_NORM_ADDR, DS_L1_H_NORM_ADDR, 2048u * 2u, false);
+        }
+        sync_chip();
+    } else {
+        run_bfp8_mvmul_generic(ld.attn_wo_a_addr, 1024u, 4096u, DS_L1_ATTN_ACT_ADDR, DS_L1_SCRATCH_ADDR, false, true);
+        if (rank == 0u) {
+            const auto *src = (const float *)DS_L1_SCRATCH_ADDR;
+            auto *dst = (uint16_t *)DS_L1_H_NORM_ADDR;
+            for (uint32_t i = 0u; i < 1024u; ++i) {
+                dst[i] = ds_math::f32_to_bf16(src[i]);
+            }
+            FENCE();
+        }
+        sync_chip();
 
-    run_bfp8_mvmul_generic(ld.attn_wo_a_addr + 8u * (4096u * 17u), 1024u, 4096u, DS_L1_ATTN_ACT_ADDR + 8192u,
-                           DS_L1_OUT_RING_ADDR, false);
-    if (rank == 0u) {
-        const auto *src = (const float *)DS_L1_OUT_RING_ADDR;
-        auto *dst = (uint16_t *)(DS_L1_H_NORM_ADDR + 1024u * 2u);
-        for (uint32_t i = 0u; i < 1024u; ++i) {
-            dst[i] = ds_math::f32_to_bf16(src[i]);
+        run_bfp8_mvmul_generic(ld.attn_wo_a_addr + 8u * (4096u * 17u), 1024u, 4096u, DS_L1_ATTN_ACT_ADDR + 8192u,
+                               DS_L1_SCRATCH_ADDR, false, true);
+        if (rank == 0u) {
+            const auto *src = (const float *)DS_L1_SCRATCH_ADDR;
+            auto *dst = (uint16_t *)(DS_L1_H_NORM_ADDR + 1024u * 2u);
+            for (uint32_t i = 0u; i < 1024u; ++i) {
+                dst[i] = ds_math::f32_to_bf16(src[i]);
+            }
+            FENCE();
         }
-        FENCE();
+        sync_chip();
     }
-    sync_chip();
 
     // 6. wo_b ([5120, 2048] RowParallel) + 4-chip ERISC1 All-Reduce -> DS_L1_OUT_RING_ADDR
-    run_bfp8_mvmul_generic(ld.attn_wo_b_addr, DS_DIM, 2048u, DS_L1_H_NORM_ADDR, DS_L1_OUT_RING_ADDR, true);
+    run_bfp8_mvmul_generic(ld.attn_wo_b_addr, DS_DIM, 2048u, DS_L1_H_NORM_ADDR, DS_L1_OUT_RING_ADDR, true,
+                           (c.num_cores < 120u));
 }
 
 // Unified 1..40-Layer Real DeepSeek-V4.1-Flash Decode Engine (used by both DS_OP_UNIT_LAYER0_DECODE & DS_OP_STEP_DECODE_40L)
@@ -1992,14 +2178,15 @@ static inline void apply_rope_64(float *vec64, const float cos32[32], const floa
         }
 
         // 5. Router [384, 5120] BFP8 MVMUL -> sqrt(softplus) + router_bias -> Top-6 (*1.5) -> router_seq
+        //    Also broadcasts DS_L1_H_NORM_ADDR ONCE for router + shared_w1 + shared_w3 + 6-expert MXFP4!
         {
             const uint32_t ts = wall_clock();
-            run_bfp8_mvmul_generic(ld.router_gate_addr, DS_NUM_EXPERTS, DS_DIM, DS_L1_H_NORM_ADDR, DS_L1_OUT_RING_ADDR,
-                                   false);
+            run_bfp8_mvmul_generic(ld.router_gate_addr, DS_NUM_EXPERTS, DS_DIM, DS_L1_H_NORM_ADDR, DS_L1_SCRATCH_ADDR,
+                                   false, true);
 
             if (rank == 0u) {
                 noc0_read_sync(c.dram_noc0[0], ld.router_bias_addr, DS_L1_RTR_BIAS_ADDR, DS_NUM_EXPERTS * 4u);
-                const auto *logits = (const float *)DS_L1_OUT_RING_ADDR;
+                const auto *logits = (const float *)DS_L1_SCRATCH_ADDR;
                 const auto *bias = (const float *)DS_L1_RTR_BIAS_ADDR;
 
                 auto *scores = (float *)(DS_L1_SCRATCH_ADDR + 0x1000u);
@@ -2063,16 +2250,27 @@ static inline void apply_rope_64(float *vec64, const float cos32[32], const floa
             if (rank == 0u) router_cyc += uint64_t(wall_clock() - ts);
         }
 
-        // 6. Shared Expert (overlaps with host PCIe DMA of the 6 routed experts!)
+        // 6. Fused Shared Expert (w1 36 cores + w3 36 cores in ONE 72-core pass! H_NORM already broadcast!)
         {
             const uint32_t ts = wall_clock();
-            run_bfp8_mvmul_generic(ld.shared_w1_addr, DS_MOE_HIDDEN_CHIP, DS_DIM, DS_L1_H_NORM_ADDR, DS_L1_Q_F32_ADDR,
-                                   false);
-            run_bfp8_mvmul_generic(ld.shared_w3_addr, DS_MOE_HIDDEN_CHIP, DS_DIM, DS_L1_H_NORM_ADDR,
-                                   DS_L1_OUT_RING_ADDR, false);
+            if (c.num_cores >= 72u) {
+                if (rank < 36u) {
+                    run_bfp8_mvmul_core(ld.shared_w1_addr, DS_MOE_HIDDEN_CHIP, DS_DIM, DS_L1_H_NORM_ADDR,
+                                        DS_L1_Q_F32_ADDR, rank, 36u);
+                } else if (rank < 72u) {
+                    run_bfp8_mvmul_core(ld.shared_w3_addr, DS_MOE_HIDDEN_CHIP, DS_DIM, DS_L1_H_NORM_ADDR,
+                                        DS_L1_SCRATCH_ADDR, rank - 36u, 36u);
+                }
+                sync_chip();
+            } else {
+                run_bfp8_mvmul_generic(ld.shared_w1_addr, DS_MOE_HIDDEN_CHIP, DS_DIM, DS_L1_H_NORM_ADDR,
+                                       DS_L1_Q_F32_ADDR, false, false);
+                run_bfp8_mvmul_generic(ld.shared_w3_addr, DS_MOE_HIDDEN_CHIP, DS_DIM, DS_L1_H_NORM_ADDR,
+                                       DS_L1_SCRATCH_ADDR, false, false);
+            }
             if (rank == 0u) {
                 const auto *g = (const float *)DS_L1_Q_F32_ADDR;
-                const auto *u = (const float *)DS_L1_OUT_RING_ADDR;
+                const auto *u = (const float *)DS_L1_SCRATCH_ADDR;
                 auto *h_sh = (uint16_t *)DS_L1_ATTN_ACT_ADDR;
                 for (uint32_t i = 0u; i < DS_MOE_HIDDEN_CHIP; ++i) {
                     float gv = g[i];
@@ -2088,14 +2286,15 @@ static inline void apply_rope_64(float *vec64, const float cos32[32], const floa
                     h_sh[i] = ds_math::f32_to_bf16(ds_math::fast_silu(gv) * uv);
                 }
                 FENCE();
+                noc0_mcast_all(DS_L1_ATTN_ACT_ADDR, DS_L1_ATTN_ACT_ADDR, DS_MOE_HIDDEN_CHIP * 2u, false);
             }
             sync_chip();
             run_bfp8_mvmul_generic(ld.shared_w2_addr, DS_DIM, DS_MOE_HIDDEN_CHIP, DS_L1_ATTN_ACT_ADDR,
-                                   DS_L1_FFN_ACC_ADDR, false);
+                                   DS_L1_FFN_ACC_ADDR, false, false);
             if (rank == 0u) shared_cyc += uint64_t(wall_clock() - ts);
         }
 
-        // 7. Wait for host slots_ready_seq == router_seq and mcast slot_addrs + router_weights + H_NORM_L1
+        // 7. Wait for host slots_ready_seq == router_seq and mcast slot_addrs + router_weights (H_NORM already on all cores!)
         if (rank == 0u) {
             if (!bypass_host_dma) {
                 const uint32_t t_w0 = wall_clock();
@@ -2110,7 +2309,6 @@ static inline void apply_rope_64(float *vec64, const float cos32[32], const floa
             noc0_mcast_all(DS_L1_STEP_MB_ADDR + offsetof(DsStepMailbox, slots_ready_seq),
                            DS_L1_STEP_MB_ADDR + offsetof(DsStepMailbox, slots_ready_seq),
                            sizeof(uint32_t) * (4u + DS_MAX_UNIQUE_EXPERTS), false);
-            noc0_mcast_all(DS_L1_H_NORM_ADDR, DS_L1_H_NORM_ADDR, DS_DIM * 2u, false);
         }
         sync_chip();
 
@@ -2298,6 +2496,7 @@ extern "C" [[gnu::optimize("Os")]] void brisc_main() {
     *(volatile uint32_t *)DS_L1_SYNC_GO_ADDR = 0u;
     g_worker_seq = 0u;
     g_eth_cycles = 0u;
+    g_tensix_mode = 0u;
     FENCE();
 
     boot_workers();
