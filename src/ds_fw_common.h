@@ -169,6 +169,24 @@
 #define DS_PF32_AUX_OFF            0x8C0000u // striped ch=r&7, off=(r>>3)*16384: qr / wo_a_bf16 / h_sh / mx p1
 #define DS_PF32_HOST_DMA_RTR_OFF   0x050000u // +320 KiB into 512 KiB host_dma buffer (after h_norm[32,5120] = 320 KiB)
 
+// Stage-10A: Layer-by-Layer 256-Row Batched MoE Prefill (DS_OP_STEP_PREFILL_256) constants & DRAM scratch offsets
+// (all >= 0x1000000u into 64 MiB/ch c.scratch_dram_addr, completely disjoint from DS_PF32_* which ends at ~0x900000!)
+#define DS_PF256_MAX_ROWS          256u
+#define DS_PF256_MAX_UNIQ          384u      // all 384 routed experts can be unique across 256 tokens
+#define DS_PF256_EMBED_IN_OFF      0x1000000u // striped ch=r&7, off=(r>>3)*10240: 320 KiB/ch
+#define DS_PF256_ENGRAM_L1_OFF     0x1100000u // striped ch=r&7, off=(r>>3)*12288: 384 KiB/ch
+#define DS_PF256_ENGRAM_L14_OFF    0x1200000u // striped ch=r&7, off=(r>>3)*12288: 384 KiB/ch
+#define DS_PF256_X_STREAMS_OFF     0x1400000u // striped ch=r&7, off=(r>>3)*40960: 1.25 MiB/ch
+#define DS_PF256_HNORM_OFF         0x1800000u // striped ch=r&7, off=(r>>3)*10240: 320 KiB/ch
+#define DS_PF256_FFN_ACC_OFF       0x1A00000u // striped ch=r&7, off=(r>>3)*20480: 640 KiB/ch
+#define DS_PF256_AUX_OFF           0x1B00000u // ch=u (0..5): MXFP4 p1 h_stg [18][na][32] BF16 (288 KiB/ch)
+#define DS_PF256_H_U_OFF           0x1C00000u // ch=u (0..5): MXFP4 tiled h_u [32][9216 B] (288 KiB/ch)
+#define DS_PF256_CPU_MISS_OUT_OFF  0x1E00000u // Chip 0 ch0: [256, 5120] FP32 = 5.0 MiB (0x1E00000..0x2300000)
+#define DS_PF256_EXCHANGE_OFF      0x2400000u // ch0: DsPf256RouterOut (+0x0000)
+#define DS_PF256_SLOTS_IN_OFF      0x2404000u // ch0: DsPf256SlotsIn (+0x4000)
+#define DS_PF256_PLANS_OFF         0x2408000u // ch0: Pf256BatchPlan[64] (+0x8000, <= 496 KiB)
+#define DS_PF256_STATE_OFF         0x2500000u // ch0: per-chunk Sinkhorn state (8 x 4 KiB = 32 KiB)
+
 // Boot sentinel written to DsStepMailbox::done on Lead Core 0 after all 120 cores + 4 workers are ready.
 #define DS_BOOT_READY_MAGIC 0xB007D541u
 
@@ -195,6 +213,7 @@
 #define DS_OP_UNIT_LAYER0_DECODE   14u // Stage-3A: Full real DeepSeek-V4.1-Flash Layer-0 decode (HC4+MLA+MoE)
 #define DS_OP_STEP_DECODE_40L      15u // Stage-3B: Full 40-layer real DeepSeek-V4.1-Flash decode + Engram + LM head
 #define DS_OP_STEP_PREFILL_32      16u // Stage-7B: High-speed m_rows=1..32 (row_groups=1..4) batched prefill
+#define DS_OP_STEP_PREFILL_256     19u // Stage-10A: Layer-by-layer m_rows=1..256 batched MoE prefill
 
 // BRISC -> 4-RISC Worker opcodes (DsWorkerMailbox::cmd)
 #define DS_WCMD_STOP                0xFFFFFFFFu
@@ -502,6 +521,29 @@ struct alignas(64) DsPf32SlotsIn {
     uint32_t _pad[2];
 };
 static_assert(sizeof(DsPf32SlotsIn) <= 1024u, "DsPf32SlotsIn exceeds 1 KiB");
+
+// Stage-10A: Prefill-256 Device -> Host router-out payload (ch0 DS_PF256_EXCHANGE_OFF, 64B-aligned).
+struct alignas(64) DsPf256RouterOut {
+    uint32_t router_seq;
+    uint32_t router_layer;
+    uint32_t num_unique_experts;
+    uint32_t total_rows;
+    uint16_t unique_experts[DS_PF256_MAX_UNIQ];          //   768 B
+    uint16_t router_picks[DS_PF256_MAX_ROWS][DS_TOP_K];  // 3,072 B
+    float router_weights[DS_PF256_MAX_ROWS][DS_TOP_K];   // 6,144 B
+    uint32_t _pad[12];                                   //    48 B -> 10,048 B (157 * 64)
+};
+static_assert(sizeof(DsPf256RouterOut) == 10048u && (sizeof(DsPf256RouterOut) % 64u) == 0u,
+              "DsPf256RouterOut must be 10,048 B (64B-aligned)");
+
+// Stage-10A: Prefill-256 Host -> Device resolved expert slots (ch0 DS_PF256_SLOTS_IN_OFF, 64B-aligned).
+struct alignas(64) DsPf256SlotsIn {
+    uint32_t slot_addrs[DS_PF256_MAX_UNIQ]; // 1,536 B: resolved GDDR6 DRAM base addr (0 = cold miss on Zen-5)
+    uint32_t missing_mask[12];              //    48 B: 384-bit mask of skipped/missing experts
+    uint32_t _pad[4];                       //    16 B -> 1,600 B (25 * 64)
+};
+static_assert(sizeof(DsPf256SlotsIn) == 1600u && (sizeof(DsPf256SlotsIn) % 64u) == 0u,
+              "DsPf256SlotsIn must be 1,600 B (64B-aligned)");
 
 // Per-component 64-bit cycle counters written by Lead Core 0 at DS_L1_PROF_ADDR (256 B).
 struct alignas(64) DsProfCounters {

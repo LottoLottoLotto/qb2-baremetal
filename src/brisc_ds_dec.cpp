@@ -2959,6 +2959,10 @@ extern "C" [[gnu::optimize("Os")]] void brisc_main() {
             const uint32_t nl =
                 (local_cmd.max_layers > 0u && local_cmd.max_layers <= DS_NUM_LAYERS) ? local_cmd.max_layers : DS_NUM_LAYERS;
             run_prefill_32(local_cmd, nl, (local_cmd.flags & 1u) != 0u);
+        } else if (local_cmd.op == DS_OP_STEP_PREFILL_256) {
+            const uint32_t nl =
+                (local_cmd.max_layers > 0u && local_cmd.max_layers <= DS_NUM_LAYERS) ? local_cmd.max_layers : DS_NUM_LAYERS;
+            run_prefill_256(local_cmd, nl, (local_cmd.flags & 1u) != 0u);
         }
 
         sync_chip();
