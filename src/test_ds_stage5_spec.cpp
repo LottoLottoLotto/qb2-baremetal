@@ -950,12 +950,6 @@ int main(int argc, char **argv) {
             alignas(16) uint8_t rtr_buf[kRtrEnd - kRtrOff]{};
 
             for (uint32_t l = 0u; l < DS_NUM_LAYERS; ++l) {
-                // Stage-7E: Zero-stall promotion budget during decode attn window
-                const uint32_t budget = (m_rows >= 5u && (l & 1u) == 0u) ? 1u : 0u;
-                if (budget > 0u) {
-                    promote_during_attn(l, budget, cpu_timing_out);
-                }
-
                 ++rseq;
                 if (!wait_router_seq(sess, lead, 4u, rseq, 10000)) {
                     throw std::runtime_error("Timeout waiting for router_seq at pos=" + std::to_string(pos_dbg) +
@@ -1184,12 +1178,6 @@ int main(int argc, char **argv) {
             const bool parallel = ds::ds_session_parallel_dram_safe(sess);
 
             for (uint32_t l = 0u; l < DS_NUM_LAYERS; ++l) {
-                // Stage-7E: Zero-stall promotion budget during pf32 attn window (4.7 ms < 8.5 ms attn)
-                const uint32_t budget = (m_rows >= 8u) ? 1u : 0u;
-                if (budget > 0u) {
-                    promote_during_attn(l, budget, cpu_timing_out);
-                }
-
                 ++rseq;
                 if (!wait_router_seq(sess, lead, 4u, rseq, 15000)) {
                     throw std::runtime_error("Timeout waiting for pf32 router_seq at pos=" + std::to_string(pos_dbg) +
@@ -1325,6 +1313,10 @@ int main(int argc, char **argv) {
                                          std::to_string(m_rows) + ") at pos=" + std::to_string(pos_base));
             }
             read_prof(pm);
+            // Stage-7E: Safe idle-chip LRU promotion between prefill chunks (ZERO mid-layer PCIe contention!)
+            if (m_rows >= 8u && promote_queue.count > 0u) {
+                promote_during_attn(0xFFFFFFFFu, 16u, cpu_timing_out);
+            }
             if (!do_lm) return 0u;
             DsStepMailbox out_mb{};
             sess.read_l1(0u, lead[0], DS_L1_STEP_MB_ADDR, &out_mb, sizeof(out_mb));
