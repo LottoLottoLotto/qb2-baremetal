@@ -294,31 +294,32 @@ static inline void noc_drain_all() {
     FENCE();
 }
 
-// O(1) 120-core barrier: posted atomic arrival increment at Lead Core 0 + VC4 mcast release.
+// Race-free 120-core barrier: per-core 16 B arrival slot at Lead Core 0 + VC4 mcast release.
 [[gnu::noinline]] static void sync_chip() {
     noc_drain_all();
     const volatile DsDecodeConfig &c = cfg_ro();
+    const uint32_t rank = c.core_rank;
     const uint32_t nc = c.num_cores;
     const uint32_t epoch = ++g_sync_epoch;
     if (nc <= 1u) {
         return;
     }
     volatile uint32_t *go_ptr = (volatile uint32_t *)DS_L1_SYNC_GO_ADDR;
-    if (c.core_rank == 0u) {
-        g_sync_arr_target += (nc - 1u);
-        volatile uint32_t *arr_cnt = (volatile uint32_t *)DS_L1_SYNC_ARR_ADDR;
-        while ((int32_t)(*arr_cnt - g_sync_arr_target) < 0) {
-            FENCE();
+    if (rank == 0u) {
+        for (uint32_t r = 1u; r < nc; ++r) {
+            volatile uint32_t *arr = (volatile uint32_t *)(DS_L1_SYNC_ARR_ADDR + r * 16u);
+            while (*arr != epoch) {
+                FENCE();
+            }
         }
         *go_ptr = epoch;
         FENCE();
-        noc0_mcast_all(DS_L1_SYNC_GO_ADDR, DS_L1_SYNC_GO_ADDR, 4u, false);
+        noc0_mcast_all(DS_L1_SYNC_GO_ADDR, DS_L1_SYNC_GO_ADDR, 16u, false);
     } else {
-        const uint32_t at = kNoc0 + 2u * NOC_CMD_BUF_OFFSET;
-        while (PHYS_RD32(at + NOC_CMD_CTRL) != 0u) {
-        }
-        PHYS_WR32(at + NOC_CMD_CTRL, 1u);
-        while ((int32_t)(*go_ptr - epoch) < 0) {
+        *(volatile uint32_t *)DS_L1_SYNC_ARR_ADDR = epoch;
+        FENCE();
+        noc0_write_sync(c.lead_coord, DS_L1_SYNC_ARR_ADDR + rank * 16u, DS_L1_SYNC_ARR_ADDR, 4u);
+        while (*go_ptr != epoch) {
             FENCE();
         }
     }
@@ -367,14 +368,27 @@ static inline void noc_drain_all() {
     for (uint32_t r = 180u; r < 184u; ++r) {
         ten_cfg(r, 0u);
     }
+    ten_cfg(2u, 0x00000000u);
+    ten_cfg(13u, 0x00000000u);
+    ten_cfg(15u, 0x00000000u);
     ten_cfg(18u, 0x00000001u);
+    ten_cfg(20u, 0x00000000u);
     ten_cfg(24u, 0x0000FFFFu);
     ten_cfg(28u, 0x00000100u);
     ten_cfg(50u, 0x00000100u);
     ten_cfg(56u, 0x00100000u);
+    ten_cfg(57u, 0u);
     ten_cfg(59u, 0x00000100u);
+    ten_cfg(68u, 0x00000000u);
     ten_cfg(84u, 0x00400040u);
+    ten_cfg(92u, 0x00000000u);
     ten_cfg(113u, 0x00000008u);
+    ten_cfg(119u, 0u);
+    ten_cfg(120u, uint32_t(DataFormat::BF16));
+    ten_cfg(121u, 0x00000003u);
+    ten_cfg(209u, 0u);
+    ten_cfg(210u, 0u);
+    ten_cfg(211u, 0u);
 
     auto *mb_w = (volatile uint32_t *)DS_L1_WORKER_MB_ADDR;
     for (uint32_t i = 0u; i < sizeof(DsWorkerMailbox) / 4u; ++i) {
@@ -391,7 +405,7 @@ static inline void noc_drain_all() {
     PHYS_WR32(kTrisc2Pc, DS_L1_TRISC2_ADDR);
     PHYS_WR32(kTriscPcOvr, 0x7u);
     PHYS_WR32(kNcriscPcOvr, 0x1u);
-    ten_cfg(185u, 0xEu);
+    ten_cfg(185u, 0x1Eu);
     FENCE();
 
     PHYS_WR32(kSoftReset, sr0 & ~kSubResetBits);
@@ -399,7 +413,7 @@ static inline void noc_drain_all() {
 
     volatile DsWorkerMailbox &m = wmb();
     for (uint32_t r = 1u; r <= 4u; ++r) {
-        while (m.heartbeat[r] == 0u) {
+        while (m.heartbeat[r] != 1u) {
             FENCE();
         }
     }
@@ -508,7 +522,7 @@ static inline void noc_drain_all() {
         const uint32_t bytes_raw = n * 4u;
         const uint32_t bytes_pad = (bytes_raw + 255u) & ~255u;
         const uint32_t my_slot = DS_L1_Y_ADDR + c.chip_rank * bytes_pad;
-        noc0_write_sync(c.lead_coord, my_slot, buf_l1 + off * 4u, bytes_raw);
+        memcpy((void *)my_slot, (const void *)(buf_l1 + off * 4u), bytes_raw);
         auto *pad_p = (uint32_t *)(my_slot + bytes_raw);
         for (uint32_t b = bytes_raw; b < bytes_pad; b += 4u) {
             *pad_p++ = 0u;
@@ -547,24 +561,29 @@ static inline void noc_drain_all() {
         hd.out_bf16_l1 = DS_L1_X_ACT_ADDR + rank * elems_per_core * 2u;
         run_workers(DS_WCMD_HC4_RMSNORM);
 
-        // Send this core's 4B partial sum_sq to Lead Core 0 at DS_L1_SCALAR_ADDR + 64 + rank*4
-        const uint32_t dst_sq = DS_L1_SCALAR_ADDR + 64u + rank * 4u;
-        noc0_write_sync(c.lead_coord, dst_sq, DS_L1_HC4_DESC_ADDR + offsetof(DsHc4OpDesc, sum_sq_bits), 4u);
+        // Send this core's partial sum_sq to Lead Core 0 at 16B-aligned slot DS_L1_SCALAR_ADDR + 64 + rank*16
+        const uint32_t dst_sq = DS_L1_SCALAR_ADDR + 64u + rank * 16u;
+        if (rank == 0u) {
+            *(volatile uint32_t *)dst_sq = hd.sum_sq_bits;
+        } else {
+            *(volatile uint32_t *)DS_L1_SCALAR_ADDR = hd.sum_sq_bits;
+            FENCE();
+            noc0_write_sync(c.lead_coord, dst_sq, DS_L1_SCALAR_ADDR, 16u);
+        }
     }
     sync_chip();
 
     if (rank == 0u) {
-        const auto *sq_arr = (const volatile uint32_t *)(DS_L1_SCALAR_ADDR + 64u);
         float total_sq = 0.0f;
         for (uint32_t i = 0u; i < active_cores; ++i) {
-            total_sq += ds_math::u2f(sq_arr[i]);
+            total_sq += ds_math::u2f(*(const volatile uint32_t *)(DS_L1_SCALAR_ADDR + 64u + i * 16u));
         }
         const float eps = (eps_bits != 0u) ? ds_math::u2f(eps_bits) : 1.0e-6f;
         const float inv_dim = 1.0f / float(DS_DIM); // compile-time constant!
         const float inv_rms = ds_math::fast_rsqrt(total_sq * inv_dim + eps);
         *(volatile uint32_t *)DS_L1_SCALAR_ADDR = ds_math::f2u(inv_rms);
         FENCE();
-        noc0_mcast_all(DS_L1_SCALAR_ADDR, DS_L1_SCALAR_ADDR, 4u, false);
+        noc0_mcast_all(DS_L1_SCALAR_ADDR, DS_L1_SCALAR_ADDR, 16u, false);
     }
     sync_chip();
 
@@ -726,7 +745,8 @@ extern "C" [[gnu::optimize("Os")]] void brisc_main() {
                 FENCE();
             }
             seen = mb.go;
-            noc0_mcast_all(DS_L1_STEP_MB_ADDR, DS_L1_STEP_MB_ADDR, 64u, false);
+            noc0_mcast_all(DS_L1_STEP_MB_ADDR + 8u, DS_L1_STEP_MB_ADDR + 8u, 56u, false);
+            noc0_mcast_all(DS_L1_STEP_MB_ADDR, DS_L1_STEP_MB_ADDR, 4u, false);
         } else {
             while (mb.go == seen) {
                 FENCE();

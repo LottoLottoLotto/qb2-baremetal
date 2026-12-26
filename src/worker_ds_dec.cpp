@@ -68,7 +68,7 @@ static inline void wait_tensix(uint32_t wait_mask) {
     }
 }
 
-[[gnu::noinline, gnu::optimize("Os")]] static void thread_setup() {
+[[maybe_unused, gnu::noinline, gnu::optimize("Os")]] static void thread_setup() {
     static constexpr uint32_t cleared[] = {0u, 1u, 2u, 3u, 5u, 7u, 11u, 41u, 47u, 48u, 49u, 50u, 51u, 52u, 53u, 54u};
     for (const uint32_t reg : cleared) {
         tensix_instruction(TT_OP_SETC16(reg, 0u));
@@ -465,9 +465,6 @@ static void run_mxfp4_trisc2() {
 
 extern "C" [[gnu::optimize("Os")]] void worker_5r_main() {
     disable_dcache_and_sg();
-#if DS_WORKER_RISC != DS_RISC_NCRISC
-    thread_setup();
-#endif
     volatile DsWorkerMailbox &m = wmb();
     m.heartbeat[DS_WORKER_RISC] = 1u;
     FENCE();

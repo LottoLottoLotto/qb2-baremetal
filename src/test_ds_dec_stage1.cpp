@@ -60,8 +60,25 @@ bool wait_done(TtQb2Session &sess, const uint32_t lead[4], uint32_t want, int ti
         const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
         if (elapsed > timeout_ms) {
             for (size_t r = 0; r < 4; ++r) {
-                const uint32_t got = sess.read_l1_u32(r, lead[r], DS_L1_STEP_MB_ADDR + uint32_t(offsetof(DsStepMailbox, done)));
-                std::fprintf(stderr, "  chip %zu done=0x%08X (want 0x%08X)\n", r, got, want);
+                const uint32_t epoch = sess.read_l1_u32(r, lead[r], DS_L1_SYNC_GO_ADDR);
+                uint32_t ep2 = 0u, miss = 999u;
+                for (uint32_t ci = 1u; ci < sess.grid(r).coords.size(); ++ci) {
+                    if (sess.read_l1_u32(r, lead[r], DS_L1_SYNC_ARR_ADDR + ci * 16u) == 2u) {
+                        ++ep2;
+                    } else if (miss == 999u) {
+                        miss = ci;
+                    }
+                }
+                const uint32_t mc = (miss < sess.grid(r).coords.size()) ? sess.grid(r).coords[miss] : lead[r];
+                const uint32_t m_go = sess.read_l1_u32(r, mc, DS_L1_SYNC_GO_ADDR);
+                const uint32_t m_mbgo = sess.read_l1_u32(r, mc, DS_L1_STEP_MB_ADDR);
+                const uint32_t m_wgo = sess.read_l1_u32(r, mc, DS_L1_WORKER_MB_ADDR);
+                const uint32_t wd1 = sess.read_l1_u32(r, mc, DS_L1_WORKER_MB_ADDR + uint32_t(offsetof(DsWorkerMailbox, done)) + 4u);
+                const uint32_t wd2 = sess.read_l1_u32(r, mc, DS_L1_WORKER_MB_ADDR + uint32_t(offsetof(DsWorkerMailbox, done)) + 8u);
+                const uint32_t wd3 = sess.read_l1_u32(r, mc, DS_L1_WORKER_MB_ADDR + uint32_t(offsetof(DsWorkerMailbox, done)) + 12u);
+                const uint32_t wd4 = sess.read_l1_u32(r, mc, DS_L1_WORKER_MB_ADDR + uint32_t(offsetof(DsWorkerMailbox, done)) + 16u);
+                std::fprintf(stderr, "  chip %zu ep=%u ep2=%u/119 miss=%u(0x%X: go=%u mbgo=%u wgo=%u wd=[%u,%u,%u,%u])\n",
+                             r, epoch, ep2, miss, mc, m_go, m_mbgo, m_wgo, wd1, wd2, wd3, wd4);
             }
             return false;
         }
@@ -85,6 +102,7 @@ int main() {
         std::vector<std::vector<uint32_t>> core_coords(4);
         std::vector<std::vector<uint8_t>> per_chip_cfgs(4);
 
+        sess.hold_all_brisc();
         for (size_t r = 0; r < 4; ++r) {
             const auto &g = sess.grid(r);
             lead[r] = g.coords[0];
@@ -128,11 +146,13 @@ int main() {
                 std::memcpy(per_chip_cfgs[r].data() + ti * sizeof(DsDecodeConfig), &cfg, sizeof(cfg));
             }
 
-            // Load 4 co-resident worker firmwares into L1 on all cores of chip r
+            // Load 4 co-resident worker firmwares into L1 on all cores of chip r + zero StepMailbox on lead[r]
             sess.load_l1_all_cores(r, DS_L1_NCRISC_ADDR, kWorkerDsDecNcriscBin, sizeof(kWorkerDsDecNcriscBin));
             sess.load_l1_all_cores(r, DS_L1_TRISC0_ADDR, kWorkerDsDecTrisc0Bin, sizeof(kWorkerDsDecTrisc0Bin));
             sess.load_l1_all_cores(r, DS_L1_TRISC1_ADDR, kWorkerDsDecTrisc1Bin, sizeof(kWorkerDsDecTrisc1Bin));
             sess.load_l1_all_cores(r, DS_L1_TRISC2_ADDR, kWorkerDsDecTrisc2Bin, sizeof(kWorkerDsDecTrisc2Bin));
+            std::vector<uint8_t> zero_mb(sizeof(DsStepMailbox), 0u);
+            sess.multicast_l1(r, DS_L1_STEP_MB_ADDR, zero_mb.data(), zero_mb.size());
         }
 
         // Boot BRISC + ERISC1 4-chip ring on all 4 chips
