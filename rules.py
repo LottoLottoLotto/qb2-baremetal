@@ -9,7 +9,7 @@ def rules(ctx):
     if ctx.host.arch == 'x86_64':
         compile_opts += ['-march=x86-64-v3']
 
-    sfpi_path = ctx.env.get('SFPI_PATH', ctx.path.expanduser('~/sfpi-7.76.0'))
+    sfpi_path = ctx.env.get('SFPI_PATH', '/opt/tenstorrent/sfpi')
     sfpi_gxx = f'{sfpi_path}/compiler/bin/riscv-tt-elf-g++'
     sfpi_objcopy = f'{sfpi_path}/compiler/bin/riscv-tt-elf-objcopy'
     sfpi_objdump = f'{sfpi_path}/compiler/bin/riscv-tt-elf-objdump'
