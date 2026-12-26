@@ -1032,7 +1032,8 @@ static inline void noc_drain_all() {
                                                                                   uint32_t layout_mode,
                                                                                   uint32_t x_l1_addr,
                                                                                   uint32_t out_l1_addr,
-                                                                                  uint32_t m_rows = 1u) {
+                                                                                  uint32_t m_rows = 1u,
+                                                                                  uint32_t x_grp_bytes = 0u) {
     const volatile DsDecodeConfig &c = cfg_ro();
     volatile DsWorkerMailbox &m = wmb();
 
@@ -1106,17 +1107,18 @@ static inline void noc_drain_all() {
         md.k_tiles = 4u;
         md.w_ring_stride = DS_BFP8_TILE_BYTES;
     }
+    const uint32_t rg = (m_rows <= 1u) ? 1u : ((m_rows + 7u) >> 3);
     md.chunk_tiles = 4u;
     md.x_l1_addr = x_l1_addr;
     md.w_ring_base = DS_L1_MXFP4_EXP_ADDR;
     md.w_ring_mask = 0xFFFFFFFFu;
     md.out_ring_base = out_l1_addr;
-    md.out_ring_stride = (m_rows <= 1u) ? 64u : 512u;
+    md.out_ring_stride = (m_rows <= 1u) ? 64u : (rg * 512u);
     md.preloaded_w = 1u;
     md.m_rows = m_rows;
     md.wfmt = 0u;
-    md.row_groups = 1u;
-    md.x_grp_bytes = 0u;
+    md.row_groups = rg;
+    md.x_grp_bytes = (rg > 1u) ? x_grp_bytes : 0u;
     FENCE();
     run_workers(DS_WCMD_BFP8_MVMUL);
     if (c.core_rank == 0u) g_mxfp4_mm_cycles += uint64_t(wall_clock() - t_mm0);
@@ -2745,6 +2747,7 @@ static inline uint32_t far_kv_half_ring_addr(uint32_t scratch_dram_addr, uint32_
 
 #include "ds_verify_brisc.h"
 #include "ds_dspark_brisc.h"
+#include "ds_prefill32_brisc.h"
 
 extern "C" uint32_t __bss_start[];
 extern "C" uint32_t __bss_end[];
@@ -2867,6 +2870,10 @@ extern "C" [[gnu::optimize("Os")]] void brisc_main() {
             } else {
                 run_decode_layers_real(local_cmd, nl, (local_cmd.flags & 1u) != 0u);
             }
+        } else if (local_cmd.op == DS_OP_STEP_PREFILL_32) {
+            const uint32_t nl =
+                (local_cmd.max_layers > 0u && local_cmd.max_layers <= DS_NUM_LAYERS) ? local_cmd.max_layers : DS_NUM_LAYERS;
+            run_prefill_32(local_cmd, nl, (local_cmd.flags & 1u) != 0u);
         }
 
         sync_chip();

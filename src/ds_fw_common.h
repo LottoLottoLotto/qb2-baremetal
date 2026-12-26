@@ -150,6 +150,25 @@
 // Untiled h_norm[m_rows, 5120] BF16 L1 address on Lead Core 0 during m_rows > 1 verify (matches kDspHNormUntiledSave)
 #define DS_L1_HNORM_UNTILED_SAVE   (DS_L1_Y_ADDR + 0x1C000u) // 0x084000..0x093000 (60 KiB)
 
+// Stage-7B: High-Speed Batched Prefill (m_rows = 1..32, row_groups = 1..4) constants & DRAM scratch offsets
+// (all >= 0x200000u into c.scratch_dram_addr, completely disjoint from decode & far_kv_half_ring_addr 0x100000..0x140000!)
+#define DS_PF32_MAX_ROWS           32u
+#define DS_PF32_MAX_UNIQ           192u      // max unique experts across 32 tokens (32 * 6)
+#define DS_PF32_EXCHANGE_OFF       0x200000u // ch0: DsPf32RouterOut (+0x0000) & DsPf32SlotsIn (+0x1000)
+#define DS_PF32_SLOTS_IN_OFF       0x201000u // ch0: host -> all 4 chips resolved slot_addrs[192] + missing_mask[6]
+#define DS_PF32_CPU_MISS_OUT_OFF   0x210000u // Chip 0 ch0: [32, 5120] FP32 = 640 KiB (0x210000..0x2B0000)
+#define DS_PF32_EMBED_IN_OFF       0x300000u // striped ch=r&7, off=(r>>3)*10240: [32, 5120] BF16 input embeds
+#define DS_PF32_ENGRAM_L1_OFF      0x320000u // striped ch=r&7, off=(r>>3)*12288: [32, 6144] BF16 Engram L1
+#define DS_PF32_ENGRAM_L14_OFF     0x340000u // striped ch=r&7, off=(r>>3)*12288: [32, 6144] BF16 Engram L14
+#define DS_PF32_X_STREAMS_OFF      0x380000u // striped ch=r&7, off=(r>>3)*40960: [32, 4, 5120] BF16 streams
+#define DS_PF32_HNORM_OFF          0x3C0000u // striped ch=r&7, off=(r>>3)*10240: [32, 5120] BF16 h_norm
+#define DS_PF32_FFN_ACC_OFF        0x3E0000u // striped ch=r&7, off=(r>>3)*20480: [32, 5120] FP32 ffn_acc
+#define DS_PF32_MVMUL_OUT_OFF      0x400000u // striped ch=st&7, off=(st>>3)*(m_rows*64): strip-major MVMUL out 1
+#define DS_PF32_MVMUL_OUT2_OFF     0x600000u // striped ch=st&7, off=(st>>3)*(m_rows*64): strip-major MVMUL out 2 / h_u
+#define DS_PF32_O_ALL_OFF          0x840000u // striped ch=r&7, off=(r>>3)*16384: [32, 16, 512] BF16 attn out
+#define DS_PF32_AUX_OFF            0x8C0000u // striped ch=r&7, off=(r>>3)*16384: qr / wo_a_bf16 / h_sh / mx p1
+#define DS_PF32_HOST_DMA_RTR_OFF   0x050000u // +320 KiB into 512 KiB host_dma buffer (after h_norm[32,5120] = 320 KiB)
+
 // Boot sentinel written to DsStepMailbox::done on Lead Core 0 after all 120 cores + 4 workers are ready.
 #define DS_BOOT_READY_MAGIC 0xB007D541u
 
@@ -175,6 +194,7 @@
 #define DS_OP_UNIT_MXFP4_EXPERT    13u // Stage-2 unit test: 4-chip 540-page MXFP4 SwiGLU expert + ERISC1 AR
 #define DS_OP_UNIT_LAYER0_DECODE   14u // Stage-3A: Full real DeepSeek-V4.1-Flash Layer-0 decode (HC4+MLA+MoE)
 #define DS_OP_STEP_DECODE_40L      15u // Stage-3B: Full 40-layer real DeepSeek-V4.1-Flash decode + Engram + LM head
+#define DS_OP_STEP_PREFILL_32      16u // Stage-7B: High-speed m_rows=1..32 (row_groups=1..4) batched prefill
 
 // BRISC -> 4-RISC Worker opcodes (DsWorkerMailbox::cmd)
 #define DS_WCMD_STOP                0xFFFFFFFFu
@@ -462,6 +482,26 @@ struct alignas(64) DsBfp8MvmulDesc {
     uint32_t _pad[2];
 };
 static_assert(sizeof(DsBfp8MvmulDesc) <= 256u, "DsBfp8MvmulDesc exceeds 256 B");
+
+// Stage-7B: Prefill-32 Device -> Host router-out payload (at host_dma + DS_PF32_HOST_DMA_RTR_OFF or ch0 DS_PF32_EXCHANGE_OFF).
+struct alignas(64) DsPf32RouterOut {
+    uint32_t router_seq;
+    uint32_t router_layer;
+    uint32_t num_unique_experts;
+    uint32_t m_rows;
+    uint16_t unique_experts[DS_PF32_MAX_UNIQ];          // 384 B
+    uint16_t router_picks[DS_PF32_MAX_ROWS][DS_TOP_K];  // 384 B
+    float router_weights[DS_PF32_MAX_ROWS][DS_TOP_K];   // 768 B
+};
+static_assert(sizeof(DsPf32RouterOut) <= 2048u, "DsPf32RouterOut exceeds 2 KiB");
+
+// Stage-7B: Prefill-32 Host -> Device resolved expert slots (written to ch0 DS_PF32_SLOTS_IN_OFF on all chips).
+struct alignas(64) DsPf32SlotsIn {
+    uint32_t slot_addrs[DS_PF32_MAX_UNIQ]; // 768 B: resolved GDDR6 DRAM base addr (0 = cold miss on Zen-5)
+    uint32_t missing_mask[6];              //  24 B: 192-bit mask of skipped/missing experts
+    uint32_t _pad[2];
+};
+static_assert(sizeof(DsPf32SlotsIn) <= 1024u, "DsPf32SlotsIn exceeds 1 KiB");
 
 // Per-component 64-bit cycle counters written by Lead Core 0 at DS_L1_PROF_ADDR (256 B).
 struct alignas(64) DsProfCounters {

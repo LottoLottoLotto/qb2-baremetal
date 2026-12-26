@@ -20,9 +20,11 @@ namespace ds {
 
 class DsSafetensors;
 
+constexpr uint32_t DS_CPU_MAX_ROWS = 32u;
+
 struct DsCpuExpertTask {
     uint16_t expert_id = 0u;
-    float weights[8]{}; // per-row routing weights (0.0f => row inactive for this expert)
+    float weights[DS_CPU_MAX_ROWS]{}; // per-row routing weights (0.0f => row inactive for this expert)
 };
 
 class DsCpuExperts {

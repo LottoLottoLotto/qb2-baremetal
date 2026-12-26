@@ -28,8 +28,8 @@ constexpr uint32_t kWidthNib = kWidth / 2u;        // 2560 bytes/row
 constexpr uint32_t kWidthSc = kWidth / 32u;        // 160 scales/row
 constexpr uint32_t kInnerNib = kInner / 2u;        // 1152 bytes/row
 constexpr uint32_t kInnerSc = kInner / 32u;        // 72 scales/row
-constexpr uint32_t kMaxRows = 8u;
-constexpr uint32_t kMaxTasks = 48u;
+constexpr uint32_t kMaxRows = DS_CPU_MAX_ROWS;     // 32
+constexpr uint32_t kMaxTasks = DS_NUM_ROUTED_EXPERTS; // 384
 constexpr uint32_t kP1Chunk = 64u;                 // 2304 / 64 = 36 chunks/expert
 constexpr uint32_t kP1ChunksPerExpert = kInner / kP1Chunk;
 constexpr uint32_t kP2Chunk = 64u;                 // 5120 / 64 = 80 chunks
@@ -315,12 +315,24 @@ void run_p1_chunk(const JobState &job, uint32_t chunk_global) noexcept {
     for (uint32_t j = 0u; j < kP1Chunk; j += 2u) {
         const uint32_t o = o0 + j;
         float g0[kMaxRows], g1[kMaxRows], u0[kMaxRows], u1[kMaxRows];
-        dot_p1_2rows_dispatch<kWidthSc>(
-            task.ptrs.w1_nib + size_t(o) * kWidthNib, task.ptrs.w1_sc + size_t(o) * kWidthSc,
-            task.ptrs.w1_nib + size_t(o + 1u) * kWidthNib, task.ptrs.w1_sc + size_t(o + 1u) * kWidthSc,
-            task.ptrs.w3_nib + size_t(o) * kWidthNib, task.ptrs.w3_sc + size_t(o) * kWidthSc,
-            task.ptrs.w3_nib + size_t(o + 1u) * kWidthNib, task.ptrs.w3_sc + size_t(o + 1u) * kWidthSc,
-            xs, nr, g0, g1, u0, u1);
+        if (nr <= 8u) {
+            dot_p1_2rows_dispatch<kWidthSc>(
+                task.ptrs.w1_nib + size_t(o) * kWidthNib, task.ptrs.w1_sc + size_t(o) * kWidthSc,
+                task.ptrs.w1_nib + size_t(o + 1u) * kWidthNib, task.ptrs.w1_sc + size_t(o + 1u) * kWidthSc,
+                task.ptrs.w3_nib + size_t(o) * kWidthNib, task.ptrs.w3_sc + size_t(o) * kWidthSc,
+                task.ptrs.w3_nib + size_t(o + 1u) * kWidthNib, task.ptrs.w3_sc + size_t(o + 1u) * kWidthSc,
+                xs, nr, g0, g1, u0, u1);
+        } else {
+            for (uint32_t r_base = 0u; r_base < nr; r_base += 8u) {
+                const uint32_t sub_nr = std::min(8u, nr - r_base);
+                dot_p1_2rows_dispatch<kWidthSc>(
+                    task.ptrs.w1_nib + size_t(o) * kWidthNib, task.ptrs.w1_sc + size_t(o) * kWidthSc,
+                    task.ptrs.w1_nib + size_t(o + 1u) * kWidthNib, task.ptrs.w1_sc + size_t(o + 1u) * kWidthSc,
+                    task.ptrs.w3_nib + size_t(o) * kWidthNib, task.ptrs.w3_sc + size_t(o) * kWidthSc,
+                    task.ptrs.w3_nib + size_t(o + 1u) * kWidthNib, task.ptrs.w3_sc + size_t(o + 1u) * kWidthSc,
+                    xs + r_base, sub_nr, g0 + r_base, g1 + r_base, u0 + r_base, u1 + r_base);
+            }
+        }
         for (uint32_t n = 0u; n < nr; ++n) {
             const float gv0 = std::min(g0[n], DS_SWIGLU_LIMIT);
             const float uv0 = std::clamp(u0[n], -DS_SWIGLU_LIMIT, DS_SWIGLU_LIMIT);
@@ -358,9 +370,19 @@ void run_p2_chunk(const JobState &job, uint32_t chunk_idx) noexcept {
         for (uint32_t j = 0u; j < kP2Chunk; j += 4u) {
             const uint32_t o = o0 + j;
             float y0[kMaxRows], y1[kMaxRows], y2[kMaxRows], y3[kMaxRows];
-            dot_row4_dispatch<kInnerSc>(task.ptrs.w2_nib + size_t(o) * kInnerNib,
-                                        task.ptrs.w2_sc + size_t(o) * kInnerSc, kInnerNib, kInnerSc, hs, nr,
-                                        y0, y1, y2, y3);
+            if (nr <= 8u) {
+                dot_row4_dispatch<kInnerSc>(task.ptrs.w2_nib + size_t(o) * kInnerNib,
+                                            task.ptrs.w2_sc + size_t(o) * kInnerSc, kInnerNib, kInnerSc, hs, nr,
+                                            y0, y1, y2, y3);
+            } else {
+                for (uint32_t r_base = 0u; r_base < nr; r_base += 8u) {
+                    const uint32_t sub_nr = std::min(8u, nr - r_base);
+                    dot_row4_dispatch<kInnerSc>(task.ptrs.w2_nib + size_t(o) * kInnerNib,
+                                                task.ptrs.w2_sc + size_t(o) * kInnerSc, kInnerNib, kInnerSc,
+                                                hs + r_base, sub_nr, y0 + r_base, y1 + r_base, y2 + r_base,
+                                                y3 + r_base);
+                }
+            }
             for (uint32_t n = 0u; n < nr; ++n) {
                 float *dst_r = acc[task.row_idx[n]];
                 dst_r[j] += y0[n];
@@ -436,7 +458,7 @@ struct DsCpuExperts::Impl {
     void start_pool(uint32_t threads) {
         stop_pool();
         n_threads = std::max(1u, threads);
-        hidden_storage.resize(size_t(kMaxTasks) * kMaxRows * kInner);
+        hidden_storage.resize(size_t(kMaxRows) * 6u * kInner);
         stop = false;
         epoch.store(0u, std::memory_order_relaxed);
         // Spawn (n_threads - 1) background workers; caller thread also participates!
@@ -695,6 +717,11 @@ void DsCpuExperts::compute_layer(uint32_t layer, const uint16_t *h_norm_bf16, ui
         return;
     }
 
+    const size_t need_hidden = size_t(pair_cursor) * kInner;
+    if (need_hidden > impl_->hidden_storage.size()) {
+        impl_->hidden_storage.resize(need_hidden);
+    }
+    job.hidden_buf = impl_->hidden_storage.data();
     job.num_active = n_act;
     job.total_p1_chunks = n_act * kP1ChunksPerExpert;
     job.next_p1.store(0u, std::memory_order_relaxed);
