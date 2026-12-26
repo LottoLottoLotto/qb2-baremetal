@@ -660,7 +660,7 @@ static void run_bfp8_mvmul_trisc0() {
     const bool row1 = (d.m_rows <= 1u);
     const uint32_t rg = (d.row_groups > 1u) ? d.row_groups : 1u;
     const uint32_t x_grp_b = d.x_grp_bytes;
-    const uint32_t tile_bytes = (d.wfmt == 1u) ? 144u : 272u;
+    const uint32_t tile_bytes = (d.wfmt == 1u) ? 144u : ((d.wfmt >= 2u) ? 512u : 272u);
     const bool const_ct = (chunk_tiles == 4u) || (k_tiles <= chunk_tiles);
 
     TTI_SETC16(5u, 4u);

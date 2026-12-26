@@ -532,7 +532,7 @@ struct alignas(64) DsBfp8MvmulDesc {
     uint32_t out_ring_stride; // 4096 when streaming, 64 when preloaded_w == 1 (B=1) or 512 (B<=8)
     uint32_t preloaded_w;     // 1 = all strips already in L1, 0 = BRISC streams from DRAM via w_ready/w_free
     uint32_t m_rows;          // 0 or 1 = B1 single row; 2..64 = B8 (rg = ceil(m_rows/8) 8-row groups)
-    uint32_t wfmt;            // 0 = BFP8 (272 B/tile, 2-phase HiFi); 1 = BFP4 (144 B/tile, 1-phase LoFi)
+    uint32_t wfmt;            // 0 = BFP8 (272 B/tile, 2-phase HiFi); 1 = BFP4 (144 B/tile, 1-phase LoFi); 2 = BF16 transp=1 (512 B/tile, 2-phase HiFi); 3 = BF16 transp=0 (512 B/tile, 2-phase HiFi)
     uint32_t row_groups;      // 0 or 1 = single group; 2..8 = multi-row-group (m_rows = 9..64)
     uint32_t x_grp_bytes;     // byte stride between 8-row groups in x_l1_addr (k_tiles * 256 B)
     uint32_t _pad[2];

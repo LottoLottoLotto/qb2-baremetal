@@ -892,9 +892,12 @@ static inline void noc_drain_all() {
     if (g_tensix_mode == mode) {
         return;
     }
-    const uint32_t wdf = (wfmt == 1u) ? uint32_t(DataFormat::BFP4) : uint32_t(DataFormat::BFP8);
+    const uint32_t wdf = (wfmt == 1u)   ? uint32_t(DataFormat::BFP4)
+                         : (wfmt >= 2u) ? uint32_t(DataFormat::BF16)
+                                        : uint32_t(DataFormat::BFP8);
     const uint32_t bf16 = uint32_t(DataFormat::BF16);
     const uint32_t fp32 = uint32_t(DataFormat::FP32);
+    const uint32_t transp = (wfmt == 3u) ? 0u : 1u;
     ten_cfg(1u, (wdf << 17) | (bf16 << 21) | (fp32 << 25) | (1u << 29));
     ten_cfg(12u, 64u << 16);
     ten_cfg(18u, 1u);
@@ -902,7 +905,7 @@ static inline void noc_drain_all() {
     ten_cfg(68u, 0u);
     ten_cfg(70u, 0x00000001u); // FP32 output pack
     ten_cfg(71u, 0u);
-    ten_cfg(72u, wdf | (1u << 8)); // transpose = 1 for BFP8/BFP4
+    ten_cfg(72u, wdf | (transp << 8)); // transpose = 1 for BFP8/BFP4/BF16(K^T), 0 for BF16(V)
     ten_cfg(73u, 0x03u);
     ten_cfg(86u, (16u << 16) | 16u);
     ten_cfg(112u, (((m_rows <= 1u) ? 64u : 512u) << 16) | 0x10u | bf16);
