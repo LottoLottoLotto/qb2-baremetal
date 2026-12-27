@@ -300,6 +300,7 @@ bool DsWeightCacheWriter::finalize(const std::array<DsLayerDesc, DS_TOTAL_LAYERS
             abort();
             return false;
         }
+        (void)::posix_fadvise(cs.fd, 0, 0, POSIX_FADV_DONTNEED);
         if (::close(cs.fd) != 0) {
             cs.fd = -1;
             if (err) *err = "close(" + cs.tmp_path + ") failed: " + std::strerror(errno);
@@ -534,6 +535,47 @@ bool DsWeightCacheReader::open_and_validate(const std::string &cache_root, const
         }
     }
 
+    // Stage-20B: Verify resident hot-expert slot completeness whenever the cache contains expert-pool records.
+    const uint64_t pool_base = uint64_t(hdr.plan_fields.expert_pool_dram_addr);
+    const uint64_t pool_stride = uint64_t(hdr.plan_fields.expert_slot_stride);
+    const uint32_t pool_slots = hdr.plan_fields.expert_pool_num_slots;
+    if (!hot_experts_.empty() && pool_stride > 0u && pool_slots > 0u) {
+        const uint64_t pool_end = pool_base + uint64_t(pool_slots) * pool_stride;
+        bool has_pool_records = false;
+        for (const auto &rec : records_[0]) {
+            if (rec.dram_offset >= pool_base && rec.dram_offset < pool_end) {
+                has_pool_records = true;
+                break;
+            }
+        }
+        if (has_pool_records) {
+            std::vector<uint8_t> slot_ch_mask(pool_slots, 0u);
+            for (uint32_t r = 0u; r < hdr.num_chips; ++r) {
+                std::fill(slot_ch_mask.begin(), slot_ch_mask.end(), uint8_t(0u));
+                for (const auto &rec : records_[r]) {
+                    if (rec.dram_offset < pool_base || rec.dram_offset >= pool_end) continue;
+                    const uint64_t rel = rec.dram_offset - pool_base;
+                    if ((rel % pool_stride) != 0u) continue;
+                    const uint32_t s = static_cast<uint32_t>(rel / pool_stride);
+                    const size_t want_bytes = ds_expert_bank_pages(rec.ch) * DS_EXPERT_DRAM_PAGE;
+                    if (s < pool_slots && size_t(rec.bytes) == want_bytes) {
+                        slot_ch_mask[s] |= static_cast<uint8_t>(1u << rec.ch);
+                    }
+                }
+                for (const auto &entry : hot_experts_) {
+                    if (entry.slot_idx >= pool_slots || slot_ch_mask[entry.slot_idx] != 0xFFu) {
+                        if (err) {
+                            *err = "corrupt weight cache: missing bank records on chip " + std::to_string(r) +
+                                   " for resident expert slot " + std::to_string(entry.slot_idx) +
+                                   " (L" + std::to_string(entry.layer) + ", E" + std::to_string(entry.expert) + ")";
+                        }
+                        return false;
+                    }
+                }
+            }
+        }
+    }
+
     header_ = hdr;
     entry_dir_ = dir;
     valid_ = true;
@@ -564,12 +606,33 @@ bool DsWeightCacheReader::replay_chips(bool parallel, const WriteCallback &write
                 chip_ok[r] = 0u;
                 return;
             }
+            struct FdDropGuard {
+                int fd_val = -1;
+                ~FdDropGuard() {
+                    if (fd_val >= 0) {
+                        (void)::posix_fadvise(fd_val, 0, 0, POSIX_FADV_DONTNEED);
+                        ::close(fd_val);
+                    }
+                }
+            } fd_guard{fd};
             (void)::posix_fadvise(fd, 0, 0, POSIX_FADV_SEQUENTIAL);
 
             std::vector<uint8_t> buf(kReadBufBytes);
             size_t buf_pos = 0u;
             size_t buf_len = 0u;
             uint64_t buf_file_off = 0u; // file offset corresponding to buf[buf_pos]
+            uint64_t last_dropped_off = 0u;
+            constexpr uint64_t kDropChunkBytes = 256ull << 20;
+
+            auto maybe_drop_cache = [&]() {
+                if (buf_file_off >= last_dropped_off + kDropChunkBytes) {
+                    const uint64_t drop_to = buf_file_off & ~uint64_t(4095u);
+                    if (drop_to > last_dropped_off) {
+                        (void)::posix_fadvise(fd, 0, static_cast<off_t>(drop_to), POSIX_FADV_DONTNEED);
+                        last_dropped_off = drop_to;
+                    }
+                }
+            };
 
             auto refill_at_least = [&](size_t needed, std::string &io_err) -> bool {
                 if (buf_len - buf_pos >= needed) return true;
@@ -601,7 +664,6 @@ bool DsWeightCacheReader::replay_chips(bool parallel, const WriteCallback &write
                     if (::lseek(fd, static_cast<off_t>(rec.file_offset), SEEK_SET) < 0) {
                         chip_errs[r] = "lseek(" + cpath + ") failed: " + std::strerror(errno);
                         chip_ok[r] = 0u;
-                        ::close(fd);
                         return;
                     }
                     buf_pos = 0u;
@@ -612,12 +674,12 @@ bool DsWeightCacheReader::replay_chips(bool parallel, const WriteCallback &write
                 if (rec.bytes <= buf.size()) {
                     if (!refill_at_least(rec.bytes, chip_errs[r])) {
                         chip_ok[r] = 0u;
-                        ::close(fd);
                         return;
                     }
                     write_cb(r, rec.ch, rec.dram_offset, buf.data() + buf_pos, rec.bytes);
                     buf_pos += rec.bytes;
                     buf_file_off += uint64_t(rec.bytes);
+                    maybe_drop_cache();
                 } else {
                     // Stream oversized record (> 16 MiB) in 16 MiB chunks.
                     size_t done = 0u;
@@ -625,18 +687,16 @@ bool DsWeightCacheReader::replay_chips(bool parallel, const WriteCallback &write
                         const size_t want = std::min(buf.size(), size_t(rec.bytes) - done);
                         if (!refill_at_least(want, chip_errs[r])) {
                             chip_ok[r] = 0u;
-                            ::close(fd);
                             return;
                         }
                         write_cb(r, rec.ch, rec.dram_offset + uint64_t(done), buf.data() + buf_pos, want);
                         buf_pos += want;
                         buf_file_off += uint64_t(want);
                         done += want;
+                        maybe_drop_cache();
                     }
                 }
             }
-
-            ::close(fd);
 
             if (fence_cb) {
                 const auto &last = recs.back();

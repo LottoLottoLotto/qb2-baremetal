@@ -431,11 +431,11 @@ struct JobState {
     uint16_t *hidden_buf = nullptr; // [total_pairs * kInner]
 
     alignas(64) std::atomic<uint32_t> next_ep{0u};
-    alignas(64) std::atomic<uint32_t> done_ep_workers{0u};
     alignas(64) std::atomic<uint32_t> next_p1{0u};
     alignas(64) std::atomic<uint32_t> done_p1{0u};
     alignas(64) std::atomic<uint32_t> next_p2{0u};
     alignas(64) std::atomic<uint32_t> done_p2{0u};
+    alignas(64) std::atomic<uint32_t> done_workers{0u};
 };
 
 // Stage-20A: Zero-barrier single-expert decode kernel (m_rows <= kDecodeMaxRows).
@@ -643,7 +643,6 @@ void execute_job_worker(JobState &job, WorkerScratch &sc) noexcept {
             if (e >= job.num_ep) break;
             run_expert_decode(job, e, sc);
         }
-        job.done_ep_workers.fetch_add(1u, std::memory_order_release);
     }
 
     if (job.num_cp > 0u) {
@@ -666,6 +665,9 @@ void execute_job_worker(JobState &job, WorkerScratch &sc) noexcept {
             job.done_p2.fetch_add(1u, std::memory_order_release);
         }
     }
+
+    // Stage-20B: Per-epoch worker completion barrier — MUST be the very last touch of `job`!
+    job.done_workers.fetch_add(1u, std::memory_order_release);
 }
 
 } // namespace
@@ -685,7 +687,7 @@ struct DsCpuExperts::Impl {
     std::mutex call_mu;
     std::mutex mu;
     std::condition_variable cv;
-    bool stop = false;
+    std::atomic<bool> stop{false};
     alignas(64) std::atomic<uint64_t> epoch{0u};
     alignas(64) std::atomic<uint32_t> sleeping_workers{0u};
     JobState job{};
@@ -710,7 +712,7 @@ struct DsCpuExperts::Impl {
         n_threads = std::max(1u, threads);
         hidden_storage.resize(size_t(kMaxRows) * 6u * kInner);
         worker_scratches.resize(n_threads);
-        stop = false;
+        stop.store(false, std::memory_order_relaxed);
         epoch.store(0u, std::memory_order_relaxed);
         // Spawn (n_threads - 1) background workers; caller thread also participates (scratch index 0)!
         workers.reserve(n_threads > 1u ? (n_threads - 1u) : 0u);
@@ -723,7 +725,7 @@ struct DsCpuExperts::Impl {
         if (workers.empty()) return;
         {
             std::lock_guard<std::mutex> lk(mu);
-            stop = true;
+            stop.store(true, std::memory_order_release);
             epoch.fetch_add(1u, std::memory_order_release);
         }
         cv.notify_all();
@@ -734,24 +736,27 @@ struct DsCpuExperts::Impl {
     }
 
     void worker_loop(uint32_t worker_id) {
-        uint64_t seen = 0u;
+        uint64_t next_epoch = 1u;
         for (;;) {
             // Brief spin (~9 ms on Zen 5) to stay hot across all 40 layers (even across 0-miss layers) with zero futex wakeups.
-            for (int spin = 0; spin < 700000 && epoch.load(std::memory_order_acquire) == seen; ++spin) {
+            for (int spin = 0;
+                 spin < 700000 && !stop.load(std::memory_order_acquire) &&
+                 epoch.load(std::memory_order_acquire) < next_epoch;
+                 ++spin) {
                 _mm_pause();
             }
-            if (epoch.load(std::memory_order_acquire) == seen) {
+            if (!stop.load(std::memory_order_acquire) && epoch.load(std::memory_order_acquire) < next_epoch) {
                 std::unique_lock<std::mutex> lk(mu);
                 sleeping_workers.fetch_add(1u, std::memory_order_seq_cst);
-                cv.wait(lk, [&]() { return stop || epoch.load(std::memory_order_acquire) != seen; });
+                cv.wait(lk, [&]() {
+                    return stop.load(std::memory_order_acquire) ||
+                           epoch.load(std::memory_order_acquire) >= next_epoch;
+                });
                 sleeping_workers.fetch_sub(1u, std::memory_order_relaxed);
-                if (stop) return;
-            } else if (stop) {
-                return;
             }
-            seen = epoch.load(std::memory_order_acquire);
-            if (stop) return;
+            if (stop.load(std::memory_order_acquire)) return;
             execute_job_worker(job, worker_scratches[worker_id]);
+            ++next_epoch;
         }
     }
 
@@ -825,11 +830,11 @@ struct DsCpuExperts::Impl {
         job.num_cp = num_cp;
         job.total_p1_chunks = num_cp * kP1ChunksPerExpert;
         job.next_ep.store(0u, std::memory_order_relaxed);
-        job.done_ep_workers.store(0u, std::memory_order_relaxed);
         job.next_p1.store(0u, std::memory_order_relaxed);
         job.done_p1.store(0u, std::memory_order_relaxed);
         job.next_p2.store(0u, std::memory_order_relaxed);
         job.done_p2.store(0u, std::memory_order_relaxed);
+        job.done_workers.store(0u, std::memory_order_relaxed);
 
         if (!workers.empty()) {
             // Wake spinning workers lock-free; only touch mutex/cv if any worker fell asleep.
@@ -845,15 +850,15 @@ struct DsCpuExperts::Impl {
         // Caller thread also executes work (scratch index 0)!
         execute_job_worker(job, worker_scratches[0]);
 
-        if (num_ep > 0u) {
-            while (job.done_ep_workers.load(std::memory_order_acquire) < n_threads) {
-                _mm_pause();
-            }
-        }
+        // Stage-20B: Wait unconditionally for ALL n_threads participants to finish execute_job_worker
+        // BEFORE reading worker_scratches or returning (prevents cross-epoch JobState overwrite races!).
         if (num_cp > 0u) {
             while (job.done_p2.load(std::memory_order_acquire) < kP2Chunks) {
                 _mm_pause();
             }
+        }
+        while (job.done_workers.load(std::memory_order_acquire) < n_threads) {
+            _mm_pause();
         }
 
         // Stage-20A: Single AVX-512 row-sparse reduction of L2-resident local_y buffers into out_f32.
@@ -871,7 +876,7 @@ struct DsCpuExperts::Impl {
                     } else {
                         for (size_t i = 0u; i < kWidth; i += 16u) {
                             const __m512 a = _mm512_loadu_ps(dst_r + i);
-                            const __m512 b = _mm512_load_ps(src_r + i);
+                            const __m512 b = _mm512_loadu_ps(src_r + i);
                             _mm512_storeu_ps(dst_r + i, _mm512_add_ps(a, b));
                         }
                     }
@@ -980,12 +985,24 @@ bool DsCpuExperts::pin_cold_experts_in_ram(const std::vector<std::pair<uint16_t,
     const size_t n_threads = std::min<size_t>(std::max<uint32_t>(1u, copy_threads), targets.size());
     std::atomic<size_t> next_idx{0u};
 
+    auto drop_interior_4k = [](const uint8_t *p, size_t len) noexcept {
+        constexpr uintptr_t kPage = 4096u;
+        const uintptr_t a = (reinterpret_cast<uintptr_t>(p) + kPage - 1u) & ~(kPage - 1u);
+        const uintptr_t b = (reinterpret_cast<uintptr_t>(p) + len) & ~(kPage - 1u);
+        if (b > a) {
+            (void)::madvise(reinterpret_cast<void *>(a), b - a, MADV_DONTNEED);
+        }
+    };
+
     auto worker = [&]() {
         for (;;) {
             const size_t idx = next_idx.fetch_add(1u, std::memory_order_relaxed);
             if (idx >= targets.size()) break;
             const auto [l, e] = targets[idx];
             ExpertPtrs &ep = impl_->experts[l][e];
+            const uint8_t *s_w1_nib = ep.w1_nib;
+            const uint8_t *s_w3_nib = ep.w3_nib;
+            const uint8_t *s_w2_nib = ep.w2_nib;
             uint8_t *base = arena + idx * kExpertStride;
 
             uint8_t *d_w1_nib = base + kOffW1Nib;
@@ -995,11 +1012,11 @@ bool DsCpuExperts::pin_cold_experts_in_ram(const std::vector<std::pair<uint16_t,
             uint8_t *d_w2_nib = base + kOffW2Nib;
             uint8_t *d_w2_sc = base + kOffW2Sc;
 
-            std::memcpy(d_w1_nib, ep.w1_nib, DS_EXPERT_WEIGHT_BYTES);
+            std::memcpy(d_w1_nib, s_w1_nib, DS_EXPERT_WEIGHT_BYTES);
             std::memcpy(d_w1_sc, ep.w1_sc, DS_EXPERT_SCALE_BYTES);
-            std::memcpy(d_w3_nib, ep.w3_nib, DS_EXPERT_WEIGHT_BYTES);
+            std::memcpy(d_w3_nib, s_w3_nib, DS_EXPERT_WEIGHT_BYTES);
             std::memcpy(d_w3_sc, ep.w3_sc, DS_EXPERT_SCALE_BYTES);
-            std::memcpy(d_w2_nib, ep.w2_nib, DS_EXPERT_WEIGHT_BYTES);
+            std::memcpy(d_w2_nib, s_w2_nib, DS_EXPERT_WEIGHT_BYTES);
             std::memcpy(d_w2_sc, ep.w2_sc, DS_EXPERT_SCALE_BYTES);
 
             ep.w1_nib = d_w1_nib;
@@ -1008,6 +1025,12 @@ bool DsCpuExperts::pin_cold_experts_in_ram(const std::vector<std::pair<uint16_t,
             ep.w3_sc = d_w3_sc;
             ep.w2_nib = d_w2_nib;
             ep.w2_sc = d_w2_sc;
+
+            // Stage-20B: Immediately drop interior 4 KiB pages of source safetensors weight tensors
+            // so mmap file page cache never exceeds ~256 MiB during 201 GiB parallel copy (zero swap-outs!).
+            drop_interior_4k(s_w1_nib, DS_EXPERT_WEIGHT_BYTES);
+            drop_interior_4k(s_w3_nib, DS_EXPERT_WEIGHT_BYTES);
+            drop_interior_4k(s_w2_nib, DS_EXPERT_WEIGHT_BYTES);
         }
     };
 

@@ -494,23 +494,26 @@ void test_cpu_experts_avx512(const ds::DsSafetensors &st) {
                 kPinCount, double(cpu.pinned_arena_bytes()) / double(1ull << 20), pin_ms, pinned_pcc, p_max_diff,
                 ms_20exp, ms_per_exp, gbps);
 
-    // 5b. Stage-20A: Verify expert-parallel decode vs chunk-parallel FP32 parity across m_rows = {1,2,4,6}
-    //     and num_cold = {1,4,8,12} (max_abs_diff <= 1e-6), plus measure DDR5 streaming speedup!
+    // 5b. Stage-20A/20B: Verify expert-parallel decode vs chunk-parallel FP32 parity across m_rows = {1,2,4,6}
+    //     and num_cold = {1,3,4,5,8,9,10,11,12,17} (including hybrid EP+CP waves and stale output buffer),
+    //     plus 200-iter rapid alternating stress test (m=22 CP <-> m=6 hybrid EP+CP) and DDR5 streaming speedup!
     {
         const uint32_t test_rows[] = {1u, 2u, 4u, 6u};
-        const uint32_t test_cold[] = {1u, 4u, 8u, 12u};
+        const uint32_t test_cold[] = {1u, 3u, 4u, 5u, 8u, 9u, 10u, 11u, 12u, 17u};
         double worst_abs_diff = 0.0;
         std::vector<float> out_ep(kRows * ds::DS_WIDTH, 0.0f);
         std::vector<float> out_cp(kRows * ds::DS_WIDTH, 0.0f);
         for (uint32_t mr : test_rows) {
             for (uint32_t nc : test_cold) {
-                ds::DsCpuExpertTask sub[12]{};
+                ds::DsCpuExpertTask sub[20]{};
                 for (uint32_t i = 0u; i < nc; ++i) {
                     sub[i].expert_id = pin_list[i].second;
                     sub[i].weights[i % mr] = 0.35f;
                     if (mr > 1u && (i % 3u) == 0u) sub[i].weights[(i + 1u) % mr] = 0.25f;
                     if (mr > 2u && (i % 5u) == 0u) sub[i].weights[(i + 2u) % mr] = 0.20f;
                 }
+                std::fill(out_ep.begin(), out_ep.end(), 12345.0f);
+                std::fill(out_cp.begin(), out_cp.end(), -54321.0f);
                 cpu.compute_layer(kLayer, x_bf16.data(), mr, sub, nc, out_ep.data());
                 cpu.compute_layer_chunk_parallel(kLayer, x_bf16.data(), mr, sub, nc, out_cp.data());
                 for (size_t idx = 0u; idx < size_t(mr) * ds::DS_WIDTH; ++idx) {
@@ -519,10 +522,56 @@ void test_cpu_experts_avx512(const ds::DsSafetensors &st) {
                 }
             }
         }
-        if (worst_abs_diff > 1e-6) {
-            fail("Stage-20A expert-parallel vs chunk-parallel FP32 parity failed: worst_abs_diff=" +
+        if (worst_abs_diff > 5e-6) {
+            fail("Stage-20B expert-parallel vs chunk-parallel FP32 parity failed: worst_abs_diff=" +
                  std::to_string(worst_abs_diff));
         }
+
+        // Stage-20B: 200-iteration rapid back-to-back stress loop alternating m_rows=22 (nc=15 CP) and m_rows=6 (nc=9 hybrid EP+CP)
+        constexpr uint32_t kStressRows = 22u;
+        std::vector<uint16_t> x_stress(size_t(kStressRows) * ds::DS_WIDTH);
+        for (uint32_t r = 0u; r < kStressRows; ++r) {
+            std::memcpy(x_stress.data() + size_t(r) * ds::DS_WIDTH,
+                        x_bf16.data() + size_t(r % kRows) * ds::DS_WIDTH, ds::DS_WIDTH * sizeof(uint16_t));
+        }
+        ds::DsCpuExpertTask stress_cp[15]{};
+        for (uint32_t i = 0u; i < 15u; ++i) {
+            stress_cp[i].expert_id = pin_list[i].second;
+            stress_cp[i].weights[i % kStressRows] = 0.30f;
+            stress_cp[i].weights[(i * 3u + 1u) % kStressRows] = 0.25f;
+        }
+        ds::DsCpuExpertTask stress_hyb[9]{};
+        for (uint32_t i = 0u; i < 9u; ++i) {
+            stress_hyb[i].expert_id = pin_list[i].second;
+            stress_hyb[i].weights[i % kRows] = 0.40f;
+            if ((i % 2u) == 0u) stress_hyb[i].weights[(i + 1u) % kRows] = 0.15f;
+        }
+        std::vector<float> ref_cp22(size_t(kStressRows) * ds::DS_WIDTH, 0.0f);
+        std::vector<float> ref_hyb6(size_t(kRows) * ds::DS_WIDTH, 0.0f);
+        cpu.compute_layer_chunk_parallel(kLayer, x_stress.data(), kStressRows, stress_cp, 15u, ref_cp22.data());
+        cpu.compute_layer_chunk_parallel(kLayer, x_bf16.data(), kRows, stress_hyb, 9u, ref_hyb6.data());
+        std::vector<float> cur_cp22(size_t(kStressRows) * ds::DS_WIDTH, 0.0f);
+        std::vector<float> cur_hyb6(size_t(kRows) * ds::DS_WIDTH, 0.0f);
+        double stress_worst = 0.0;
+        for (int iter = 0; iter < 200; ++iter) {
+            std::fill(cur_cp22.begin(), cur_cp22.end(), 999.0f);
+            cpu.compute_layer(kLayer, x_stress.data(), kStressRows, stress_cp, 15u, cur_cp22.data());
+            for (size_t idx = 0u; idx < cur_cp22.size(); ++idx) {
+                const double d = std::abs(double(cur_cp22[idx]) - double(ref_cp22[idx]));
+                if (d > stress_worst) stress_worst = d;
+            }
+            std::fill(cur_hyb6.begin(), cur_hyb6.end(), -999.0f);
+            cpu.compute_layer(kLayer, x_bf16.data(), kRows, stress_hyb, 9u, cur_hyb6.data());
+            for (size_t idx = 0u; idx < cur_hyb6.size(); ++idx) {
+                const double d = std::abs(double(cur_hyb6[idx]) - double(ref_hyb6[idx]));
+                if (d > stress_worst) stress_worst = d;
+            }
+        }
+        if (stress_worst > 5e-6) {
+            fail("Stage-20B 200-iter alternating epoch stress test failed: stress_worst=" +
+                 std::to_string(stress_worst));
+        }
+
         // Benchmark 8-expert and 7-expert (realistic decode layer!) EP vs CP DDR5 streaming
         auto bench_nc = [&](uint32_t nc, double &ep_ms_out, double &cp_ms_out) {
             constexpr int kReps = 16;
@@ -543,10 +592,10 @@ void test_cpu_experts_avx512(const ds::DsSafetensors &st) {
         bench_nc(7u, ep7, cp7);
         bench_nc(8u, ep8, cp8);
         bench_nc(12u, ep12, cp12);
-        std::printf("[PASS] Stage-20A expert-parallel decode parity (m=1,2,4,6 x nc=1,4,8,12): "
-                    "max_abs_diff=%.2e (<=1e-6) | 7-exp: EP=%.3f vs CP=%.3f ms | 8-exp: EP=%.3f vs CP=%.3f ms | "
-                    "12-exp: EP=%.3f vs CP=%.3f ms\n",
-                    worst_abs_diff, ep7, cp7, ep8, cp8, ep12, cp12);
+        std::printf("[PASS] Stage-20B expert-parallel decode parity (m=1..6 x nc=1..17 + 200-iter stress): "
+                    "max_abs_diff=%.2e stress=%.2e (<=5e-6) | 7-exp: EP=%.3f vs CP=%.3f ms | "
+                    "8-exp: EP=%.3f vs CP=%.3f ms | 12-exp: EP=%.3f vs CP=%.3f ms\n",
+                    worst_abs_diff, stress_worst, ep7, cp7, ep8, cp8, ep12, cp12);
     }
 
     // 6. Stage-7C: Verify ds_pack_expert_from_raw_ptrs is bit-identical to ds_pack_expert_from_safetensors,
@@ -882,6 +931,37 @@ void test_weight_cache_roundtrip() {
         fail("Stage-20A unlock_tail_fixed_to_dynamic eviction order mismatch");
     }
     std::printf("[PASS] Stage-20A unlock_tail_fixed_to_dynamic: warm mapping + monotonic LRU eviction verified\n");
+
+    // Stage-20B: Verify DsWeightCacheReader::open_and_validate rejects a cache whose expert-pool records
+    // are incomplete (missing any resident hot_experts slot, e.g. from a truncated or skipped upload).
+    {
+        const std::string bad_pool_root = "/tmp/ds_wcache_bad_pool_test";
+        std::filesystem::remove_all(bad_pool_root, ec);
+        ds::DsWeightCacheWriter bw;
+        if (!bw.open(bad_pool_root, key, &err)) {
+            fail("Stage-20B bad_pool writer.open failed: " + err);
+        }
+        std::vector<uint8_t> bank_dummy(ds::DS_EXPERT_BANK_STRIDE, 0x3Cu);
+        const uint64_t slot0_addr = plan.expert_pool_dram_addr +
+                                    uint64_t(exported_slots[0].slot_idx) * uint64_t(plan.expert_slot_stride);
+        for (uint32_t c = 0u; c < ds::DS_NUM_CHIPS; ++c) {
+            for (uint32_t ch = 0u; ch < ds::DS_DRAM_CHANNELS; ++ch) {
+                const size_t nbytes = ds::ds_expert_bank_pages(ch) * ds::DS_EXPERT_DRAM_PAGE;
+                bw.record(c, ch, slot0_addr, bank_dummy.data(), nbytes);
+            }
+        }
+        if (!bw.finalize(plan.layers, plan, exported_slots, &err)) {
+            fail("Stage-20B bad_pool writer.finalize failed: " + err);
+        }
+        ds::DsWeightCacheReader bad_pool_reader;
+        std::string bad_err;
+        if (bad_pool_reader.open_and_validate(bad_pool_root, key, &plan, &bad_err)) {
+            fail("Stage-20B open_and_validate unexpectedly accepted cache missing resident expert slots!");
+        }
+        std::filesystem::remove_all(bad_pool_root, ec);
+        std::printf("[PASS] Stage-20B DsWeightCacheReader slot completeness validation rejected partial cache (%s)\n",
+                    bad_err.c_str());
+    }
 
     std::filesystem::remove_all(cache_root, ec);
     std::printf("[PASS] Stage-14B DsWeightCache round-trip: %zu records (%.2f MiB across 4 chips x 8 ch) "

@@ -654,6 +654,42 @@ int main(int argc, char **argv) {
         uint32_t step_seq = 0u;
         uint32_t rseq = 0u;
 
+        bool clean_stopped = false;
+        struct SessionCleanupGuard {
+            TtQb2Session &sess;
+            const uint32_t *lead;
+            size_t nchips;
+            uint32_t &step_seq;
+            TtQb2Session::HostDmaBuf *pcie_pull_buf;
+            TtQb2Session::HostDmaBuf &host_dma;
+            bool &clean_stopped;
+            ~SessionCleanupGuard() {
+                if (clean_stopped) return;
+                try {
+                    if (sess.is_silicon()) {
+                        ++step_seq;
+                        DsStepMailbox stop_cmd{};
+                        stop_cmd.op = DS_OP_STOP;
+                        for (size_t r = 0; r < nchips; ++r) {
+                            sess.write_l1(r, lead[r], DS_L1_STEP_MB_ADDR + 8u,
+                                          reinterpret_cast<const uint8_t *>(&stop_cmd) + 8u, 56u);
+                            sess.write_l1_u32(r, lead[r], DS_L1_STEP_MB_ADDR, step_seq);
+                        }
+                        wait_done(sess, lead, nchips, step_seq, 1000);
+                    }
+                    for (size_t r = 0; r < nchips; ++r) {
+                        sess.free_host_dma_buf(pcie_pull_buf[r]);
+                    }
+                    sess.free_host_dma_buf(host_dma);
+                    if (sess.is_silicon()) {
+                        sess.stop_erisc1();
+                    }
+                    sess.close();
+                } catch (...) {
+                }
+            }
+        } sess_cleanup_guard{sess, lead, nchips, step_seq, pcie_pull_buf, host_dma, clean_stopped};
+
         // ====================================================================
         // 8-Core libttsim.so Functional & Deadlock Verification Mode
         // ====================================================================
@@ -1835,6 +1871,39 @@ int main(int argc, char **argv) {
             }
         }
 
+        // Stage-20B: Zero runtime KV rings + PF32/decode scratch across all 4 chips x 8 channels (<30 ms)
+        // so stale GDDR6 bytes from previous workloads (e.g. NemoChonk BFP4/BFP8 NaN patterns) never leak!
+        {
+            const auto t_z0 = std::chrono::steady_clock::now();
+            constexpr uint32_t kZeroScratchChBytes = 10u * 1024u * 1024u; // 0x000000..0xA00000 (decode + half_ring + PF32)
+            constexpr uint32_t kZeroSwaChBytes = (DS_SWA_RING / ds::DS_DRAM_CHANNELS) * DS_HEAD_DIM * 2u; // 20,480 B
+            constexpr uint32_t kZeroFarChBytes = 512u * 1024u; // first 4,096 Far-KV slots across 8 ch
+            constexpr uint32_t kZeroHiddenChBytes = (DS_SWA_RING / ds::DS_DRAM_CHANNELS) * 3u * DS_DIM * 2u; // 614,400 B
+            std::vector<uint8_t> zbuf(kZeroScratchChBytes, 0u);
+            ds::ds_chip_upload_pool().run_4chip(ds::ds_session_parallel_dram_safe(sess), [&](uint32_t chip, uint8_t *) {
+                for (uint32_t ch = 0u; ch < ds::DS_DRAM_CHANNELS; ++ch) {
+                    sess.write_dram(chip, ch, plan.scratch_dram_addr, zbuf.data(), kZeroScratchChBytes);
+                    sess.write_dram(chip, ch, plan.embed_in_dram_addr, zbuf.data(), 32768u);
+                    if (plan.dspark_hidden_ring_dram_addr != 0u) {
+                        sess.write_dram(chip, ch, plan.dspark_hidden_ring_dram_addr, zbuf.data(), kZeroHiddenChBytes);
+                    }
+                    for (uint32_t l = 0u; l < DS_TOTAL_LAYERS; ++l) {
+                        if (plan.layers[l].swa_ring_addr != 0u) {
+                            sess.write_dram(chip, ch, plan.layers[l].swa_ring_addr, zbuf.data(), kZeroSwaChBytes);
+                        }
+                        if (plan.layers[l].far_kv_addr != 0u) {
+                            sess.write_dram(chip, ch, plan.layers[l].far_kv_addr, zbuf.data(), kZeroFarChBytes);
+                        }
+                    }
+                }
+                uint32_t fence_u32 = 0u;
+                sess.read_dram(chip, 0u, plan.scratch_dram_addr, &fence_u32, sizeof(fence_u32));
+            });
+            const double z_ms =
+                std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_z0).count();
+            std::printf("[PASS] Zeroed runtime KV rings + PF32/decode scratch in %.1f ms\n", z_ms);
+        }
+
         // Stage-19A: Reserve top DS_PF256_PCIE_MAX_STREAM (30) dynamic slots as a dedicated scratch ring
         // for ColdExpertStreamer (PCIe pull) AFTER warm-load / cache finalize (preserving DsWeightCacheKey!),
         // keeping all remaining fixed + dynamic LRU slots 100% warm and un-thrashed!
@@ -1842,14 +1911,17 @@ int main(int argc, char **argv) {
         if (stream_scratch_base == UINT32_MAX) {
             throw std::runtime_error("DsExpertStore::reserve_stream_scratch_slots failed");
         }
-        // Stage-20A: Unlock least-frequently-used 1,500 fixed slots (ranks 2,894..4,393) into dynamic LRU
+        // Stage-20B: Unlock least-frequently-used 512 fixed slots (ranks 3,882..4,393) into dynamic LRU
         // AFTER warm-load / cache finalize (zero NVMe cache invalidation!), expanding the adaptive LRU pool
-        // from 994 -> 2,494 slots while keeping their already-loaded GDDR6 weights warm in place!
-        constexpr uint32_t kUnlockTailFixed = 1500u;
+        // from 994 -> 1,506 slots while keeping pinned DDR5 arena ~201 GiB (zero Linux swap spill!).
+        uint32_t unlock_tail_fixed = 512u;
+        if (const char *uenv = std::getenv("DS_UNLOCK_FIXED"); uenv != nullptr && *uenv != '\0') {
+            unlock_tail_fixed = static_cast<uint32_t>(std::strtoul(uenv, nullptr, 10));
+        }
         const uint32_t unlocked_fixed =
-            (store.fixed_count() > kUnlockTailFixed) ? store.unlock_tail_fixed_to_dynamic(kUnlockTailFixed) : 0u;
+            (store.fixed_count() > unlock_tail_fixed) ? store.unlock_tail_fixed_to_dynamic(unlock_tail_fixed) : 0u;
         std::printf("[PASS] Reserved %u PCIe stream scratch slots [%u..%u] + unlocked %u tail fixed -> "
-                    "%u universal fixed + %u adaptive dynamic LRU (Stage-20A, NVMe cache preserved)\n",
+                    "%u universal fixed + %u adaptive dynamic LRU (Stage-20B, NVMe cache preserved)\n",
                     DS_PF256_PCIE_MAX_STREAM, stream_scratch_base, plan.expert_pool_num_slots - 1u, unlocked_fixed,
                     store.fixed_count(), stream_scratch_base - store.fixed_count());
 
@@ -1945,6 +2017,7 @@ int main(int argc, char **argv) {
             std::atomic<bool> cpu_busy{false};
             std::atomic<bool> prefill_active{false};
             std::atomic<bool> stop{false};
+            bool disabled = false;
             bool packing = false;
             uint64_t clear_gen = 0u;
 
@@ -1960,6 +2033,7 @@ int main(int argc, char **argv) {
             size_t ready_tail = 0u;
             size_t ready_count = 0u;
             uint8_t in_ready[DS_NUM_LAYERS][ds::DS_NUM_ROUTED_EXPERTS]{};
+            uint8_t was_promoted[DS_NUM_LAYERS][ds::DS_NUM_ROUTED_EXPERTS]{};
 
             std::thread worker;
 
@@ -2016,7 +2090,7 @@ int main(int argc, char **argv) {
             }
 
             void record_miss_and_maybe_push(uint16_t l, uint16_t e, uint32_t act_rows = 1u) {
-                if (l >= DS_NUM_LAYERS || e >= ds::DS_NUM_ROUTED_EXPERTS) return;
+                if (disabled || l >= DS_NUM_LAYERS || e >= ds::DS_NUM_ROUTED_EXPERTS) return;
                 bool notify = false;
                 {
                     std::lock_guard<std::mutex> lk(mu);
@@ -2057,6 +2131,7 @@ int main(int argc, char **argv) {
                         timing_out.promote_ms +=
                             std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_p0).count();
                         ++timing_out.promoted_count;
+                        was_promoted[key.layer][key.expert] = 1u;
                     }
                     {
                         std::lock_guard<std::mutex> lk(mu);
@@ -2123,6 +2198,11 @@ int main(int argc, char **argv) {
         };
 
         BgPrepacker prepacker;
+        if (const char *dp_env = std::getenv("DS_DISABLE_PREPACKER");
+            dp_env != nullptr && dp_env[0] != '\0' && std::strcmp(dp_env, "0") != 0) {
+            prepacker.disabled = true;
+            std::printf("[ds-stage5-spec] DS_DISABLE_PREPACKER=1: BgPrepacker promotions disabled\n");
+        }
         if (!prepacker.init(&cpu_experts, &err)) {
             throw std::runtime_error("BgPrepacker::init failed: " + err);
         }
@@ -2489,6 +2569,55 @@ int main(int argc, char **argv) {
 
         ColdExpertStreamer cold_streamer(&cpu_experts);
 
+        // Stage-20B: Layer-level non-finite (NaN/Inf) diagnostic helpers (gated behind DS_DIAG_NAN=1!)
+        const bool diag_nan = []() {
+            const char *e = std::getenv("DS_DIAG_NAN");
+            return e != nullptr && e[0] != '\0' && std::strcmp(e, "0") != 0;
+        }();
+        std::string non_finite_diag;
+        auto check_bf16_finite = [&](const char *where, uint32_t pos_dbg, uint32_t layer, const uint16_t *buf,
+                                     uint32_t rows, uint32_t cols, uint32_t n_uniq, uint32_t num_cold) -> bool {
+            if (!diag_nan || !non_finite_diag.empty()) return false;
+            for (uint32_t r = 0u; r < rows; ++r) {
+                const uint16_t *row_p = buf + size_t(r) * cols;
+                for (uint32_t c = 0u; c < cols; ++c) {
+                    const uint16_t v = row_p[c];
+                    if ((v & 0x7F80u) == 0x7F80u) {
+                        char msg[256];
+                        std::snprintf(msg, sizeof(msg),
+                                      "[DIAG NON-FINITE] %s pos=%u layer=%u row=%u col=%u bf16=0x%04x n_uniq=%u num_cold=%u",
+                                      where, pos_dbg, layer, r, c, unsigned(v), n_uniq, num_cold);
+                        std::fprintf(stderr, "%s\n", msg);
+                        non_finite_diag = msg;
+                        return true;
+                    }
+                }
+            }
+            return false;
+        };
+        auto check_f32_finite = [&](const char *where, uint32_t pos_dbg, uint32_t layer, const float *buf,
+                                    uint32_t rows, uint32_t cols, uint32_t n_uniq, uint32_t num_cold) -> bool {
+            if (!diag_nan || !non_finite_diag.empty()) return false;
+            for (uint32_t r = 0u; r < rows; ++r) {
+                const float *row_p = buf + size_t(r) * cols;
+                for (uint32_t c = 0u; c < cols; ++c) {
+                    const float v = row_p[c];
+                    if (!std::isfinite(v)) {
+                        uint32_t bits = 0u;
+                        std::memcpy(&bits, &v, sizeof(bits));
+                        char msg[256];
+                        std::snprintf(msg, sizeof(msg),
+                                      "[DIAG NON-FINITE] %s pos=%u layer=%u row=%u col=%u f32=0x%08x n_uniq=%u num_cold=%u",
+                                      where, pos_dbg, layer, r, c, bits, n_uniq, num_cold);
+                        std::fprintf(stderr, "%s\n", msg);
+                        non_finite_diag = msg;
+                        return true;
+                    }
+                }
+            }
+            return false;
+        };
+
         auto service_router_handshakes = [&](uint32_t m_rows, uint32_t pos_dbg, uint32_t &uniq_sum_out,
                                              uint64_t &hits_out, uint64_t &cpu_misses_out,
                                              CpuMissTiming &cpu_timing_out) {
@@ -2516,6 +2645,7 @@ int main(int argc, char **argv) {
                 if (n_uniq == 0u || n_uniq > DS_MAX_UNIQUE_EXPERTS) {
                     throw std::runtime_error("Invalid num_unique_experts=" + std::to_string(n_uniq));
                 }
+                check_f32_finite("dec_router_w", pos_dbg, l, &rtr_mb.router_weights[0][0], m_rows, DS_TOP_K, n_uniq, 0u);
                 uniq_sum_out += n_uniq;
 
                 uint32_t slot_addrs[DS_MAX_UNIQUE_EXPERTS]{};
@@ -2531,6 +2661,9 @@ int main(int argc, char **argv) {
                     } else {
                         ++cpu_misses_out;
                         ds::DsCpuExpertTask &ct = cold_tasks[num_cold++];
+                        if (num_cold == 1u) {
+                            prepacker.set_cpu_busy(true);
+                        }
                         ct.expert_id = eid;
                         uint32_t act_rows = 0u;
                         for (uint32_t r = 0u; r < m_rows; ++r) {
@@ -2575,10 +2708,12 @@ int main(int argc, char **argv) {
                         sess.read_l1(0u, lead[0], h_l1, h_norm_cpu.data(), size_t(m_rows) * DS_DIM * sizeof(uint16_t));
                     }
                     const auto t_c1 = std::chrono::steady_clock::now();
+                    check_bf16_finite("dec_hnorm_from_chip", pos_dbg, l, h_norm_cpu.data(), m_rows, DS_DIM, n_uniq, num_cold);
                     prepacker.set_cpu_busy(true);
                     cpu_experts.compute_layer(l, h_norm_cpu.data(), m_rows, cold_tasks.data(), num_cold,
                                               cpu_out_f32.data());
                     prepacker.set_cpu_busy(false);
+                    check_f32_finite("dec_cpu_out", pos_dbg, l, cpu_out_f32.data(), m_rows, DS_DIM, n_uniq, num_cold);
                     const auto t_c2 = std::chrono::steady_clock::now();
                     const uint32_t out_bytes = m_rows * DS_DIM * uint32_t(sizeof(float));
                     sess.write_dram(0u, 0u, plan.scratch_dram_addr + DS_CPU_MISS_OUT_OFF, cpu_out_f32.data(),
@@ -2704,6 +2839,9 @@ int main(int argc, char **argv) {
                 throw std::runtime_error("Timeout waiting for multi-row verify (m_rows=" + std::to_string(m_rows) +
                                          ") at pos=" + std::to_string(pos_base));
             }
+            if (!non_finite_diag.empty()) {
+                throw std::runtime_error(non_finite_diag);
+            }
             read_prof(pm);
             // Stage-20A: Fast idle-chip flush of pre-packed experts (up to 12 per decode step, ZERO PCIe contention!)
             prepacker.flush_ready(store, 12u, cpu_timing_out, &err);
@@ -2732,6 +2870,16 @@ int main(int argc, char **argv) {
             uniq_sum_out = 0u;
             const auto &slot_tbl = store.slot_table();
             const bool parallel = ds::ds_session_parallel_dram_safe(sess);
+
+            struct Pf32ExpDiag {
+                uint16_t eid = 0u;
+                uint32_t addr = 0u;
+                uint32_t na = 0u;
+                uint32_t row_mask = 0u;
+                uint8_t promoted = 0u;
+            };
+            std::vector<std::vector<Pf32ExpDiag>> diag_layer_exps;
+            if (diag_nan) diag_layer_exps.resize(DS_NUM_LAYERS);
 
             for (uint32_t l = 0u; l < DS_NUM_LAYERS; ++l) {
                 ++rseq;
@@ -2763,6 +2911,7 @@ int main(int argc, char **argv) {
                 if (n_uniq == 0u || n_uniq > DS_PF32_MAX_UNIQ) {
                     throw std::runtime_error("Invalid pf32 num_unique_experts=" + std::to_string(n_uniq));
                 }
+                check_f32_finite("pf32_router_w", pos_dbg, l, &rout.router_weights[0][0], m_rows, DS_TOP_K, n_uniq, 0u);
                 uniq_sum_out += n_uniq;
 
                 DsPf32SlotsIn sin{};
@@ -2772,12 +2921,31 @@ int main(int argc, char **argv) {
                     const uint16_t eid = rout.unique_experts[u];
                     const uint32_t addr = (eid < ds::DS_NUM_ROUTED_EXPERTS) ? slot_tbl[l][eid] : 0u;
                     sin.slot_addrs[u] = addr;
+                    uint32_t act_rows_u = 0u;
+                    uint32_t row_mask_u = 0u;
+                    if (diag_nan) {
+                        for (uint32_t r = 0u; r < m_rows; ++r) {
+                            for (uint32_t k = 0u; k < DS_TOP_K; ++k) {
+                                if (rout.router_picks[r][k] == eid && rout.router_weights[r][k] != 0.0f) {
+                                    ++act_rows_u;
+                                    row_mask_u |= (1u << r);
+                                    break;
+                                }
+                            }
+                        }
+                        diag_layer_exps[l].push_back(Pf32ExpDiag{
+                            eid, addr, act_rows_u, row_mask_u,
+                            (eid < ds::DS_NUM_ROUTED_EXPERTS) ? prepacker.was_promoted[l][eid] : uint8_t(0u)});
+                    }
                     if (addr != 0u) {
                         ++hits_out;
                         store.touch_lru(uint16_t(l), eid);
                     } else {
                         ++cpu_misses_out;
                         ds::DsCpuExpertTask &ct = cold_tasks[num_cold++];
+                        if (num_cold == 1u) {
+                            prepacker.set_cpu_busy(true);
+                        }
                         ct.expert_id = eid;
                         uint32_t act_rows = 0u;
                         for (uint32_t r = 0u; r < m_rows; ++r) {
@@ -2827,10 +2995,89 @@ int main(int argc, char **argv) {
                         }
                     }
                     const auto t_c1 = std::chrono::steady_clock::now();
+                    if (check_bf16_finite("pf32_hnorm_from_chip", pos_dbg, l, h_norm_cpu.data(), m_rows, DS_DIM, n_uniq,
+                                          num_cold)) {
+                        // Deep sub-tensor pinpoint: DS_PF32_FFN_ACC_OFF still holds layer l-1's post-AR FFN output,
+                        // DS_PF32_O_ALL_OFF holds layer l's attn output, DS_PF32_X_STREAMS_OFF holds layer l's post-attn streams!
+                        if (l > 0u) {
+                            std::fprintf(stderr, "[DIAG] Layer %u hit experts (%zu total uniq):\n", l - 1u,
+                                         diag_layer_exps[l - 1u].size());
+                            uint32_t hit_idx = 0u;
+                            for (const auto &ed : diag_layer_exps[l - 1u]) {
+                                if (ed.addr != 0u) {
+                                    std::fprintf(stderr, "  L%u HIT[%2u] eid=%3u na=%2u mask=0x%06x promoted=%u slot=0x%08x\n",
+                                                 l - 1u, hit_idx++, ed.eid, ed.na, ed.row_mask, unsigned(ed.promoted),
+                                                 ed.addr);
+                                }
+                            }
+                        }
+                        std::vector<float> ffn_row(DS_DIM);
+                        for (uint32_t chip = 0u; chip < 4u; ++chip) {
+                            uint32_t bad_mask = 0u;
+                            int first_bad_r = -1, first_bad_c = -1;
+                            uint32_t first_bad_bits = 0u;
+                            float max_abs = 0.0f;
+                            for (uint32_t r = 0u; r < m_rows; ++r) {
+                                sess.read_dram(chip, r & 7u,
+                                               plan.scratch_dram_addr + DS_PF32_FFN_ACC_OFF + (r >> 3) * (DS_DIM * 4u),
+                                               ffn_row.data(), DS_DIM * sizeof(float));
+                                for (uint32_t c = 0u; c < DS_DIM; ++c) {
+                                    if (!std::isfinite(ffn_row[c])) {
+                                        bad_mask |= (1u << r);
+                                        if (first_bad_r < 0) {
+                                            first_bad_r = int(r);
+                                            first_bad_c = int(c);
+                                            std::memcpy(&first_bad_bits, &ffn_row[c], 4u);
+                                        }
+                                        break;
+                                    }
+                                    const float a = std::fabs(ffn_row[c]);
+                                    if (a > max_abs) max_abs = a;
+                                }
+                            }
+                            std::fprintf(stderr,
+                                         "[DIAG] L%u FFN_ACC chip=%u bad_rows=0x%06x first=(r=%d,c=%d,0x%08x) max_abs=%.4g\n",
+                                         (l > 0u) ? (l - 1u) : 0u, chip, bad_mask, first_bad_r, first_bad_c,
+                                         first_bad_bits, double(max_abs));
+                        }
+                        auto scan_bf16_dram = [&](const char *name, uint32_t dram_base, uint32_t stride_b,
+                                                  uint32_t elems_per_row) {
+                            std::vector<uint16_t> buf_r(elems_per_row);
+                            uint32_t bad_mask = 0u;
+                            int first_bad_r = -1, first_bad_c = -1;
+                            uint16_t first_bad_v = 0u;
+                            for (uint32_t r = 0u; r < m_rows; ++r) {
+                                sess.read_dram(0u, r & 7u, dram_base + (r >> 3) * stride_b, buf_r.data(),
+                                               elems_per_row * sizeof(uint16_t));
+                                for (uint32_t c = 0u; c < elems_per_row; ++c) {
+                                    if ((buf_r[c] & 0x7F80u) == 0x7F80u) {
+                                        bad_mask |= (1u << r);
+                                        if (first_bad_r < 0) {
+                                            first_bad_r = int(r);
+                                            first_bad_c = int(c);
+                                            first_bad_v = buf_r[c];
+                                        }
+                                        break;
+                                    }
+                                }
+                            }
+                            std::fprintf(stderr, "[DIAG] L%u %s chip=0 bad_rows=0x%06x first=(r=%d,c=%d,0x%04x)\n", l,
+                                         name, bad_mask, first_bad_r, first_bad_c, unsigned(first_bad_v));
+                        };
+                        scan_bf16_dram("X_STREAMS", plan.scratch_dram_addr + DS_PF32_X_STREAMS_OFF, 4u * DS_DIM * 2u,
+                                       4u * DS_DIM);
+                        scan_bf16_dram("O_ALL", plan.scratch_dram_addr + DS_PF32_O_ALL_OFF, 16384u, 16u * 512u);
+                        scan_bf16_dram("SWA_RING_L", plan.layers[l].swa_ring_addr, 1024u, 512u);
+                        if (l > 0u) {
+                            scan_bf16_dram("SWA_RING_Lprev", plan.layers[l - 1u].swa_ring_addr, 1024u, 512u);
+                        }
+                        std::fflush(stderr);
+                    }
                     prepacker.set_cpu_busy(true);
                     cpu_experts.compute_layer(l, h_norm_cpu.data(), m_rows, cold_tasks.data(), num_cold,
                                               cpu_out_f32.data());
                     prepacker.set_cpu_busy(false);
+                    check_f32_finite("pf32_cpu_out", pos_dbg, l, cpu_out_f32.data(), m_rows, DS_DIM, n_uniq, num_cold);
                     const auto t_c2 = std::chrono::steady_clock::now();
                     const uint32_t out_bytes = m_rows * DS_DIM * uint32_t(sizeof(float));
                     sess.write_dram(0u, 0u, plan.scratch_dram_addr + DS_PF32_CPU_MISS_OUT_OFF, cpu_out_f32.data(),
@@ -2888,6 +3135,9 @@ int main(int argc, char **argv) {
             if (!wait_done(sess, lead, 4u, step_seq, 60000)) {
                 throw std::runtime_error("Timeout waiting for DS_OP_STEP_PREFILL_32 (m_rows=" +
                                          std::to_string(m_rows) + ") at pos=" + std::to_string(pos_base));
+            }
+            if (!non_finite_diag.empty()) {
+                throw std::runtime_error(non_finite_diag);
             }
             read_prof(pm);
             // Stage-9B: Fast idle-chip flush of pre-packed experts between prefill chunks (up to 48, ZERO PCIe contention!)
@@ -3497,6 +3747,15 @@ int main(int argc, char **argv) {
                         static_cast<unsigned long long>(cpu_miss_timing.promoted_count), cpu_miss_timing.promote_ms);
             std::printf("  >>> EFFECTIVE THROUGHPUT: %.2f tok/s <<<\n", eff_tps);
             std::printf("  Generated text: %s\n", tables.decode_tokens(generated).c_str());
+            if (generated.empty()) {
+                throw std::runtime_error(std::string(tag) + ": empty generated output!");
+            }
+            for (uint32_t tok : generated) {
+                if (tok == 0u) {
+                    throw std::runtime_error(std::string(tag) +
+                                             ": unexpected BOS token 0 in generated output (NaN/corruption!)");
+                }
+            }
             return generated;
         };
 
@@ -3570,6 +3829,9 @@ int main(int argc, char **argv) {
                             static_cast<unsigned long long>(pf_misses), pf_hit_pct,
                             static_cast<unsigned long long>(pf_cpu_t.promoted_count), pf_cpu_t.promote_ms,
                             pf_cpu_t.total_ms, pf_cpu_t.rd_ms, pf_cpu_t.cpu_ms, pf_cpu_t.wr_ms);
+                if (default_pf_flags == 0u && next_tok != 9544u) {
+                    throw std::runtime_error("prefill-256 expected first_tok=9544, got " + std::to_string(next_tok));
+                }
             }
 
             // Test 5 (Stage-12A): 1024-token layer-by-layer batched prompt prefill benchmark
@@ -3613,6 +3875,9 @@ int main(int argc, char **argv) {
                             pf_stream_gbps,
                             static_cast<unsigned long long>(pf_cpu_t.promoted_count), pf_cpu_t.promote_ms,
                             pf_cpu_t.total_ms, pf_cpu_t.rd_ms, pf_cpu_t.cpu_ms, pf_cpu_t.wr_ms);
+                if (default_pf_flags == 0u && next_tok != 9544u) {
+                    throw std::runtime_error("prefill-1024 expected first_tok=9544, got " + std::to_string(next_tok));
+                }
             }
 
             // Test 6 (Stage-12D): 2048-token layer-by-layer batched prompt prefill benchmark
@@ -3656,6 +3921,9 @@ int main(int argc, char **argv) {
                             pf_stream_gbps,
                             static_cast<unsigned long long>(pf_cpu_t.promoted_count), pf_cpu_t.promote_ms,
                             pf_cpu_t.total_ms, pf_cpu_t.rd_ms, pf_cpu_t.cpu_ms, pf_cpu_t.wr_ms);
+                if (default_pf_flags == 0u && next_tok != 9544u) {
+                    throw std::runtime_error("prefill-2048 expected first_tok=9544, got " + std::to_string(next_tok));
+                }
             }
 
             // Test 7 (Stage-14A): Optional --prefill-mode fast (top_k=4 renormalized) 256-token & 1024-token benchmarks
@@ -3748,6 +4016,7 @@ int main(int argc, char **argv) {
         sess.free_host_dma_buf(host_dma);
         sess.stop_erisc1();
         sess.close();
+        clean_stopped = true;
 
         std::printf("\nALL DS-STAGE5-SPEC 4-CHIP END-TO-END SPECULATIVE DECODE TESTS PASSED!\n");
         return 0;

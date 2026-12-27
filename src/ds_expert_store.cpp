@@ -1372,8 +1372,8 @@ size_t DsExpertStore::preload_hot_experts(const uint32_t counts[DS_NUM_LAYERS][D
 
     for (size_t base = 0u; base < items.size(); base += kBatch) {
         const size_t cur_n = std::min<size_t>(kBatch, items.size() - base);
-        std::vector<bool> ok(cur_n, true);
-        std::vector<bool> loaded(cur_n, false);
+        std::vector<uint8_t> ok(cur_n, 1u);
+        std::vector<uint8_t> loaded(cur_n, 0u);
         std::vector<std::string> errs(cur_n);
 
         if (can_load) {
@@ -1385,18 +1385,20 @@ size_t DsExpertStore::preload_hot_experts(const uint32_t counts[DS_NUM_LAYERS][D
                     ptrs[c] = ebase + size_t(c) * DS_EXPERT_STEP;
                 }
                 if (packed_ != nullptr && packed_->contains(k.layer, k.expert)) {
-                    ok[j] = packed_->read_expert(k.layer, k.expert, ptrs, true, &errs[j]);
-                    loaded[j] = ok[j];
+                    const uint8_t r = packed_->read_expert(k.layer, k.expert, ptrs, true, &errs[j]) ? 1u : 0u;
+                    ok[j] = r;
+                    loaded[j] = r;
                 } else if (sf_ != nullptr) {
-                    ok[j] = ds_pack_expert_from_safetensors(*sf_, k.layer, k.expert, ptrs, &errs[j]);
-                    loaded[j] = ok[j];
+                    const uint8_t r = ds_pack_expert_from_safetensors(*sf_, k.layer, k.expert, ptrs, &errs[j]) ? 1u : 0u;
+                    ok[j] = r;
+                    loaded[j] = r;
                 }
             });
         }
 
         for (size_t j = 0u; j < cur_n; ++j) {
             const auto &it = items[base + j];
-            if (!ok[j]) {
+            if (ok[j] == 0u) {
                 if (err && err->empty()) *err = errs[j];
                 for (size_t r = base + j; r < items.size(); ++r) {
                     card_free_.push_back(items[r].slot);
@@ -1407,7 +1409,7 @@ size_t DsExpertStore::preload_hot_experts(const uint32_t counts[DS_NUM_LAYERS][D
                 }
                 return placed;
             }
-            if (loaded[j]) {
+            if (loaded[j] != 0u) {
                 stats_.disk_reads++;
                 if (upload_fn_) {
                     uint8_t *ebase = scratch.data() + j * size_t(DS_NUM_CHIPS) * DS_EXPERT_STEP;
@@ -1584,7 +1586,7 @@ bool DsExpertStore::require(uint16_t layer, const uint16_t *experts, size_t coun
                 hslots[j] = hslot;
             }
 
-            std::vector<bool> ok(cn, true);
+            std::vector<uint8_t> ok(cn, 1u);
             std::vector<std::string> errs(cn);
             const auto t_pack0 = std::chrono::steady_clock::now();
             ds_pack_thread_pool().parallel_for(cn, 8u, [&](size_t j) {
@@ -1592,9 +1594,9 @@ bool DsExpertStore::require(uint16_t layer, const uint16_t *experts, size_t coun
                 uint8_t *ptrs[DS_NUM_CHIPS];
                 host_slot_ptrs(hslots[j], ptrs);
                 if (packed_ != nullptr && packed_->contains(layer, e)) {
-                    ok[j] = packed_->read_expert(layer, e, ptrs, true, &errs[j]);
+                    ok[j] = packed_->read_expert(layer, e, ptrs, true, &errs[j]) ? 1u : 0u;
                 } else if (sf_ != nullptr) {
-                    ok[j] = ds_pack_expert_from_safetensors(*sf_, layer, e, ptrs, &errs[j]);
+                    ok[j] = ds_pack_expert_from_safetensors(*sf_, layer, e, ptrs, &errs[j]) ? 1u : 0u;
                 }
             });
             stats_.pack_ns += uint64_t(
@@ -1602,7 +1604,7 @@ bool DsExpertStore::require(uint16_t layer, const uint16_t *experts, size_t coun
                     .count());
 
             for (size_t j = 0u; j < cn; ++j) {
-                if (!ok[j]) {
+                if (ok[j] == 0u) {
                     if (err && err->empty()) *err = errs[j];
                     for (size_t k = j; k < cn; ++k) host_free_.push_back(hslots[k]);
                     for (const auto &mw : misses) card_free_.push_back(mw.card_slot);
