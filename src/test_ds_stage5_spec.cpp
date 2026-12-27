@@ -43,6 +43,7 @@
 #include <string>
 #include <thread>
 #include <unistd.h>
+#include <immintrin.h>
 #include <vector>
 
 namespace {
@@ -234,131 +235,226 @@ struct EngramTables {
     }
 };
 
-void stage_engram_rows_multi(TtQb2Session &sess, const ds::DsSafetensors &st, const EngramTables &tables,
-                             const ds::DsDramPlan &plan, const std::vector<uint32_t> &ids, size_t start_pos,
-                             uint32_t m_rows) {
-    static constexpr uint32_t kEngramLayers[2] = {1u, 14u};
-    std::vector<uint16_t> row_bf16(ds::DS_ENGRAM_ROW_WIDTH);
-    const bool parallel = ds::ds_session_parallel_dram_safe(sess);
+// Stage-23: Parallel QD=16 NVMe Engram Gather + 16 MiB Direct-Mapped Sub-Row BF16 Cache +
+//           Single Coalesced 4-Chip DRAM Upload (eliminates ~90 ms/step serial QD=1 NVMe faults!).
+struct FastEngramStager {
+    static constexpr size_t kCacheSlots = 16384u; // per layer: 16384 * 512 B = 8 MiB (16 MiB total)
+    static constexpr uint64_t kEmptyRow = UINT64_MAX;
 
-    for (uint32_t r = 0u; r < m_rows; ++r) {
+    struct MissTask {
+        uint8_t ei = 0u;
+        uint64_t row_id = 0u;
+        uint16_t *dst = nullptr;
+    };
+
+    const uint8_t *w_data[2]{};
+    const uint8_t *sc_data[2]{};
+    std::vector<uint64_t> cache_tags[2];
+    std::vector<uint16_t> cache_vals[2]; // [kCacheSlots * 256]
+    std::vector<MissTask> misses;
+    std::vector<uint16_t> stage_multi_buf; // [DS_MAX_ROWS * 2 * DS_ENGRAM_ROW_WIDTH]
+    std::vector<uint16_t> stage_ch[2][8];
+
+    // Persistent QD=16 NVMe I/O worker pool (100% parked outside gather_misses!)
+    std::mutex mu;
+    std::condition_variable cv_work;
+    std::condition_variable cv_done;
+    bool stop = false;
+    uint64_t epoch = 0u;
+    size_t num_tasks = 0u;
+    std::atomic<size_t> next_task{0u};
+    uint32_t pending_workers = 0u;
+    std::vector<std::thread> workers;
+
+    FastEngramStager() = default;
+    ~FastEngramStager() { shutdown(); }
+    FastEngramStager(const FastEngramStager &) = delete;
+    FastEngramStager &operator=(const FastEngramStager &) = delete;
+
+    void init(const ds::DsSafetensors &st, uint32_t io_threads = 16u) {
+        shutdown();
+        static constexpr uint32_t kEngramLayers[2] = {1u, 14u};
         for (int ei = 0; ei < 2; ++ei) {
-            uint64_t rows[24];
-            tables.compute_rows(ids, start_pos + r, ei, rows);
             const std::string p = "layers." + std::to_string(kEngramLayers[ei]) + ".engram.embed.";
             const auto *w = st.find(p + "weight");
             const auto *sc = st.find(p + "scale");
             if (!w || !sc) throw std::runtime_error("Missing engram embed tensors for " + p);
-            for (uint32_t k = 0u; k < 24u; ++k) {
-                const uint8_t *wr = w->data + rows[k] * 256u;
-                const uint8_t *sr = sc->data + rows[k] * 8u;
-                uint16_t *dst = row_bf16.data() + k * 256u;
-                for (uint32_t b = 0u; b < 8u; ++b) {
-                    const uint8_t e8 = sr[b];
-                    const float sf = (e8 == 0u) ? 0.0f : ds_math::u2f(uint32_t(e8) << 23u);
-                    for (uint32_t j = 0u; j < 32u; ++j) {
-                        const float v = ds::DsSafetensors::fp8_e4m3_to_f32(wr[b * 32u + j]) * sf;
-                        dst[b * 32u + j] = ds_math::f32_to_bf16(v);
-                    }
-                }
-            }
-            const uint32_t dram_addr = plan.embed_in_dram_addr + uint32_t(ei) * 16384u;
-            ds::ds_chip_upload_pool().run_4chip(parallel, [&](uint32_t chip, uint8_t * /*staging*/) {
-                sess.write_dram(chip, r, dram_addr, row_bf16.data(), row_bf16.size() * sizeof(uint16_t));
-            });
+            w_data[ei] = w->data;
+            sc_data[ei] = sc->data;
+            cache_tags[ei].assign(kCacheSlots, kEmptyRow);
+            cache_vals[ei].assign(kCacheSlots * 256u, 0u);
+        }
+        stage_multi_buf.resize(size_t(DS_MAX_ROWS) * 2u * ds::DS_ENGRAM_ROW_WIDTH);
+        misses.reserve(1024u);
+        stop = false;
+        epoch = 0u;
+        const uint32_t n_th = std::max(1u, io_threads);
+        workers.reserve(n_th > 1u ? (n_th - 1u) : 0u);
+        for (uint32_t t = 1u; t < n_th; ++t) {
+            workers.emplace_back([this]() { worker_loop(); });
         }
     }
-}
 
-void stage_engram_rows_pf32(TtQb2Session &sess, const ds::DsSafetensors &st, const EngramTables &tables,
-                            const ds::DsDramPlan &plan, const std::vector<uint32_t> &ids, size_t start_pos,
-                            uint32_t m_rows) {
-    static constexpr uint32_t kEngramLayers[2] = {1u, 14u};
-    static constexpr uint32_t kEngramOffs[2] = {DS_PF32_ENGRAM_L1_OFF, DS_PF32_ENGRAM_L14_OFF};
-    std::vector<uint16_t> row_bf16(ds::DS_ENGRAM_ROW_WIDTH);
-    const bool parallel = ds::ds_session_parallel_dram_safe(sess);
-
-    for (uint32_t r = 0u; r < m_rows; ++r) {
-        const uint32_t ch = r & 7u;
-        const uint32_t row_off = (r >> 3) * uint32_t(ds::DS_ENGRAM_ROW_WIDTH * sizeof(uint16_t));
-        for (int ei = 0; ei < 2; ++ei) {
-            uint64_t rows[24];
-            tables.compute_rows(ids, start_pos + r, ei, rows);
-            const std::string p = "layers." + std::to_string(kEngramLayers[ei]) + ".engram.embed.";
-            const auto *w = st.find(p + "weight");
-            const auto *sc = st.find(p + "scale");
-            if (!w || !sc) throw std::runtime_error("Missing engram embed tensors for " + p);
-            for (uint32_t k = 0u; k < 24u; ++k) {
-                const uint8_t *wr = w->data + rows[k] * 256u;
-                const uint8_t *sr = sc->data + rows[k] * 8u;
-                uint16_t *dst = row_bf16.data() + k * 256u;
-                for (uint32_t b = 0u; b < 8u; ++b) {
-                    const uint8_t e8 = sr[b];
-                    const float sf = (e8 == 0u) ? 0.0f : ds_math::u2f(uint32_t(e8) << 23u);
-                    for (uint32_t j = 0u; j < 32u; ++j) {
-                        const float v = ds::DsSafetensors::fp8_e4m3_to_f32(wr[b * 32u + j]) * sf;
-                        dst[b * 32u + j] = ds_math::f32_to_bf16(v);
-                    }
-                }
+    void shutdown() noexcept {
+        if (!workers.empty()) {
+            {
+                std::lock_guard<std::mutex> lk(mu);
+                stop = true;
+                ++epoch;
             }
-            const uint32_t dram_addr = plan.scratch_dram_addr + kEngramOffs[ei] + row_off;
-            ds::ds_chip_upload_pool().run_4chip(parallel, [&](uint32_t chip, uint8_t * /*staging*/) {
-                sess.write_dram(chip, ch, dram_addr, row_bf16.data(), row_bf16.size() * sizeof(uint16_t));
-            });
+            cv_work.notify_all();
+            for (auto &t : workers) {
+                if (t.joinable()) t.join();
+            }
+            workers.clear();
         }
     }
-}
 
-void stage_engram_rows_pf256(TtQb2Session &sess, const ds::DsSafetensors &st, const EngramTables &tables,
-                             const ds::DsDramPlan &plan, const std::vector<uint32_t> &ids, size_t start_pos,
-                             uint32_t total_rows) {
-    static constexpr uint32_t kEngramLayers[2] = {1u, 14u};
-    static constexpr uint32_t kEngramOffs[2] = {DS_PF256_ENGRAM_L1_OFF, DS_PF256_ENGRAM_L14_OFF};
-    const bool parallel = ds::ds_session_parallel_dram_safe(sess);
+    inline void convert_row(uint8_t ei, uint64_t row_id, uint16_t *dst) const noexcept {
+        const uint8_t *wr = w_data[ei] + row_id * 256u;
+        const uint8_t *sr = sc_data[ei] + row_id * 8u;
+        for (uint32_t b = 0u; b < 8u; ++b) {
+            const uint8_t e8 = sr[b];
+            const float sf = (e8 == 0u) ? 0.0f : ds_math::u2f(uint32_t(e8) << 23u);
+            for (uint32_t j = 0u; j < 32u; ++j) {
+                const float v = ds::DsSafetensors::fp8_e4m3_to_f32(wr[b * 32u + j]) * sf;
+                dst[b * 32u + j] = ds_math::f32_to_bf16(v);
+            }
+        }
+    }
 
-    for (int ei = 0; ei < 2; ++ei) {
-        const std::string p = "layers." + std::to_string(kEngramLayers[ei]) + ".engram.embed.";
-        const auto *w = st.find(p + "weight");
-        const auto *sc = st.find(p + "scale");
-        if (!w || !sc) throw std::runtime_error("Missing engram embed tensors for " + p);
+    void run_tasks() noexcept {
+        for (;;) {
+            const size_t idx = next_task.fetch_add(1u, std::memory_order_relaxed);
+            if (idx >= num_tasks) break;
+            const MissTask &mt = misses[idx];
+            convert_row(mt.ei, mt.row_id, mt.dst);
+        }
+    }
 
-        std::vector<uint16_t> ch_buf[8];
+    void worker_loop() noexcept {
+        uint64_t seen = 0u;
+        for (;;) {
+            {
+                std::unique_lock<std::mutex> lk(mu);
+                cv_work.wait(lk, [&]() { return stop || epoch != seen; });
+                if (stop) return;
+                seen = epoch;
+            }
+            run_tasks();
+            {
+                std::lock_guard<std::mutex> lk(mu);
+                --pending_workers;
+                if (pending_workers == 0u) cv_done.notify_one();
+            }
+        }
+    }
+
+    void gather_misses() noexcept {
+        if (misses.empty()) return;
+        if (workers.empty() || misses.size() <= 1u) {
+            num_tasks = misses.size();
+            next_task.store(0u, std::memory_order_relaxed);
+            run_tasks();
+        } else {
+            {
+                std::lock_guard<std::mutex> lk(mu);
+                num_tasks = misses.size();
+                next_task.store(0u, std::memory_order_relaxed);
+                pending_workers = static_cast<uint32_t>(workers.size());
+                ++epoch;
+            }
+            cv_work.notify_all();
+            run_tasks();
+            std::unique_lock<std::mutex> lk(mu);
+            cv_done.wait(lk, [&]() { return pending_workers == 0u; });
+        }
+        // Single-threaded L2 cache insert (100% race-free!)
+        for (const auto &mt : misses) {
+            const size_t slot = static_cast<size_t>((mt.row_id * 0x9E3779B97F4A7C15ull) >> 50u) & (kCacheSlots - 1u);
+            cache_tags[mt.ei][slot] = mt.row_id;
+            std::memcpy(cache_vals[mt.ei].data() + slot * 256u, mt.dst, 256u * sizeof(uint16_t));
+        }
+    }
+
+    inline void lookup_or_queue(uint8_t ei, uint64_t row_id, uint16_t *dst) {
+        const size_t slot = static_cast<size_t>((row_id * 0x9E3779B97F4A7C15ull) >> 50u) & (kCacheSlots - 1u);
+        if (cache_tags[ei][slot] == row_id) {
+            std::memcpy(dst, cache_vals[ei].data() + slot * 256u, 256u * sizeof(uint16_t));
+        } else {
+            misses.push_back(MissTask{ei, row_id, dst});
+        }
+    }
+
+    void stage_multi(TtQb2Session &sess, const EngramTables &tables, const ds::DsDramPlan &plan,
+                     const std::vector<uint32_t> &ids, size_t start_pos, uint32_t m_rows) {
+        misses.clear();
+        for (uint32_t r = 0u; r < m_rows; ++r) {
+            for (int ei = 0; ei < 2; ++ei) {
+                uint64_t rows[24];
+                tables.compute_rows(ids, start_pos + r, ei, rows);
+                uint16_t *row_dst = stage_multi_buf.data() + (size_t(r) * 2u + size_t(ei)) * ds::DS_ENGRAM_ROW_WIDTH;
+                for (uint32_t k = 0u; k < 24u; ++k) {
+                    lookup_or_queue(uint8_t(ei), rows[k], row_dst + k * 256u);
+                }
+            }
+        }
+        gather_misses();
+
+        const bool parallel = ds::ds_session_parallel_dram_safe(sess);
+        constexpr size_t kRowBytes = ds::DS_ENGRAM_ROW_WIDTH * sizeof(uint16_t);
+        ds::ds_chip_upload_pool().run_4chip(parallel, [&](uint32_t chip, uint8_t * /*staging*/) {
+            for (uint32_t r = 0u; r < m_rows; ++r) {
+                for (uint32_t ei = 0u; ei < 2u; ++ei) {
+                    const uint16_t *src = stage_multi_buf.data() + (size_t(r) * 2u + size_t(ei)) * ds::DS_ENGRAM_ROW_WIDTH;
+                    sess.write_dram(chip, r, plan.embed_in_dram_addr + ei * 16384u, src, kRowBytes);
+                }
+            }
+        });
+    }
+
+    void stage_striped(TtQb2Session &sess, const EngramTables &tables, const ds::DsDramPlan &plan,
+                       const std::vector<uint32_t> &ids, size_t start_pos, uint32_t total_rows,
+                       uint32_t off_l1, uint32_t off_l14) {
+        const uint32_t offs[2] = {off_l1, off_l14};
+        misses.clear();
         for (uint32_t ch = 0u; ch < 8u; ++ch) {
             const uint32_t n_ch = (total_rows > ch) ? ((total_rows - 1u - ch) / 8u + 1u) : 0u;
-            ch_buf[ch].resize(size_t(n_ch) * ds::DS_ENGRAM_ROW_WIDTH);
+            stage_ch[0][ch].resize(size_t(n_ch) * ds::DS_ENGRAM_ROW_WIDTH);
+            stage_ch[1][ch].resize(size_t(n_ch) * ds::DS_ENGRAM_ROW_WIDTH);
         }
         for (uint32_t r = 0u; r < total_rows; ++r) {
-            uint64_t rows[24];
-            tables.compute_rows(ids, start_pos + r, ei, rows);
-            uint16_t *row_dst = ch_buf[r & 7u].data() + size_t(r >> 3) * ds::DS_ENGRAM_ROW_WIDTH;
-            for (uint32_t k = 0u; k < 24u; ++k) {
-                const uint8_t *wr = w->data + rows[k] * 256u;
-                const uint8_t *sr = sc->data + rows[k] * 8u;
-                uint16_t *dst = row_dst + k * 256u;
-                for (uint32_t b = 0u; b < 8u; ++b) {
-                    const uint8_t e8 = sr[b];
-                    const float sf = (e8 == 0u) ? 0.0f : ds_math::u2f(uint32_t(e8) << 23u);
-                    for (uint32_t j = 0u; j < 32u; ++j) {
-                        const float v = ds::DsSafetensors::fp8_e4m3_to_f32(wr[b * 32u + j]) * sf;
-                        dst[b * 32u + j] = ds_math::f32_to_bf16(v);
-                    }
+            const uint32_t ch = r & 7u;
+            const size_t ch_off = size_t(r >> 3) * ds::DS_ENGRAM_ROW_WIDTH;
+            for (int ei = 0; ei < 2; ++ei) {
+                uint64_t rows[24];
+                tables.compute_rows(ids, start_pos + r, ei, rows);
+                uint16_t *row_dst = stage_ch[ei][ch].data() + ch_off;
+                for (uint32_t k = 0u; k < 24u; ++k) {
+                    lookup_or_queue(uint8_t(ei), rows[k], row_dst + k * 256u);
                 }
             }
         }
-        for (uint32_t ch = 0u; ch < 8u; ++ch) {
-            if (ch_buf[ch].empty()) continue;
-            const uint32_t dram_addr = plan.scratch_dram_addr + kEngramOffs[ei];
-            const size_t nbytes = ch_buf[ch].size() * sizeof(uint16_t);
-            ds::ds_chip_upload_pool().run_4chip(parallel, [&](uint32_t chip, uint8_t * /*staging*/) {
-                sess.write_dram(chip, ch, dram_addr, ch_buf[ch].data(), nbytes);
-            });
-        }
+        gather_misses();
+
+        const bool parallel = ds::ds_session_parallel_dram_safe(sess);
+        ds::ds_chip_upload_pool().run_4chip(parallel, [&](uint32_t chip, uint8_t * /*staging*/) {
+            for (uint32_t ei = 0u; ei < 2u; ++ei) {
+                const uint32_t dram_addr = plan.scratch_dram_addr + offs[ei];
+                for (uint32_t ch = 0u; ch < 8u; ++ch) {
+                    if (stage_ch[ei][ch].empty()) continue;
+                    sess.write_dram(chip, ch, dram_addr, stage_ch[ei][ch].data(),
+                                    stage_ch[ei][ch].size() * sizeof(uint16_t));
+                }
+            }
+        });
     }
-}
+};
 
 bool wait_done(TtQb2Session &sess, const uint32_t lead[4], size_t nchips, uint32_t want, int timeout_ms) {
     const auto t0 = std::chrono::steady_clock::now();
     uint32_t spins = 0u;
+    const uint32_t mask = sess.is_silicon() ? 255u : 3u;
     for (;;) {
         bool all = true;
         for (size_t r = 0; r < nchips; ++r) {
@@ -370,8 +466,10 @@ bool wait_done(TtQb2Session &sess, const uint32_t lead[4], size_t nchips, uint32
         if (all) return true;
         if (!sess.is_silicon()) {
             sess.sim_clock(4096u);
+        } else {
+            for (int p = 0; p < 8; ++p) _mm_pause();
         }
-        if (++spins > (sess.is_silicon() ? 256u : 4u)) {
+        if ((++spins & mask) == 0u) {
             const auto ms =
                 std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
             if (ms > timeout_ms) {
@@ -388,7 +486,7 @@ bool wait_done(TtQb2Session &sess, const uint32_t lead[4], size_t nchips, uint32
                 }
                 return false;
             }
-            if (sess.is_silicon() && ms >= 5) usleep(20);
+            if (sess.is_silicon() && ms >= 50) usleep(20);
         }
     }
 }
@@ -396,6 +494,7 @@ bool wait_done(TtQb2Session &sess, const uint32_t lead[4], size_t nchips, uint32
 bool wait_router_seq(TtQb2Session &sess, const uint32_t lead[4], size_t nchips, uint32_t want, int timeout_ms) {
     const auto t0 = std::chrono::steady_clock::now();
     uint32_t spins = 0u;
+    const uint32_t mask = sess.is_silicon() ? 255u : 3u;
     for (;;) {
         bool all = true;
         for (size_t r = 0; r < nchips; ++r) {
@@ -408,12 +507,14 @@ bool wait_router_seq(TtQb2Session &sess, const uint32_t lead[4], size_t nchips, 
         if (all) return true;
         if (!sess.is_silicon()) {
             sess.sim_clock(4096u);
+        } else {
+            for (int p = 0; p < 8; ++p) _mm_pause();
         }
-        if (++spins > (sess.is_silicon() ? 256u : 4u)) {
+        if ((++spins & mask) == 0u) {
             const auto ms =
                 std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
             if (ms > timeout_ms) return false;
-            if (sess.is_silicon() && ms >= 5) usleep(10);
+            if (sess.is_silicon() && ms >= 50) usleep(10);
         }
     }
 }
@@ -1734,7 +1835,16 @@ int main(int argc, char **argv) {
         if (!emb || emb->dtype != ds::DsDtype::BF16 || emb->shape[1] != DS_DIM) {
             throw std::runtime_error("Missing or invalid embed.weight");
         }
-        const auto *embed_bf16 = reinterpret_cast<const uint16_t *>(emb->data);
+        // Stage-23: Pin embed.weight (1.23 GiB) in DDR5 hugepages so st.release_page_cache() never causes
+        // NVMe page faults on token embedding lookups during decode/prefill!
+        ds::DsHugeBuffer embed_pinned;
+        if (!embed_pinned.allocate(emb->nbytes, false, &err)) {
+            throw std::runtime_error("embed_pinned.allocate failed: " + err);
+        }
+        std::memcpy(embed_pinned.data(), emb->data, emb->nbytes);
+        const auto *embed_bf16 = reinterpret_cast<const uint16_t *>(embed_pinned.data());
+        FastEngramStager engram_stager;
+        engram_stager.init(st, 16u);
 
         // 1. Initialize Zen-5 AVX-512 Direct-Safetensors CPU Expert Engine & DsExpertStore metadata
         ds::DsCpuExperts cpu_experts;
@@ -1990,6 +2100,10 @@ int main(int argc, char **argv) {
             double stream_ms = 0.0;
             double stream_pack_ms = 0.0;
             double stream_upload_ms = 0.0;
+            double rtr_poll_ms = 0.0;
+            double rtr_mmio_ms = 0.0;
+            double engram_stage_ms = 0.0;
+            double embed_stage_ms = 0.0;
             void add(const CpuMissTiming &o) {
                 total_ms += o.total_ms;
                 rd_ms += o.rd_ms;
@@ -2001,6 +2115,10 @@ int main(int argc, char **argv) {
                 stream_ms += o.stream_ms;
                 stream_pack_ms += o.stream_pack_ms;
                 stream_upload_ms += o.stream_upload_ms;
+                rtr_poll_ms += o.rtr_poll_ms;
+                rtr_mmio_ms += o.rtr_mmio_ms;
+                engram_stage_ms += o.engram_stage_ms;
+                embed_stage_ms += o.embed_stage_ms;
             }
         };
 
@@ -2429,6 +2547,11 @@ int main(int argc, char **argv) {
             return false;
         };
 
+        // Stage-23: Pre-allocated task buffers hoisted OUTSIDE the 40-layer router loops (eliminating
+        // 15.7 MiB/step decode & 84 MiB/chunk pf32 critical-path malloc+memset+free while chips stall!).
+        std::vector<ds::DsCpuExpertTask> dec_cold_tasks(DS_MAX_UNIQUE_EXPERTS);
+        std::vector<ds::DsCpuExpertTask> pf32_cold_tasks(DS_PF32_MAX_UNIQ);
+
         auto service_router_handshakes = [&](uint32_t m_rows, uint32_t pos_dbg, uint32_t &uniq_sum_out,
                                              uint64_t &hits_out, uint64_t &cpu_misses_out,
                                              CpuMissTiming &cpu_timing_out) {
@@ -2437,13 +2560,20 @@ int main(int argc, char **argv) {
             constexpr uint32_t kRtrOff = uint32_t(offsetof(DsStepMailbox, router_seq));
             constexpr uint32_t kRtrEnd = uint32_t(offsetof(DsStepMailbox, _pad_rtr));
             alignas(16) uint8_t rtr_buf[kRtrEnd - kRtrOff]{};
+            static_assert(offsetof(DsStepMailbox, missing_mask_hi) == offsetof(DsStepMailbox, missing_mask) + 4u &&
+                              offsetof(DsStepMailbox, slot_addrs) == offsetof(DsStepMailbox, missing_mask) + 8u,
+                          "missing_mask, missing_mask_hi, slot_addrs must be contiguous");
+            uint32_t ack_buf[2u + DS_MAX_UNIQUE_EXPERTS]{};
 
             for (uint32_t l = 0u; l < DS_NUM_LAYERS; ++l) {
                 ++rseq;
+                const auto t_p0 = std::chrono::steady_clock::now();
                 if (!wait_router_seq(sess, lead, 4u, rseq, 10000)) {
                     throw std::runtime_error("Timeout waiting for router_seq at pos=" + std::to_string(pos_dbg) +
                                              " layer=" + std::to_string(l));
                 }
+                const auto t_p1 = std::chrono::steady_clock::now();
+                cpu_timing_out.rtr_poll_ms += std::chrono::duration<double, std::milli>(t_p1 - t_p0).count();
                 if (host_dma.ptr != nullptr) {
                     std::atomic_thread_fence(std::memory_order_acquire);
                     std::memcpy(rtr_buf, static_cast<const uint8_t *>(host_dma.ptr) + 0x10000u, sizeof(rtr_buf));
@@ -2459,19 +2589,19 @@ int main(int argc, char **argv) {
                 check_f32_finite("dec_router_w", pos_dbg, l, &rtr_mb.router_weights[0][0], m_rows, DS_TOP_K, n_uniq, 0u);
                 uniq_sum_out += n_uniq;
 
-                uint32_t slot_addrs[DS_MAX_UNIQUE_EXPERTS]{};
-                std::vector<ds::DsCpuExpertTask> cold_tasks(DS_MAX_UNIQUE_EXPERTS);
+                ack_buf[0] = 0u; // missing_mask
+                ack_buf[1] = 0u; // missing_mask_hi
                 uint32_t num_cold = 0u;
                 for (uint32_t u = 0u; u < n_uniq; ++u) {
                     const uint16_t eid = rtr_mb.unique_expert_ids[u];
                     const uint32_t addr = (eid < ds::DS_NUM_ROUTED_EXPERTS) ? slot_tbl[l][eid] : 0u;
-                    slot_addrs[u] = addr;
+                    ack_buf[2u + u] = addr;
                     if (addr != 0u) {
                         ++hits_out;
                         store.touch_lru(uint16_t(l), eid);
                     } else {
                         ++cpu_misses_out;
-                        ds::DsCpuExpertTask &ct = cold_tasks[num_cold++];
+                        ds::DsCpuExpertTask &ct = dec_cold_tasks[num_cold++];
                         ct.expert_id = eid;
                         uint32_t act_rows = 0u;
                         for (uint32_t r = 0u; r < m_rows; ++r) {
@@ -2489,21 +2619,22 @@ int main(int argc, char **argv) {
                     }
                 }
 
-                // Immediately unblock all 4 Blackhole chips (< 20 us!) so they run shared + hit experts with ZERO wait!
+                // Immediately unblock all 4 Blackhole chips (coalesced missing_mask..slot_addrs write, THEN slots_ready_seq LAST!)
                 sess.write_l1_u32(0u, lead[0], DS_L1_STEP_MB_ADDR + uint32_t(offsetof(DsStepMailbox, cpu_miss_active)),
                                   (num_cold > 0u) ? 1u : 0u);
                 if (num_cold == 0u) {
                     sess.write_l1_u32(0u, lead[0],
                                       DS_L1_STEP_MB_ADDR + uint32_t(offsetof(DsStepMailbox, cpu_miss_seq)), rseq);
                 }
+                const size_t ack_bytes = size_t(2u + n_uniq) * sizeof(uint32_t);
                 for (size_t r = 0; r < 4; ++r) {
-                    sess.write_l1(r, lead[r], DS_L1_STEP_MB_ADDR + uint32_t(offsetof(DsStepMailbox, slot_addrs)),
-                                  slot_addrs, n_uniq * sizeof(uint32_t));
-                    sess.write_l1_u32(r, lead[r], DS_L1_STEP_MB_ADDR + uint32_t(offsetof(DsStepMailbox, missing_mask)), 0u);
-                    sess.write_l1_u32(r, lead[r], DS_L1_STEP_MB_ADDR + uint32_t(offsetof(DsStepMailbox, missing_mask_hi)), 0u);
+                    sess.write_l1(r, lead[r], DS_L1_STEP_MB_ADDR + uint32_t(offsetof(DsStepMailbox, missing_mask)),
+                                  ack_buf, ack_bytes);
                     sess.write_l1_u32(r, lead[r], DS_L1_STEP_MB_ADDR + uint32_t(offsetof(DsStepMailbox, slots_ready_seq)),
                                       rseq);
                 }
+                const auto t_p2 = std::chrono::steady_clock::now();
+                cpu_timing_out.rtr_mmio_ms += std::chrono::duration<double, std::milli>(t_p2 - t_p1).count();
 
                 // Compute cold misses on Zen-5 AVX-512 in parallel while the 4 chips run shared + hit MXFP4!
                 if (num_cold > 0u) {
@@ -2517,7 +2648,7 @@ int main(int argc, char **argv) {
                     }
                     const auto t_c1 = std::chrono::steady_clock::now();
                     check_bf16_finite("dec_hnorm_from_chip", pos_dbg, l, h_norm_cpu.data(), m_rows, DS_DIM, n_uniq, num_cold);
-                    cpu_experts.compute_layer(l, h_norm_cpu.data(), m_rows, cold_tasks.data(), num_cold,
+                    cpu_experts.compute_layer(l, h_norm_cpu.data(), m_rows, dec_cold_tasks.data(), num_cold,
                                               cpu_out_f32.data());
                     check_f32_finite("dec_cpu_out", pos_dbg, l, cpu_out_f32.data(), m_rows, DS_DIM, n_uniq, num_cold);
                     const auto t_c2 = std::chrono::steady_clock::now();
@@ -2542,7 +2673,7 @@ int main(int argc, char **argv) {
         [[maybe_unused]] auto run_b1_step = [&](const std::vector<uint32_t> &all_ids, uint32_t pos, uint32_t tok, bool do_lm,
                                StepProfMs &pm, uint64_t &hits_acc, uint64_t &miss_acc,
                                CpuMissTiming &cpu_t_acc) -> uint32_t {
-            stage_engram_rows_multi(sess, st, tables, plan, all_ids, pos, 1u);
+            engram_stager.stage_multi(sess, tables, plan, all_ids, pos, 1u);
             const uint16_t *row = embed_bf16 + size_t(tok) * DS_DIM;
             for (uint32_t s = 0u; s < 4u; ++s) {
                 std::memcpy(x_in_b1.data() + size_t(s) * DS_DIM, row, DS_DIM * sizeof(uint16_t));
@@ -2615,8 +2746,13 @@ int main(int argc, char **argv) {
             if (!wait_done(sess, lead, 4u, step_seq, 30000)) {
                 throw std::runtime_error("Timeout waiting for DS_OP_STEP_DSPARK at pos=" + std::to_string(pos_base));
             }
+            // Stage-23: Read ONLY the 64 B telemetry+draft slice instead of full 800+ B DsStepMailbox!
+            constexpr uint32_t kDspOff = uint32_t(offsetof(DsStepMailbox, total_cycles));
+            constexpr uint32_t kDspEnd = uint32_t(offsetof(DsStepMailbox, draft_confidences) +
+                                                  sizeof(DsStepMailbox::draft_confidences));
             DsStepMailbox out_mb{};
-            sess.read_l1(0u, lead[0], DS_L1_STEP_MB_ADDR, &out_mb, sizeof(out_mb));
+            sess.read_l1(0u, lead[0], DS_L1_STEP_MB_ADDR + kDspOff,
+                         reinterpret_cast<uint8_t *>(&out_mb) + kDspOff, kDspEnd - kDspOff);
             for (uint32_t b = 0u; b < DS_DSPARK_BLOCK_SIZE; ++b) {
                 draft_out[b] = out_mb.draft_tokens[b];
                 conf_out[b] = out_mb.draft_confidences[b];
@@ -2629,8 +2765,10 @@ int main(int argc, char **argv) {
         auto run_verify_multi = [&](const std::vector<uint32_t> &ctx_with_batch, uint32_t pos_base,
                                     const std::array<uint32_t, 6> &batch_toks, uint32_t m_rows, bool do_lm,
                                     std::array<uint32_t, 6> &verified_out, StepProfMs &pm, uint32_t &uniq_sum_out,
-                                    uint64_t &hits_out, uint64_t &cpu_misses_out, CpuMissTiming &cpu_timing_out) {
-            stage_engram_rows_multi(sess, st, tables, plan, ctx_with_batch, pos_base, m_rows);
+                                    uint64_t &hits_out, uint64_t &cpu_misses_out, CpuMissTiming &cpu_timing_out,
+                                    double *vfy_wall_ms_out = nullptr) {
+            const auto t_eg0 = std::chrono::steady_clock::now();
+            engram_stager.stage_multi(sess, tables, plan, ctx_with_batch, pos_base, m_rows);
             for (uint32_t r = 0u; r < m_rows; ++r) {
                 std::memcpy(x_in_multi.data() + size_t(r) * DS_DIM,
                             embed_bf16 + size_t(batch_toks[r]) * DS_DIM, DS_DIM * sizeof(uint16_t));
@@ -2639,6 +2777,8 @@ int main(int argc, char **argv) {
                 sess.write_l1(chp, lead[chp], DS_L1_X_ACT_ADDR, x_in_multi.data(),
                               size_t(m_rows) * DS_DIM * sizeof(uint16_t));
             }
+            const auto t_vfy0 = std::chrono::steady_clock::now();
+            cpu_timing_out.engram_stage_ms += std::chrono::duration<double, std::milli>(t_vfy0 - t_eg0).count();
             ++step_seq;
             DsStepMailbox cmd{};
             cmd.op = DS_OP_STEP_DECODE_40L;
@@ -2659,21 +2799,28 @@ int main(int argc, char **argv) {
                 throw std::runtime_error(non_finite_diag);
             }
             read_prof(pm);
-            if (!do_lm) return;
-            DsStepMailbox out_mb{};
-            sess.read_l1(0u, lead[0], DS_L1_STEP_MB_ADDR, &out_mb, sizeof(out_mb));
-            for (uint32_t r = 0u; r < m_rows; ++r) {
-                verified_out[r] = out_mb.verified_tokens[r];
-            }
-            for (size_t chp = 1; chp < 4; ++chp) {
-                DsStepMailbox r_mb{};
-                sess.read_l1(chp, lead[chp], DS_L1_STEP_MB_ADDR, &r_mb, sizeof(r_mb));
+            if (do_lm) {
+                // Stage-23: Read ONLY m_rows * 4 B (<= 24 B) verified_tokens per chip instead of 4 x sizeof(DsStepMailbox)!
+                constexpr uint32_t kVtokOff = uint32_t(offsetof(DsStepMailbox, verified_tokens));
+                uint32_t vtok[DS_MAX_ROWS]{};
+                sess.read_l1(0u, lead[0], DS_L1_STEP_MB_ADDR + kVtokOff, vtok, m_rows * sizeof(uint32_t));
                 for (uint32_t r = 0u; r < m_rows; ++r) {
-                    if (r_mb.verified_tokens[r] != verified_out[r]) {
-                        throw std::runtime_error("Chip " + std::to_string(chp) + " disagreed on verified_tokens[" +
-                                                 std::to_string(r) + "]");
+                    verified_out[r] = vtok[r];
+                }
+                for (size_t chp = 1; chp < 4; ++chp) {
+                    uint32_t rtok[DS_MAX_ROWS]{};
+                    sess.read_l1(chp, lead[chp], DS_L1_STEP_MB_ADDR + kVtokOff, rtok, m_rows * sizeof(uint32_t));
+                    for (uint32_t r = 0u; r < m_rows; ++r) {
+                        if (rtok[r] != verified_out[r]) {
+                            throw std::runtime_error("Chip " + std::to_string(chp) + " disagreed on verified_tokens[" +
+                                                     std::to_string(r) + "]");
+                        }
                     }
                 }
+            }
+            if (vfy_wall_ms_out != nullptr) {
+                *vfy_wall_ms_out =
+                    std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_vfy0).count();
             }
         };
 
@@ -2729,7 +2876,6 @@ int main(int argc, char **argv) {
                 uniq_sum_out += n_uniq;
 
                 DsPf32SlotsIn sin{};
-                std::vector<ds::DsCpuExpertTask> cold_tasks(DS_PF32_MAX_UNIQ);
                 uint32_t num_cold = 0u;
                 for (uint32_t u = 0u; u < n_uniq; ++u) {
                     const uint16_t eid = rout.unique_experts[u];
@@ -2757,7 +2903,7 @@ int main(int argc, char **argv) {
                         store.touch_lru(uint16_t(l), eid);
                     } else {
                         ++cpu_misses_out;
-                        ds::DsCpuExpertTask &ct = cold_tasks[num_cold++];
+                        ds::DsCpuExpertTask &ct = pf32_cold_tasks[num_cold++];
                         ct.expert_id = eid;
                         uint32_t act_rows = 0u;
                         for (uint32_t r = 0u; r < m_rows; ++r) {
@@ -2885,7 +3031,7 @@ int main(int argc, char **argv) {
                         }
                         std::fflush(stderr);
                     }
-                    cpu_experts.compute_layer(l, h_norm_cpu.data(), m_rows, cold_tasks.data(), num_cold,
+                    cpu_experts.compute_layer(l, h_norm_cpu.data(), m_rows, pf32_cold_tasks.data(), num_cold,
                                               cpu_out_f32.data());
                     check_f32_finite("pf32_cpu_out", pos_dbg, l, cpu_out_f32.data(), m_rows, DS_DIM, n_uniq, num_cold);
                     const auto t_c2 = std::chrono::steady_clock::now();
@@ -2910,21 +3056,33 @@ int main(int argc, char **argv) {
                                         bool do_lm, StepProfMs &pm, uint32_t &uniq_sum_out, uint64_t &hits_out,
                                         uint64_t &cpu_misses_out, CpuMissTiming &cpu_timing_out,
                                         uint32_t extra_pf_flags = 0u) -> uint32_t {
-            stage_engram_rows_pf32(sess, st, tables, plan, all_ids, pos_base, m_rows);
+            const auto t_eg0 = std::chrono::steady_clock::now();
+            engram_stager.stage_striped(sess, tables, plan, all_ids, pos_base, m_rows, DS_PF32_ENGRAM_L1_OFF,
+                                        DS_PF32_ENGRAM_L14_OFF);
+            const auto t_em0 = std::chrono::steady_clock::now();
+            cpu_timing_out.engram_stage_ms += std::chrono::duration<double, std::milli>(t_em0 - t_eg0).count();
             const bool parallel = ds::ds_session_parallel_dram_safe(sess);
+            std::vector<uint16_t> ch_emb[8];
+            for (uint32_t ch = 0u; ch < 8u; ++ch) {
+                const uint32_t n_ch = (m_rows > ch) ? ((m_rows - 1u - ch) / 8u + 1u) : 0u;
+                ch_emb[ch].resize(size_t(n_ch) * DS_DIM);
+            }
             for (uint32_t r = 0u; r < m_rows; ++r) {
                 const uint32_t tok = all_ids[pos_base + r];
-                const uint16_t *emb_row = embed_bf16 + size_t(tok) * DS_DIM;
-                const uint32_t ch = r & 7u;
-                const uint32_t addr = plan.scratch_dram_addr + DS_PF32_EMBED_IN_OFF + (r >> 3) * (DS_DIM * 2u);
-                ds::ds_chip_upload_pool().run_4chip(parallel, [&](uint32_t chip, uint8_t * /*staging*/) {
-                    sess.write_dram(chip, ch, addr, emb_row, DS_DIM * sizeof(uint16_t));
-                });
+                std::memcpy(ch_emb[r & 7u].data() + size_t(r >> 3) * DS_DIM, embed_bf16 + size_t(tok) * DS_DIM,
+                            DS_DIM * sizeof(uint16_t));
             }
             ds::ds_chip_upload_pool().run_4chip(parallel, [&](uint32_t chip, uint8_t * /*staging*/) {
+                for (uint32_t ch = 0u; ch < 8u; ++ch) {
+                    if (ch_emb[ch].empty()) continue;
+                    sess.write_dram(chip, ch, plan.scratch_dram_addr + DS_PF32_EMBED_IN_OFF, ch_emb[ch].data(),
+                                    ch_emb[ch].size() * sizeof(uint16_t));
+                }
                 uint32_t fence_u32 = 0u;
                 sess.read_dram(chip, 0u, plan.scratch_dram_addr + DS_PF32_EMBED_IN_OFF, &fence_u32, sizeof(fence_u32));
             });
+            cpu_timing_out.embed_stage_ms +=
+                std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_em0).count();
             ++step_seq;
             DsStepMailbox cmd{};
             cmd.op = DS_OP_STEP_PREFILL_32;
@@ -3223,7 +3381,11 @@ int main(int argc, char **argv) {
                                          bool do_lm, StepProfMs &pm, uint32_t &uniq_sum_out, uint64_t &hits_out,
                                          uint64_t &cpu_misses_out, CpuMissTiming &cpu_timing_out,
                                          uint32_t extra_pf_flags = 0u) -> uint32_t {
-            stage_engram_rows_pf256(sess, st, tables, plan, all_ids, pos_base, total_rows);
+            const auto t_eg0 = std::chrono::steady_clock::now();
+            engram_stager.stage_striped(sess, tables, plan, all_ids, pos_base, total_rows, DS_PF256_ENGRAM_L1_OFF,
+                                        DS_PF256_ENGRAM_L14_OFF);
+            const auto t_em0 = std::chrono::steady_clock::now();
+            cpu_timing_out.engram_stage_ms += std::chrono::duration<double, std::milli>(t_em0 - t_eg0).count();
             const bool parallel = ds::ds_session_parallel_dram_safe(sess);
             std::vector<uint16_t> ch_emb[8];
             for (uint32_t ch = 0u; ch < 8u; ++ch) {
@@ -3235,18 +3397,17 @@ int main(int argc, char **argv) {
                 std::memcpy(ch_emb[r & 7u].data() + size_t(r >> 3) * DS_DIM, embed_bf16 + size_t(tok) * DS_DIM,
                             DS_DIM * sizeof(uint16_t));
             }
-            for (uint32_t ch = 0u; ch < 8u; ++ch) {
-                if (ch_emb[ch].empty()) continue;
-                const uint32_t addr = plan.scratch_dram_addr + DS_PF256_EMBED_IN_OFF;
-                const size_t nbytes = ch_emb[ch].size() * sizeof(uint16_t);
-                ds::ds_chip_upload_pool().run_4chip(parallel, [&](uint32_t chip, uint8_t * /*staging*/) {
-                    sess.write_dram(chip, ch, addr, ch_emb[ch].data(), nbytes);
-                });
-            }
             ds::ds_chip_upload_pool().run_4chip(parallel, [&](uint32_t chip, uint8_t * /*staging*/) {
+                const uint32_t addr = plan.scratch_dram_addr + DS_PF256_EMBED_IN_OFF;
+                for (uint32_t ch = 0u; ch < 8u; ++ch) {
+                    if (ch_emb[ch].empty()) continue;
+                    sess.write_dram(chip, ch, addr, ch_emb[ch].data(), ch_emb[ch].size() * sizeof(uint16_t));
+                }
                 uint32_t fence_u32 = 0u;
                 sess.read_dram(chip, 0u, plan.scratch_dram_addr + DS_PF256_EMBED_IN_OFF, &fence_u32, sizeof(fence_u32));
             });
+            cpu_timing_out.embed_stage_ms +=
+                std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_em0).count();
             ++step_seq;
             const bool use_pcie_cpu_miss =
                 pcie_cpu_miss_ready && (total_rows <= DS_PF256_MAX_ROWS) && (total_rows < 4096u);
@@ -3334,6 +3495,10 @@ int main(int argc, char **argv) {
                 prefill_prof_out.router, prefill_prof_out.shared, prefill_prof_out.mxfp4,
                 prefill_prof_out.mxfp4_exp, prefill_prof_out.mxfp4_mm,
                 prefill_prof_out.engram, prefill_prof_out.lmhead, prefill_prof_out.eth, prefill_prof_out.wait);
+            const double host_oh = wall_ms - prefill_prof_out.tot;
+            std::printf("  [%s Timing Audit] host_overhead=%.1f ms (engram_stage=%.1f embed_stage=%.1f other=%.1f)\n",
+                        tag, host_oh, cpu_t_acc.engram_stage_ms, cpu_t_acc.embed_stage_ms,
+                        host_oh - cpu_t_acc.engram_stage_ms - cpu_t_acc.embed_stage_ms);
             return cur_tok;
         };
 
@@ -3365,6 +3530,8 @@ int main(int argc, char **argv) {
             uint32_t hist[7]{};
             double sum_draft_ms = 0.0;
             double sum_draft_eth_ms = 0.0;
+            double sum_draft_wall_ms = 0.0;
+            double sum_vfy_wall_ms = 0.0;
             StepProfMs sum_vfy{};
             uint64_t sum_uniq_exp = 0u;
             uint64_t vfy_cpu_miss_count = 0u;
@@ -3376,6 +3543,7 @@ int main(int argc, char **argv) {
                 std::array<uint32_t, DS_DSPARK_BLOCK_SIZE> draft{};
                 std::array<float, DS_DSPARK_BLOCK_SIZE> draft_conf{};
                 double draft_ms = 0.0, draft_eth_ms = 0.0;
+                const auto t_dw0 = std::chrono::steady_clock::now();
 
                 // Stage-5I: Prompt-Copy 4-Gram Drafting (0.00 ms, 100% lossless!)
                 bool ngram_hit = false;
@@ -3410,6 +3578,8 @@ int main(int argc, char **argv) {
                                      draft_eth_ms, spec_steps == 0u);
                     dspark_rem_pos = pos_base;
                 }
+                sum_draft_wall_ms +=
+                    std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_dw0).count();
 
                 // Stage-22B: Flush experts pre-packed during DSpark's dead DDR5 window into GDDR6 BEFORE
                 // run_verify_multi() launches, so promoted experts hit GDDR6 on THIS verify step!
@@ -3450,8 +3620,10 @@ int main(int argc, char **argv) {
                 StepProfMs vpm{};
                 uint32_t uniq_sum = 0u;
                 uint64_t step_hits = 0u, step_cmiss = 0u;
+                double step_vfy_wall_ms = 0.0;
                 run_verify_multi(ctx_batch, pos_base, batch, m_rows, true, verified, vpm, uniq_sum, step_hits,
-                                 step_cmiss, step_ctiming);
+                                 step_cmiss, step_ctiming, &step_vfy_wall_ms);
+                sum_vfy_wall_ms += step_vfy_wall_ms;
                 dhits += step_hits;
                 cpu_miss_count += step_cmiss;
                 cpu_miss_timing.add(step_ctiming);
@@ -3542,6 +3714,13 @@ int main(int argc, char **argv) {
                             sum_vfy.wait * inv);
                 std::printf("  cpu_miss breakdown: rd=%.2f cpu=%.2f wr=%.2f ms/step\n",
                             vfy_cpu_timing.rd_ms * inv, vfy_cpu_timing.cpu_ms * inv, vfy_cpu_timing.wr_ms * inv);
+                std::printf(
+                    "  [Timing Audit] avg/step: draft_wall=%.2f(dev=%.2f) flush=%.2f engram_stage=%.2f "
+                    "vfy_wall=%.2f(dev=%.2f, host_delta=%.2f) | rtr_poll=%.2f rtr_mmio=%.2f cpu_miss=%.2f ms\n",
+                    sum_draft_wall_ms * inv, sum_draft_ms * inv, vfy_cpu_timing.promote_ms * inv,
+                    vfy_cpu_timing.engram_stage_ms * inv, sum_vfy_wall_ms * inv, sum_vfy.tot * inv,
+                    (sum_vfy_wall_ms - sum_vfy.tot) * inv, vfy_cpu_timing.rtr_poll_ms * inv,
+                    vfy_cpu_timing.rtr_mmio_ms * inv, vfy_cpu_timing.total_ms * inv);
             }
             std::printf("  Expert cache (GDDR6 %u fixed + %u LRU): hits=%llu cpu_misses=%llu (%.1f%% GDDR6 hit rate) | "
                         "promoted=%llu (%.1f ms pre-vfy flush) | ddr5_repins=%llu\n",
@@ -3806,6 +3985,7 @@ int main(int argc, char **argv) {
 
         // Clean shutdown
         cold_streamer.shutdown();
+        engram_stager.shutdown();
         promoter.shutdown();
         ++step_seq;
         DsStepMailbox stop_cmd{};

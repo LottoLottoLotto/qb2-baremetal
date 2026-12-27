@@ -24,17 +24,21 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <immintrin.h>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <new>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <unistd.h>
 #include <utility>
 #include <vector>
@@ -187,6 +191,7 @@ struct EngramTables {
 bool wait_done(TtQb2Session &sess, const uint32_t lead[4], size_t nchips, uint32_t want, int timeout_ms) {
     const auto t0 = std::chrono::steady_clock::now();
     uint32_t spins = 0u;
+    const uint32_t mask = sess.is_silicon() ? 255u : 3u;
     for (;;) {
         bool all = true;
         for (size_t r = 0; r < nchips; ++r) {
@@ -198,12 +203,14 @@ bool wait_done(TtQb2Session &sess, const uint32_t lead[4], size_t nchips, uint32
         if (all) return true;
         if (!sess.is_silicon()) {
             sess.sim_clock(4096u);
+        } else {
+            for (int p = 0; p < 8; ++p) _mm_pause();
         }
-        if (++spins > (sess.is_silicon() ? 256u : 4u)) {
+        if ((++spins & mask) == 0u) {
             const auto ms =
                 std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
             if (ms > timeout_ms) return false;
-            if (sess.is_silicon() && ms >= 5) usleep(20);
+            if (sess.is_silicon() && ms >= 50) usleep(20);
         }
     }
 }
@@ -211,6 +218,7 @@ bool wait_done(TtQb2Session &sess, const uint32_t lead[4], size_t nchips, uint32
 bool wait_router_seq(TtQb2Session &sess, const uint32_t lead[4], size_t nchips, uint32_t want, int timeout_ms) {
     const auto t0 = std::chrono::steady_clock::now();
     uint32_t spins = 0u;
+    const uint32_t mask = sess.is_silicon() ? 255u : 3u;
     for (;;) {
         bool all = true;
         for (size_t r = 0; r < nchips; ++r) {
@@ -223,15 +231,250 @@ bool wait_router_seq(TtQb2Session &sess, const uint32_t lead[4], size_t nchips, 
         if (all) return true;
         if (!sess.is_silicon()) {
             sess.sim_clock(4096u);
+        } else {
+            for (int p = 0; p < 8; ++p) _mm_pause();
         }
-        if (++spins > (sess.is_silicon() ? 256u : 4u)) {
+        if ((++spins & mask) == 0u) {
             const auto ms =
                 std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
             if (ms > timeout_ms) return false;
-            if (sess.is_silicon() && ms >= 5) usleep(10);
+            if (sess.is_silicon() && ms >= 50) usleep(10);
         }
     }
 }
+
+// Stage-23: Parallel QD=16 NVMe Engram Gather + 16 MiB Direct-Mapped Sub-Row BF16 Cache +
+//           Single Coalesced 4-Chip DRAM Upload.
+struct FastEngramStager {
+    static constexpr size_t kCacheSlots = 16384u;
+    static constexpr uint64_t kEmptyRow = UINT64_MAX;
+
+    struct MissTask {
+        uint8_t ei = 0u;
+        uint64_t row_id = 0u;
+        uint16_t *dst = nullptr;
+    };
+
+    const uint8_t *w_data[2]{};
+    const uint8_t *sc_data[2]{};
+    bool ready = false;
+    std::vector<uint64_t> cache_tags[2];
+    std::vector<uint16_t> cache_vals[2];
+    std::vector<MissTask> misses;
+    std::vector<uint16_t> stage_multi_buf;
+    std::vector<uint16_t> stage_ch[2][8];
+
+    std::mutex mu;
+    std::condition_variable cv_work;
+    std::condition_variable cv_done;
+    bool stop = false;
+    uint64_t epoch = 0u;
+    size_t num_tasks = 0u;
+    std::atomic<size_t> next_task{0u};
+    uint32_t pending_workers = 0u;
+    std::vector<std::thread> workers;
+
+    FastEngramStager() = default;
+    ~FastEngramStager() { shutdown(); }
+    FastEngramStager(const FastEngramStager &) = delete;
+    FastEngramStager &operator=(const FastEngramStager &) = delete;
+
+    void init(const ds::DsSafetensors &st, uint32_t io_threads = 16u) {
+        shutdown();
+        static constexpr uint32_t kEngramLayers[2] = {1u, 14u};
+        for (int ei = 0; ei < 2; ++ei) {
+            const std::string p = "layers." + std::to_string(kEngramLayers[ei]) + ".engram.embed.";
+            const auto *w = st.find(p + "weight");
+            const auto *sc = st.find(p + "scale");
+            if (!w || !sc) {
+                throw DsApiError(DS_ERR_FORMAT, "Missing engram embed tensors for " + p);
+            }
+            w_data[ei] = w->data;
+            sc_data[ei] = sc->data;
+            cache_tags[ei].assign(kCacheSlots, kEmptyRow);
+            cache_vals[ei].assign(kCacheSlots * 256u, 0u);
+        }
+        stage_multi_buf.resize(size_t(DS_MAX_ROWS) * 2u * ds::DS_ENGRAM_ROW_WIDTH);
+        misses.reserve(1024u);
+        stop = false;
+        epoch = 0u;
+        const uint32_t n_th = std::max(1u, io_threads);
+        workers.reserve(n_th > 1u ? (n_th - 1u) : 0u);
+        for (uint32_t t = 1u; t < n_th; ++t) {
+            workers.emplace_back([this]() { worker_loop(); });
+        }
+        ready = true;
+    }
+
+    void shutdown() noexcept {
+        ready = false;
+        if (!workers.empty()) {
+            {
+                std::lock_guard<std::mutex> lk(mu);
+                stop = true;
+                ++epoch;
+            }
+            cv_work.notify_all();
+            for (auto &t : workers) {
+                if (t.joinable()) t.join();
+            }
+            workers.clear();
+        }
+    }
+
+    inline void convert_row(uint8_t ei, uint64_t row_id, uint16_t *dst) const noexcept {
+        const uint8_t *wr = w_data[ei] + row_id * 256u;
+        const uint8_t *sr = sc_data[ei] + row_id * 8u;
+        for (uint32_t b = 0u; b < 8u; ++b) {
+            const uint8_t e8 = sr[b];
+            const float sf = (e8 == 0u) ? 0.0f : ds_math::u2f(uint32_t(e8) << 23u);
+            for (uint32_t j = 0u; j < 32u; ++j) {
+                const float v = ds::DsSafetensors::fp8_e4m3_to_f32(wr[b * 32u + j]) * sf;
+                dst[b * 32u + j] = ds_math::f32_to_bf16(v);
+            }
+        }
+    }
+
+    void run_tasks() noexcept {
+        for (;;) {
+            const size_t idx = next_task.fetch_add(1u, std::memory_order_relaxed);
+            if (idx >= num_tasks) break;
+            const MissTask &mt = misses[idx];
+            convert_row(mt.ei, mt.row_id, mt.dst);
+        }
+    }
+
+    void worker_loop() noexcept {
+        uint64_t seen = 0u;
+        for (;;) {
+            {
+                std::unique_lock<std::mutex> lk(mu);
+                cv_work.wait(lk, [&]() { return stop || epoch != seen; });
+                if (stop) return;
+                seen = epoch;
+            }
+            run_tasks();
+            {
+                std::lock_guard<std::mutex> lk(mu);
+                --pending_workers;
+                if (pending_workers == 0u) cv_done.notify_one();
+            }
+        }
+    }
+
+    void gather_misses() noexcept {
+        if (misses.empty()) return;
+        if (workers.empty() || misses.size() <= 1u) {
+            num_tasks = misses.size();
+            next_task.store(0u, std::memory_order_relaxed);
+            run_tasks();
+        } else {
+            {
+                std::lock_guard<std::mutex> lk(mu);
+                num_tasks = misses.size();
+                next_task.store(0u, std::memory_order_relaxed);
+                pending_workers = static_cast<uint32_t>(workers.size());
+                ++epoch;
+            }
+            cv_work.notify_all();
+            run_tasks();
+            std::unique_lock<std::mutex> lk(mu);
+            cv_done.wait(lk, [&]() { return pending_workers == 0u; });
+        }
+        for (const auto &mt : misses) {
+            const size_t slot = static_cast<size_t>((mt.row_id * 0x9E3779B97F4A7C15ull) >> 50u) & (kCacheSlots - 1u);
+            cache_tags[mt.ei][slot] = mt.row_id;
+            std::memcpy(cache_vals[mt.ei].data() + slot * 256u, mt.dst, 256u * sizeof(uint16_t));
+        }
+    }
+
+    inline void lookup_or_queue(uint8_t ei, uint64_t row_id, uint16_t *dst) {
+        const size_t slot = static_cast<size_t>((row_id * 0x9E3779B97F4A7C15ull) >> 50u) & (kCacheSlots - 1u);
+        if (cache_tags[ei][slot] == row_id) {
+            std::memcpy(dst, cache_vals[ei].data() + slot * 256u, 256u * sizeof(uint16_t));
+        } else {
+            misses.push_back(MissTask{ei, row_id, dst});
+        }
+    }
+
+    void stage_multi(TtQb2Session &sess, size_t nchips, const EngramTables &tables, const ds::DsDramPlan &plan,
+                     const std::vector<uint32_t> &ids, size_t start_pos, uint32_t m_rows) {
+        misses.clear();
+        for (uint32_t r = 0u; r < m_rows; ++r) {
+            for (int ei = 0; ei < 2; ++ei) {
+                uint64_t rows[24];
+                tables.compute_rows(ids, start_pos + r, ei, rows);
+                uint16_t *row_dst = stage_multi_buf.data() + (size_t(r) * 2u + size_t(ei)) * ds::DS_ENGRAM_ROW_WIDTH;
+                for (uint32_t k = 0u; k < 24u; ++k) {
+                    lookup_or_queue(uint8_t(ei), rows[k], row_dst + k * 256u);
+                }
+            }
+        }
+        gather_misses();
+
+        const bool parallel = ds::ds_session_parallel_dram_safe(sess);
+        constexpr size_t kRowBytes = ds::DS_ENGRAM_ROW_WIDTH * sizeof(uint16_t);
+        auto upload_chip = [&](uint32_t chip) {
+            for (uint32_t r = 0u; r < m_rows; ++r) {
+                for (uint32_t ei = 0u; ei < 2u; ++ei) {
+                    const uint16_t *src = stage_multi_buf.data() + (size_t(r) * 2u + size_t(ei)) * ds::DS_ENGRAM_ROW_WIDTH;
+                    sess.write_dram(chip, r, plan.embed_in_dram_addr + ei * 16384u, src, kRowBytes);
+                }
+            }
+        };
+        if (nchips == 4u) {
+            ds::ds_chip_upload_pool().run_4chip(parallel, [&](uint32_t chip, uint8_t * /*staging*/) {
+                upload_chip(chip);
+            });
+        } else {
+            for (size_t chip = 0u; chip < nchips; ++chip) upload_chip(uint32_t(chip));
+        }
+    }
+
+    void stage_striped(TtQb2Session &sess, size_t nchips, const EngramTables &tables, const ds::DsDramPlan &plan,
+                       const std::vector<uint32_t> &ids, size_t start_pos, uint32_t total_rows,
+                       uint32_t off_l1, uint32_t off_l14) {
+        const uint32_t offs[2] = {off_l1, off_l14};
+        misses.clear();
+        for (uint32_t ch = 0u; ch < 8u; ++ch) {
+            const uint32_t n_ch = (total_rows > ch) ? ((total_rows - 1u - ch) / 8u + 1u) : 0u;
+            stage_ch[0][ch].resize(size_t(n_ch) * ds::DS_ENGRAM_ROW_WIDTH);
+            stage_ch[1][ch].resize(size_t(n_ch) * ds::DS_ENGRAM_ROW_WIDTH);
+        }
+        for (uint32_t r = 0u; r < total_rows; ++r) {
+            const uint32_t ch = r & 7u;
+            const size_t ch_off = size_t(r >> 3) * ds::DS_ENGRAM_ROW_WIDTH;
+            for (int ei = 0; ei < 2; ++ei) {
+                uint64_t rows[24];
+                tables.compute_rows(ids, start_pos + r, ei, rows);
+                uint16_t *row_dst = stage_ch[ei][ch].data() + ch_off;
+                for (uint32_t k = 0u; k < 24u; ++k) {
+                    lookup_or_queue(uint8_t(ei), rows[k], row_dst + k * 256u);
+                }
+            }
+        }
+        gather_misses();
+
+        const bool parallel = ds::ds_session_parallel_dram_safe(sess);
+        auto upload_chip = [&](uint32_t chip) {
+            for (uint32_t ei = 0u; ei < 2u; ++ei) {
+                const uint32_t dram_addr = plan.scratch_dram_addr + offs[ei];
+                for (uint32_t ch = 0u; ch < 8u; ++ch) {
+                    if (stage_ch[ei][ch].empty()) continue;
+                    sess.write_dram(chip, ch, dram_addr, stage_ch[ei][ch].data(),
+                                    stage_ch[ei][ch].size() * sizeof(uint16_t));
+                }
+            }
+        };
+        if (nchips == 4u) {
+            ds::ds_chip_upload_pool().run_4chip(parallel, [&](uint32_t chip, uint8_t * /*staging*/) {
+                upload_chip(chip);
+            });
+        } else {
+            for (size_t chip = 0u; chip < nchips; ++chip) upload_chip(uint32_t(chip));
+        }
+    }
+};
 
 } // namespace
 
@@ -287,6 +530,10 @@ struct ds_engine {
     ds::DsAdaptivePromoter promoter;
     bool need_prewarm_step = false;
     EngramTables engram_tables;
+    FastEngramStager engram_stager;
+    ds::DsHugeBuffer embed_pinned;
+    std::vector<ds::DsCpuExpertTask> dec_cold_tasks;
+    std::vector<ds::DsCpuExpertTask> pf32_cold_tasks;
 
     const uint16_t *embed_bf16 = nullptr;
     size_t nchips = 0u;
@@ -555,94 +802,14 @@ struct ds_engine {
     }
 
     void stage_engram_rows_multi(const std::vector<uint32_t> &ids, size_t start_pos, uint32_t m_rows) {
-        if (!enable_engram || !engram_tables.loaded || !has_weights) return;
-        static constexpr uint32_t kEngramLayers[2] = {1u, 14u};
-        const bool parallel = ds::ds_session_parallel_dram_safe(sess);
-
-        for (uint32_t r = 0u; r < m_rows; ++r) {
-            for (int ei = 0; ei < 2; ++ei) {
-                uint64_t rows[24];
-                engram_tables.compute_rows(ids, start_pos + r, ei, rows);
-                const std::string p = "layers." + std::to_string(kEngramLayers[ei]) + ".engram.embed.";
-                const auto *w = st.find(p + "weight");
-                const auto *sc = st.find(p + "scale");
-                if (!w || !sc) {
-                    throw DsApiError(DS_ERR_FORMAT, "Missing engram embed tensors for " + p);
-                }
-                for (uint32_t k = 0u; k < 24u; ++k) {
-                    const uint8_t *wr = w->data + rows[k] * 256u;
-                    const uint8_t *sr = sc->data + rows[k] * 8u;
-                    uint16_t *dst = engram_row_bf16.data() + k * 256u;
-                    for (uint32_t b = 0u; b < 8u; ++b) {
-                        const uint8_t e8 = sr[b];
-                        const float sf = (e8 == 0u) ? 0.0f : ds_math::u2f(uint32_t(e8) << 23u);
-                        for (uint32_t j = 0u; j < 32u; ++j) {
-                            const float v = ds::DsSafetensors::fp8_e4m3_to_f32(wr[b * 32u + j]) * sf;
-                            dst[b * 32u + j] = ds_math::f32_to_bf16(v);
-                        }
-                    }
-                }
-                const uint32_t dram_addr = plan.embed_in_dram_addr + uint32_t(ei) * 16384u;
-                if (nchips == 4u) {
-                    ds::ds_chip_upload_pool().run_4chip(parallel, [&](uint32_t chip, uint8_t * /*staging*/) {
-                        sess.write_dram(chip, r, dram_addr, engram_row_bf16.data(),
-                                        engram_row_bf16.size() * sizeof(uint16_t));
-                    });
-                } else {
-                    for (size_t chip = 0; chip < nchips; ++chip) {
-                        sess.write_dram(chip, r, dram_addr, engram_row_bf16.data(),
-                                        engram_row_bf16.size() * sizeof(uint16_t));
-                    }
-                }
-            }
-        }
+        if (!enable_engram || !engram_tables.loaded || !has_weights || !engram_stager.ready) return;
+        engram_stager.stage_multi(sess, nchips, engram_tables, plan, ids, start_pos, m_rows);
     }
 
     void stage_engram_rows_pf32(const std::vector<uint32_t> &ids, size_t start_pos, uint32_t m_rows) {
-        if (!enable_engram || !engram_tables.loaded || !has_weights) return;
-        static constexpr uint32_t kEngramLayers[2] = {1u, 14u};
-        static constexpr uint32_t kEngramOffs[2] = {DS_PF32_ENGRAM_L1_OFF, DS_PF32_ENGRAM_L14_OFF};
-        const bool parallel = ds::ds_session_parallel_dram_safe(sess);
-
-        for (uint32_t r = 0u; r < m_rows; ++r) {
-            const uint32_t ch = r & 7u;
-            const uint32_t row_off = (r >> 3) * uint32_t(ds::DS_ENGRAM_ROW_WIDTH * sizeof(uint16_t));
-            for (int ei = 0; ei < 2; ++ei) {
-                uint64_t rows[24];
-                engram_tables.compute_rows(ids, start_pos + r, ei, rows);
-                const std::string p = "layers." + std::to_string(kEngramLayers[ei]) + ".engram.embed.";
-                const auto *w = st.find(p + "weight");
-                const auto *sc = st.find(p + "scale");
-                if (!w || !sc) {
-                    throw DsApiError(DS_ERR_FORMAT, "Missing engram embed tensors for " + p);
-                }
-                for (uint32_t k = 0u; k < 24u; ++k) {
-                    const uint8_t *wr = w->data + rows[k] * 256u;
-                    const uint8_t *sr = sc->data + rows[k] * 8u;
-                    uint16_t *dst = engram_row_bf16.data() + k * 256u;
-                    for (uint32_t b = 0u; b < 8u; ++b) {
-                        const uint8_t e8 = sr[b];
-                        const float sf = (e8 == 0u) ? 0.0f : ds_math::u2f(uint32_t(e8) << 23u);
-                        for (uint32_t j = 0u; j < 32u; ++j) {
-                            const float v = ds::DsSafetensors::fp8_e4m3_to_f32(wr[b * 32u + j]) * sf;
-                            dst[b * 32u + j] = ds_math::f32_to_bf16(v);
-                        }
-                    }
-                }
-                const uint32_t dram_addr = plan.scratch_dram_addr + kEngramOffs[ei] + row_off;
-                if (nchips == 4u) {
-                    ds::ds_chip_upload_pool().run_4chip(parallel, [&](uint32_t chip, uint8_t * /*staging*/) {
-                        sess.write_dram(chip, ch, dram_addr, engram_row_bf16.data(),
-                                        engram_row_bf16.size() * sizeof(uint16_t));
-                    });
-                } else {
-                    for (size_t chip = 0; chip < nchips; ++chip) {
-                        sess.write_dram(chip, ch, dram_addr, engram_row_bf16.data(),
-                                        engram_row_bf16.size() * sizeof(uint16_t));
-                    }
-                }
-            }
-        }
+        if (!enable_engram || !engram_tables.loaded || !has_weights || !engram_stager.ready) return;
+        engram_stager.stage_striped(sess, nchips, engram_tables, plan, ids, start_pos, m_rows,
+                                    DS_PF32_ENGRAM_L1_OFF, DS_PF32_ENGRAM_L14_OFF);
     }
 
     void service_router_handshakes_pf32(uint32_t m_rows, uint32_t num_layers) {
@@ -668,7 +835,9 @@ struct ds_engine {
             }
 
             DsPf32SlotsIn sin{};
-            std::vector<ds::DsCpuExpertTask> cold_tasks(DS_PF32_MAX_UNIQ);
+            if (pf32_cold_tasks.size() < DS_PF32_MAX_UNIQ) {
+                pf32_cold_tasks.resize(DS_PF32_MAX_UNIQ);
+            }
             uint32_t num_cold = 0u;
 
             if (has_weights) {
@@ -680,7 +849,7 @@ struct ds_engine {
                     if (addr != 0u) {
                         store.touch_lru(uint16_t(l), eid);
                     } else if (cpu_experts.is_ready()) {
-                        ds::DsCpuExpertTask &ct = cold_tasks[num_cold++];
+                        ds::DsCpuExpertTask &ct = pf32_cold_tasks[num_cold++];
                         ct.expert_id = eid;
                         uint32_t act_rows = 0u;
                         for (uint32_t r = 0u; r < m_rows; ++r) {
@@ -743,7 +912,7 @@ struct ds_engine {
                                        h_norm_cpu.data() + size_t(r) * DS_DIM, DS_DIM * sizeof(uint16_t));
                     }
                 }
-                cpu_experts.compute_layer(l, h_norm_cpu.data(), m_rows, cold_tasks.data(), num_cold,
+                cpu_experts.compute_layer(l, h_norm_cpu.data(), m_rows, pf32_cold_tasks.data(), num_cold,
                                           cpu_out_f32.data());
                 const uint32_t out_bytes = m_rows * DS_DIM * uint32_t(sizeof(float));
                 sess.write_dram(0u, 0u, plan.scratch_dram_addr + DS_PF32_CPU_MISS_OUT_OFF, cpu_out_f32.data(),
@@ -809,57 +978,9 @@ struct ds_engine {
     }
 
     void stage_engram_rows_pf256(const std::vector<uint32_t> &ids, size_t start_pos, uint32_t total_rows) {
-        if (!enable_engram || !engram_tables.loaded || !has_weights) return;
-        static constexpr uint32_t kEngramLayers[2] = {1u, 14u};
-        static constexpr uint32_t kEngramOffs[2] = {DS_PF256_ENGRAM_L1_OFF, DS_PF256_ENGRAM_L14_OFF};
-        const bool parallel = ds::ds_session_parallel_dram_safe(sess);
-
-        for (int ei = 0; ei < 2; ++ei) {
-            const std::string p = "layers." + std::to_string(kEngramLayers[ei]) + ".engram.embed.";
-            const auto *w = st.find(p + "weight");
-            const auto *sc = st.find(p + "scale");
-            if (!w || !sc) {
-                throw DsApiError(DS_ERR_FORMAT, "Missing engram embed tensors for " + p);
-            }
-
-            std::vector<uint16_t> ch_buf[8];
-            for (uint32_t ch = 0u; ch < 8u; ++ch) {
-                const uint32_t n_ch = (total_rows > ch) ? ((total_rows - 1u - ch) / 8u + 1u) : 0u;
-                ch_buf[ch].resize(size_t(n_ch) * ds::DS_ENGRAM_ROW_WIDTH);
-            }
-            for (uint32_t r = 0u; r < total_rows; ++r) {
-                uint64_t rows[24];
-                engram_tables.compute_rows(ids, start_pos + r, ei, rows);
-                uint16_t *row_dst = ch_buf[r & 7u].data() + size_t(r >> 3) * ds::DS_ENGRAM_ROW_WIDTH;
-                for (uint32_t k = 0u; k < 24u; ++k) {
-                    const uint8_t *wr = w->data + rows[k] * 256u;
-                    const uint8_t *sr = sc->data + rows[k] * 8u;
-                    uint16_t *dst = row_dst + k * 256u;
-                    for (uint32_t b = 0u; b < 8u; ++b) {
-                        const uint8_t e8 = sr[b];
-                        const float sf = (e8 == 0u) ? 0.0f : ds_math::u2f(uint32_t(e8) << 23u);
-                        for (uint32_t j = 0u; j < 32u; ++j) {
-                            const float v = ds::DsSafetensors::fp8_e4m3_to_f32(wr[b * 32u + j]) * sf;
-                            dst[b * 32u + j] = ds_math::f32_to_bf16(v);
-                        }
-                    }
-                }
-            }
-            for (uint32_t ch = 0u; ch < 8u; ++ch) {
-                if (ch_buf[ch].empty()) continue;
-                const uint32_t dram_addr = plan.scratch_dram_addr + kEngramOffs[ei];
-                const size_t nbytes = ch_buf[ch].size() * sizeof(uint16_t);
-                if (nchips == 4u) {
-                    ds::ds_chip_upload_pool().run_4chip(parallel, [&](uint32_t chip, uint8_t * /*staging*/) {
-                        sess.write_dram(chip, ch, dram_addr, ch_buf[ch].data(), nbytes);
-                    });
-                } else {
-                    for (size_t chip = 0; chip < nchips; ++chip) {
-                        sess.write_dram(chip, ch, dram_addr, ch_buf[ch].data(), nbytes);
-                    }
-                }
-            }
-        }
+        if (!enable_engram || !engram_tables.loaded || !has_weights || !engram_stager.ready) return;
+        engram_stager.stage_striped(sess, nchips, engram_tables, plan, ids, start_pos, total_rows,
+                                    DS_PF256_ENGRAM_L1_OFF, DS_PF256_ENGRAM_L14_OFF);
     }
 
     void service_router_handshakes_pf256(uint32_t total_rows, uint32_t num_layers, bool use_pcie_cpu_miss) {
@@ -1116,6 +1237,10 @@ struct ds_engine {
         constexpr uint32_t kRtrEnd = uint32_t(offsetof(DsStepMailbox, _pad_rtr));
         alignas(16) uint8_t rtr_buf[kRtrEnd - kRtrOff]{};
         const int timeout_ms = sess.is_silicon() ? 10000 : 120000;
+        if (dec_cold_tasks.size() < DS_MAX_UNIQUE_EXPERTS) {
+            dec_cold_tasks.resize(DS_MAX_UNIQUE_EXPERTS);
+        }
+        uint32_t ack_buf[2u + DS_MAX_UNIQUE_EXPERTS]{};
 
         for (uint32_t l = 0u; l < num_layers; ++l) {
             ++rseq;
@@ -1135,8 +1260,8 @@ struct ds_engine {
                 throw DsApiError(DS_ERR_DEVICE, "Invalid num_unique_experts=" + std::to_string(n_uniq));
             }
 
-            uint32_t slot_addrs[DS_MAX_UNIQUE_EXPERTS]{};
-            std::vector<ds::DsCpuExpertTask> cold_tasks(DS_MAX_UNIQUE_EXPERTS);
+            ack_buf[0] = 0u; // missing_mask
+            ack_buf[1] = 0u; // missing_mask_hi
             uint32_t num_cold = 0u;
 
             if (has_weights) {
@@ -1144,11 +1269,11 @@ struct ds_engine {
                 for (uint32_t u = 0u; u < n_uniq; ++u) {
                     const uint16_t eid = rtr_mb.unique_expert_ids[u];
                     const uint32_t addr = (eid < ds::DS_NUM_ROUTED_EXPERTS) ? slot_tbl[l][eid] : 0u;
-                    slot_addrs[u] = addr;
+                    ack_buf[2u + u] = addr;
                     if (addr != 0u) {
                         store.touch_lru(uint16_t(l), eid);
                     } else if (cpu_experts.is_ready()) {
-                        ds::DsCpuExpertTask &ct = cold_tasks[num_cold++];
+                        ds::DsCpuExpertTask &ct = dec_cold_tasks[num_cold++];
                         ct.expert_id = eid;
                         uint32_t act_rows = 0u;
                         for (uint32_t r = 0u; r < m_rows; ++r) {
@@ -1167,23 +1292,21 @@ struct ds_engine {
                 }
             } else {
                 for (uint32_t u = 0u; u < n_uniq; ++u) {
-                    slot_addrs[u] = plan.expert_pool_dram_addr + u * plan.expert_slot_stride;
+                    ack_buf[2u + u] = plan.expert_pool_dram_addr + u * plan.expert_slot_stride;
                 }
             }
 
-            // Unblock chips immediately so they run shared + hit experts with zero wait
+            // Unblock chips immediately (coalesced missing_mask..slot_addrs write, THEN slots_ready_seq LAST!)
             sess.write_l1_u32(0u, lead[0], DS_L1_STEP_MB_ADDR + uint32_t(offsetof(DsStepMailbox, cpu_miss_active)),
                               (num_cold > 0u) ? 1u : 0u);
             if (num_cold == 0u) {
                 sess.write_l1_u32(0u, lead[0], DS_L1_STEP_MB_ADDR + uint32_t(offsetof(DsStepMailbox, cpu_miss_seq)),
                                   rseq);
             }
+            const size_t ack_bytes = size_t(2u + n_uniq) * sizeof(uint32_t);
             for (size_t r = 0; r < nchips; ++r) {
-                sess.write_l1(r, lead[r], DS_L1_STEP_MB_ADDR + uint32_t(offsetof(DsStepMailbox, slot_addrs)),
-                              slot_addrs, n_uniq * sizeof(uint32_t));
-                sess.write_l1_u32(r, lead[r], DS_L1_STEP_MB_ADDR + uint32_t(offsetof(DsStepMailbox, missing_mask)), 0u);
-                sess.write_l1_u32(r, lead[r], DS_L1_STEP_MB_ADDR + uint32_t(offsetof(DsStepMailbox, missing_mask_hi)),
-                                  0u);
+                sess.write_l1(r, lead[r], DS_L1_STEP_MB_ADDR + uint32_t(offsetof(DsStepMailbox, missing_mask)),
+                              ack_buf, ack_bytes);
                 sess.write_l1_u32(r, lead[r], DS_L1_STEP_MB_ADDR + uint32_t(offsetof(DsStepMailbox, slots_ready_seq)),
                                   rseq);
             }
@@ -1196,7 +1319,7 @@ struct ds_engine {
                     const uint32_t h_l1 = (m_rows > 1u) ? DS_L1_HNORM_UNTILED_SAVE : DS_L1_H_NORM_ADDR;
                     sess.read_l1(0u, lead[0], h_l1, h_norm_cpu.data(), size_t(m_rows) * DS_DIM * sizeof(uint16_t));
                 }
-                cpu_experts.compute_layer(l, h_norm_cpu.data(), m_rows, cold_tasks.data(), num_cold,
+                cpu_experts.compute_layer(l, h_norm_cpu.data(), m_rows, dec_cold_tasks.data(), num_cold,
                                           cpu_out_f32.data());
                 const uint32_t out_bytes = m_rows * DS_DIM * uint32_t(sizeof(float));
                 sess.write_dram(0u, 0u, plan.scratch_dram_addr + DS_CPU_MISS_OUT_OFF, cpu_out_f32.data(), out_bytes);
@@ -1295,8 +1418,12 @@ struct ds_engine {
         if (!wait_done(sess, lead, nchips, step_seq, sess.is_silicon() ? 30000 : 120000)) {
             throw DsApiError(DS_ERR_DEVICE, "Timeout waiting for DS_OP_STEP_DSPARK");
         }
+        constexpr uint32_t kDspOff = uint32_t(offsetof(DsStepMailbox, draft_tokens));
+        constexpr uint32_t kDspEnd = uint32_t(offsetof(DsStepMailbox, draft_confidences) +
+                                              sizeof(DsStepMailbox::draft_confidences));
         DsStepMailbox out_mb{};
-        sess.read_l1(0u, lead[0], DS_L1_STEP_MB_ADDR, &out_mb, sizeof(out_mb));
+        sess.read_l1(0u, lead[0], DS_L1_STEP_MB_ADDR + kDspOff,
+                     reinterpret_cast<uint8_t *>(&out_mb) + kDspOff, kDspEnd - kDspOff);
         for (uint32_t b = 0u; b < DS_DSPARK_BLOCK_SIZE; ++b) {
             draft_out[b] = out_mb.draft_tokens[b];
             conf_out[b] = out_mb.draft_confidences[b];
@@ -1331,10 +1458,11 @@ struct ds_engine {
             throw DsApiError(DS_ERR_DEVICE, "Timeout waiting for multi-row verify");
         }
         if (!do_lm) return;
-        DsStepMailbox out_mb{};
-        sess.read_l1(0u, lead[0], DS_L1_STEP_MB_ADDR, &out_mb, sizeof(out_mb));
+        constexpr uint32_t kVtokOff = uint32_t(offsetof(DsStepMailbox, verified_tokens));
+        uint32_t vtok[DS_MAX_ROWS]{};
+        sess.read_l1(0u, lead[0], DS_L1_STEP_MB_ADDR + kVtokOff, vtok, m_rows * sizeof(uint32_t));
         for (uint32_t r = 0u; r < m_rows; ++r) {
-            verified_out[r] = out_mb.verified_tokens[r];
+            verified_out[r] = vtok[r];
         }
     }
 };
@@ -1521,7 +1649,11 @@ ds_status_t ds_engine_create(const ds_engine_config_t *cfg, ds_engine_t **out_en
         if (!emb || emb->dtype != ds::DsDtype::BF16 || emb->shape[1] != DS_DIM) {
             throw DsApiError(DS_ERR_FORMAT, "Missing or invalid embed.weight");
         }
-        eng->embed_bf16 = reinterpret_cast<const uint16_t *>(emb->data);
+        if (!eng->embed_pinned.allocate(emb->nbytes, false, &err)) {
+            throw DsApiError(DS_ERR_OOM, "embed_pinned.allocate failed: " + err);
+        }
+        std::memcpy(eng->embed_pinned.data(), emb->data, emb->nbytes);
+        eng->embed_bf16 = reinterpret_cast<const uint16_t *>(eng->embed_pinned.data());
 
         if (cfg->packed_experts_path && cfg->packed_experts_path[0] != '\0') {
             if (!eng->packed.open(cfg->packed_experts_path, "", &err)) {
@@ -1544,6 +1676,7 @@ ds_status_t ds_engine_create(const ds_engine_config_t *cfg, ds_engine_t **out_en
             if (!ok) {
                 throw DsApiError(DS_ERR_IO, "enable_engram=1 but tables.npz not found");
             }
+            eng->engram_stager.init(eng->st, 16u);
         }
 
         if (!eng->cpu_experts.init(eng->st, 0u, &err)) {
@@ -2132,6 +2265,7 @@ void ds_engine_destroy(ds_engine_t *engine) {
         if (engine->sess.is_silicon()) {
             engine->sess.stop_erisc1();
         }
+        engine->engram_stager.shutdown();
         engine->promoter.shutdown();
         engine->cpu_experts.shutdown();
         engine->sess.close();
