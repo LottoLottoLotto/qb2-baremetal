@@ -558,30 +558,29 @@ struct FastEngramStager {
         }
     }
 
-    void stage_multi(TtQb2Session &sess, size_t nchips, const EngramTables &tables, const ds::DsDramPlan &plan,
-                     const std::vector<uint32_t> &ids, size_t start_pos, uint32_t m_rows) {
+    void stage_multi_ei(TtQb2Session &sess, size_t nchips, const EngramTables &tables, const ds::DsDramPlan &plan,
+                        const std::vector<uint32_t> &ids, size_t start_pos, uint32_t m_rows, uint8_t ei) {
+        if (m_rows == 0u) return;
         misses.clear();
-        PosFill pos_fills[DS_MAX_ROWS * 2u]{};
+        PosFill pos_fills[DS_MAX_ROWS]{};
         uint32_t n_pos_fills = 0u;
         for (uint32_t r = 0u; r < m_rows; ++r) {
-            for (int ei = 0; ei < 2; ++ei) {
-                uint64_t rows[24];
-                tables.compute_rows(ids, start_pos + r, ei, rows);
-                uint16_t *row_dst = stage_multi_buf.data() + (size_t(r) * 2u + size_t(ei)) * ds::DS_ENGRAM_ROW_WIDTH;
-                const size_t pslot = hash_pos_rows(rows);
-                const PosCacheSlot &pc = pos_cache[ei][pslot];
-                if (pc.valid && std::memcmp(pc.rows, rows, sizeof(rows)) == 0) {
-                    std::memcpy(row_dst, pc.bf16, ds::DS_ENGRAM_ROW_WIDTH * sizeof(uint16_t));
-                } else {
-                    for (uint32_t k = 0u; k < 24u; ++k) {
-                        lookup_or_queue(uint8_t(ei), rows[k], row_dst + k * 256u);
-                    }
-                    PosFill &pf = pos_fills[n_pos_fills++];
-                    pf.ei = uint8_t(ei);
-                    pf.slot = pslot;
-                    std::memcpy(pf.rows, rows, sizeof(rows));
-                    pf.src = row_dst;
+            uint64_t rows[24];
+            tables.compute_rows(ids, start_pos + r, int(ei), rows);
+            uint16_t *row_dst = stage_multi_buf.data() + (size_t(r) * 2u + size_t(ei)) * ds::DS_ENGRAM_ROW_WIDTH;
+            const size_t pslot = hash_pos_rows(rows);
+            const PosCacheSlot &pc = pos_cache[ei][pslot];
+            if (pc.valid && std::memcmp(pc.rows, rows, sizeof(rows)) == 0) {
+                std::memcpy(row_dst, pc.bf16, ds::DS_ENGRAM_ROW_WIDTH * sizeof(uint16_t));
+            } else {
+                for (uint32_t k = 0u; k < 24u; ++k) {
+                    lookup_or_queue(ei, rows[k], row_dst + k * 256u);
                 }
+                PosFill &pf = pos_fills[n_pos_fills++];
+                pf.ei = ei;
+                pf.slot = pslot;
+                std::memcpy(pf.rows, rows, sizeof(rows));
+                pf.src = row_dst;
             }
         }
         gather_misses();
@@ -594,13 +593,15 @@ struct FastEngramStager {
 
         const bool parallel = ds::ds_session_parallel_dram_safe(sess);
         constexpr size_t kRowBytes = ds::DS_ENGRAM_ROW_WIDTH * sizeof(uint16_t);
+        const uint32_t dram_addr = plan.embed_in_dram_addr + uint32_t(ei) * 16384u;
+        const uint32_t fence_ch = m_rows - 1u;
         auto upload_chip = [&](uint32_t chip) {
             for (uint32_t r = 0u; r < m_rows; ++r) {
-                for (uint32_t ei = 0u; ei < 2u; ++ei) {
-                    const uint16_t *src = stage_multi_buf.data() + (size_t(r) * 2u + size_t(ei)) * ds::DS_ENGRAM_ROW_WIDTH;
-                    sess.write_dram(chip, r, plan.embed_in_dram_addr + ei * 16384u, src, kRowBytes);
-                }
+                const uint16_t *src = stage_multi_buf.data() + (size_t(r) * 2u + size_t(ei)) * ds::DS_ENGRAM_ROW_WIDTH;
+                sess.write_dram(chip, r, dram_addr, src, kRowBytes);
             }
+            uint32_t fence_u32 = 0u;
+            sess.read_dram(chip, fence_ch, dram_addr, &fence_u32, sizeof(fence_u32));
         };
         if (nchips == 4u) {
             ds::ds_chip_upload_pool().run_4chip(parallel, [&](uint32_t chip, uint8_t * /*staging*/) {
@@ -609,6 +610,12 @@ struct FastEngramStager {
         } else {
             for (size_t chip = 0u; chip < nchips; ++chip) upload_chip(uint32_t(chip));
         }
+    }
+
+    void stage_multi(TtQb2Session &sess, size_t nchips, const EngramTables &tables, const ds::DsDramPlan &plan,
+                     const std::vector<uint32_t> &ids, size_t start_pos, uint32_t m_rows) {
+        stage_multi_ei(sess, nchips, tables, plan, ids, start_pos, m_rows, 0u);
+        stage_multi_ei(sess, nchips, tables, plan, ids, start_pos, m_rows, 1u);
     }
 
     void stage_striped(TtQb2Session &sess, size_t nchips, const EngramTables &tables, const ds::DsDramPlan &plan,
@@ -666,6 +673,10 @@ struct FastEngramStager {
                     sess.write_dram(chip, ch, dram_addr, stage_ch[ei][ch].data(),
                                     stage_ch[ei][ch].size() * sizeof(uint16_t));
                 }
+            }
+            if (total_rows > 0u) {
+                uint32_t fence_u32 = 0u;
+                sess.read_dram(chip, 0u, plan.scratch_dram_addr + offs[1], &fence_u32, sizeof(fence_u32));
             }
         };
         if (nchips == 4u) {
@@ -1004,13 +1015,17 @@ struct ds_engine {
         return DS_OK;
     }
 
-    void stage_engram_rows_multi(const std::vector<uint32_t> &ids, size_t start_pos, uint32_t m_rows) {
+    void stage_engram_rows_multi_ei(const std::vector<uint32_t> &ids, size_t start_pos, uint32_t m_rows, uint8_t ei) {
         if (!enable_engram || !engram_tables.loaded || !has_weights || !engram_stager.ready) return;
-        engram_stager.stage_multi(sess, nchips, engram_tables, plan, ids, start_pos, m_rows);
+        if (ei == 0u && active_layers <= 1u) return;
+        if (ei == 1u && active_layers <= 14u) return;
+        engram_stager.stage_multi_ei(sess, nchips, engram_tables, plan, ids, start_pos, m_rows, ei);
     }
 
     void stage_engram_rows_pf32(const std::vector<uint32_t> &ids, size_t start_pos, uint32_t m_rows) {
-        if (!enable_engram || !engram_tables.loaded || !has_weights || !engram_stager.ready) return;
+        if (!enable_engram || !engram_tables.loaded || !has_weights || !engram_stager.ready || active_layers <= 1u) {
+            return;
+        }
         engram_stager.stage_striped(sess, nchips, engram_tables, plan, ids, start_pos, m_rows,
                                     DS_PF32_ENGRAM_L1_OFF, DS_PF32_ENGRAM_L14_OFF);
     }
@@ -1131,7 +1146,6 @@ struct ds_engine {
 
     uint32_t run_prefill_32_chunk(const std::vector<uint32_t> &all_ids, uint32_t pos_base, uint32_t m_rows,
                                   bool do_lm, uint32_t extra_pf_flags = 0u) {
-        stage_engram_rows_pf32(all_ids, pos_base, m_rows);
         const bool parallel = ds::ds_session_parallel_dram_safe(sess);
         for (uint32_t r = 0u; r < m_rows; ++r) {
             const uint32_t tok = all_ids[pos_base + r];
@@ -1170,6 +1184,8 @@ struct ds_engine {
             sess.write_l1(chp, lead[chp], DS_L1_STEP_MB_ADDR + 8u, reinterpret_cast<const uint8_t *>(&cmd) + 8u, 56u);
             sess.write_l1_u32(chp, lead[chp], DS_L1_STEP_MB_ADDR, step_seq);
         }
+        // Stage-34A: Overlap striped L1+L14 Engram staging with Layer 0 execution!
+        stage_engram_rows_pf32(all_ids, pos_base, m_rows);
         service_router_handshakes_pf32(m_rows, active_layers);
         if (!wait_done(sess, lead, nchips, step_seq, sess.is_silicon() ? 60000 : 120000)) {
             throw DsApiError(DS_ERR_DEVICE, "Timeout waiting for DS_OP_STEP_PREFILL_32");
@@ -1181,7 +1197,9 @@ struct ds_engine {
     }
 
     void stage_engram_rows_pf256(const std::vector<uint32_t> &ids, size_t start_pos, uint32_t total_rows) {
-        if (!enable_engram || !engram_tables.loaded || !has_weights || !engram_stager.ready) return;
+        if (!enable_engram || !engram_tables.loaded || !has_weights || !engram_stager.ready || active_layers <= 1u) {
+            return;
+        }
         engram_stager.stage_striped(sess, nchips, engram_tables, plan, ids, start_pos, total_rows,
                                     DS_PF256_ENGRAM_L1_OFF, DS_PF256_ENGRAM_L14_OFF);
     }
@@ -1334,7 +1352,6 @@ struct ds_engine {
 
     uint32_t run_prefill_256_chunk(const std::vector<uint32_t> &all_ids, uint32_t pos_base, uint32_t total_rows,
                                    bool do_lm, uint32_t extra_pf_flags = 0u) {
-        stage_engram_rows_pf256(all_ids, pos_base, total_rows);
         const bool parallel = ds::ds_session_parallel_dram_safe(sess);
 
         std::vector<uint16_t> ch_emb[8];
@@ -1385,6 +1402,8 @@ struct ds_engine {
             sess.write_l1(chp, lead[chp], DS_L1_STEP_MB_ADDR + 8u, reinterpret_cast<const uint8_t *>(&cmd) + 8u, 56u);
             sess.write_l1_u32(chp, lead[chp], DS_L1_STEP_MB_ADDR, step_seq);
         }
+        // Stage-34A: Overlap striped L1+L14 Engram staging with Layer 0 execution!
+        stage_engram_rows_pf256(all_ids, pos_base, total_rows);
         service_router_handshakes_pf256(total_rows, active_layers, use_pcie_cpu_miss);
         if (!wait_done(sess, lead, nchips, step_seq, sess.is_silicon() ? 120000 : 240000)) {
             throw DsApiError(DS_ERR_DEVICE, "Timeout waiting for DS_OP_STEP_PREFILL_256");
@@ -1435,7 +1454,8 @@ struct ds_engine {
         return last_tok;
     }
 
-    void service_router_handshakes(uint32_t m_rows, uint32_t num_layers) {
+    void service_router_handshakes(uint32_t m_rows, uint32_t num_layers,
+                                   const std::function<void()> &stage_l14_fn = nullptr) {
         constexpr uint32_t kRtrOff = uint32_t(offsetof(DsStepMailbox, router_seq));
         constexpr uint32_t kRtrEnd = uint32_t(offsetof(DsStepMailbox, _pad_rtr));
         alignas(16) uint8_t rtr_buf[kRtrEnd - kRtrOff]{};
@@ -1444,8 +1464,13 @@ struct ds_engine {
             dec_cold_tasks.resize(DS_MAX_UNIQUE_EXPERTS);
         }
         uint32_t ack_buf[2u + DS_MAX_UNIQUE_EXPERTS]{};
+        bool l14_staged = !static_cast<bool>(stage_l14_fn);
 
         for (uint32_t l = 0u; l < num_layers; ++l) {
+            if (l == 13u && !l14_staged) {
+                stage_l14_fn();
+                l14_staged = true;
+            }
             ++rseq;
             if (!wait_router_seq(sess, lead, nchips, rseq, timeout_ms)) {
                 throw DsApiError(DS_ERR_DEVICE, "Timeout waiting for router_seq at layer " + std::to_string(l));
@@ -1514,6 +1539,11 @@ struct ds_engine {
                                   rseq);
             }
 
+            if (num_cold == 0u && l < 13u && !l14_staged) {
+                stage_l14_fn();
+                l14_staged = true;
+            }
+
             if (num_cold > 0u) {
                 if (host_dma.ptr != nullptr) {
                     std::atomic_thread_fence(std::memory_order_acquire);
@@ -1536,7 +1566,6 @@ struct ds_engine {
 
     uint32_t run_b1_step(const std::vector<uint32_t> &all_ids, uint32_t pos, uint32_t tok, bool do_lm,
                          float *out_logits, size_t logits_cap) {
-        stage_engram_rows_multi(all_ids, pos, 1u);
         const uint16_t *row = get_embed_row(tok);
         for (uint32_t s = 0u; s < 4u; ++s) {
             std::memcpy(x_in_b1.data() + size_t(s) * DS_DIM, row, DS_DIM * sizeof(uint16_t));
@@ -1555,7 +1584,9 @@ struct ds_engine {
             sess.write_l1(r, lead[r], DS_L1_STEP_MB_ADDR + 8u, reinterpret_cast<const uint8_t *>(&cmd) + 8u, 56u);
             sess.write_l1_u32(r, lead[r], DS_L1_STEP_MB_ADDR, step_seq);
         }
-        service_router_handshakes(1u, active_layers);
+        stage_engram_rows_multi_ei(all_ids, pos, 1u, 0u);
+        service_router_handshakes(1u, active_layers,
+                                  [&]() { stage_engram_rows_multi_ei(all_ids, pos, 1u, 1u); });
         if (!wait_done(sess, lead, nchips, step_seq, sess.is_silicon() ? 15000 : 120000)) {
             throw DsApiError(DS_ERR_DEVICE, "Timeout waiting for B=1 decode step");
         }
@@ -1618,6 +1649,10 @@ struct ds_engine {
                 return sess.read_l1_u32(0u, lead[0],
                                         DS_L1_STEP_MB_ADDR + uint32_t(offsetof(DsStepMailbox, done))) == step_seq;
             };
+            if (enable_engram && engram_tables.loaded && engram_stager.ready && pos_base > 0u &&
+                pos_base <= history_tokens.size() && !dspark_done()) {
+                engram_stager.prewarm_pos(engram_tables, history_tokens, size_t(pos_base - 1u));
+            }
             if (promoter.is_ready() && !promoter.is_disabled()) {
                 uint32_t flushed_so_far = 0u;
                 if (flush_cap > 0u && promoter.ready_count() > 0u && !dspark_done()) {
@@ -1650,10 +1685,6 @@ struct ds_engine {
                     *flushed_in_draft_out = flushed_so_far;
                 }
             }
-            if (enable_engram && engram_tables.loaded && engram_stager.ready && pos_base > 0u &&
-                pos_base <= history_tokens.size() && !dspark_done()) {
-                engram_stager.prewarm_pos(engram_tables, history_tokens, size_t(pos_base - 1u));
-            }
             if (promoter.is_ready() && !promoter.is_disabled() && !dspark_done()) {
                 uint16_t ul = 0u;
                 uint16_t ue = 0u;
@@ -1680,7 +1711,6 @@ struct ds_engine {
     void run_verify_multi(const std::vector<uint32_t> &ctx_with_batch, uint32_t pos_base,
                           const std::array<uint32_t, 6> &batch_toks, uint32_t m_rows, bool do_lm,
                           std::array<uint32_t, 6> &verified_out) {
-        stage_engram_rows_multi(ctx_with_batch, pos_base, m_rows);
         for (uint32_t r = 0u; r < m_rows; ++r) {
             const uint16_t *row = get_embed_row(batch_toks[r]);
             std::memcpy(x_in_multi.data() + size_t(r) * DS_DIM, row, DS_DIM * sizeof(uint16_t));
@@ -1700,7 +1730,10 @@ struct ds_engine {
             sess.write_l1(chp, lead[chp], DS_L1_STEP_MB_ADDR + 8u, reinterpret_cast<const uint8_t *>(&cmd) + 8u, 56u);
             sess.write_l1_u32(chp, lead[chp], DS_L1_STEP_MB_ADDR, step_seq);
         }
-        service_router_handshakes(m_rows, active_layers);
+        // Stage-34A: Overlap L1 Engram (ei=0) with Layer 0, and L14 Engram (ei=1) inside L0..L13!
+        stage_engram_rows_multi_ei(ctx_with_batch, pos_base, m_rows, 0u);
+        service_router_handshakes(m_rows, active_layers,
+                                  [&]() { stage_engram_rows_multi_ei(ctx_with_batch, pos_base, m_rows, 1u); });
         if (!wait_done(sess, lead, nchips, step_seq, sess.is_silicon() ? 30000 : 120000)) {
             throw DsApiError(DS_ERR_DEVICE, "Timeout waiting for multi-row verify");
         }

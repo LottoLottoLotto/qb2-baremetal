@@ -717,6 +717,11 @@ static inline void noc_drain_all() {
     for (uint32_t i = 0u; i < sizeof(DsWorkerMailbox) / 4u; ++i) {
         mb_w[i] = 0u;
     }
+    // Stage-34C: Zero 18-core subgroup barrier slots [0x03A900..0x03AA30) (76 uint32_t = 304 B).
+    auto *u18_sync = (volatile uint32_t *)0x03A900u;
+    for (uint32_t i = 0u; i < 76u; ++i) {
+        u18_sync[i] = 0u;
+    }
 
     const uint32_t sr0 = PHYS_RD32(kSoftReset);
     PHYS_WR32(kSoftReset, sr0 | kSubResetBits);

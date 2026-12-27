@@ -551,30 +551,29 @@ struct FastEngramStager {
         }
     }
 
-    void stage_multi(TtQb2Session &sess, const EngramTables &tables, const ds::DsDramPlan &plan,
-                     const std::vector<uint32_t> &ids, size_t start_pos, uint32_t m_rows) {
+    void stage_multi_ei(TtQb2Session &sess, const EngramTables &tables, const ds::DsDramPlan &plan,
+                        const std::vector<uint32_t> &ids, size_t start_pos, uint32_t m_rows, uint8_t ei) {
+        if (m_rows == 0u) return;
         misses.clear();
-        PosFill pos_fills[DS_MAX_ROWS * 2u]{};
+        PosFill pos_fills[DS_MAX_ROWS]{};
         uint32_t n_pos_fills = 0u;
         for (uint32_t r = 0u; r < m_rows; ++r) {
-            for (int ei = 0; ei < 2; ++ei) {
-                uint64_t rows[24];
-                tables.compute_rows(ids, start_pos + r, ei, rows);
-                uint16_t *row_dst = stage_multi_buf.data() + (size_t(r) * 2u + size_t(ei)) * ds::DS_ENGRAM_ROW_WIDTH;
-                const size_t pslot = hash_pos_rows(rows);
-                const PosCacheSlot &pc = pos_cache[ei][pslot];
-                if (pc.valid && std::memcmp(pc.rows, rows, sizeof(rows)) == 0) {
-                    std::memcpy(row_dst, pc.bf16, ds::DS_ENGRAM_ROW_WIDTH * sizeof(uint16_t));
-                } else {
-                    for (uint32_t k = 0u; k < 24u; ++k) {
-                        lookup_or_queue(uint8_t(ei), rows[k], row_dst + k * 256u);
-                    }
-                    PosFill &pf = pos_fills[n_pos_fills++];
-                    pf.ei = uint8_t(ei);
-                    pf.slot = pslot;
-                    std::memcpy(pf.rows, rows, sizeof(rows));
-                    pf.src = row_dst;
+            uint64_t rows[24];
+            tables.compute_rows(ids, start_pos + r, int(ei), rows);
+            uint16_t *row_dst = stage_multi_buf.data() + (size_t(r) * 2u + size_t(ei)) * ds::DS_ENGRAM_ROW_WIDTH;
+            const size_t pslot = hash_pos_rows(rows);
+            const PosCacheSlot &pc = pos_cache[ei][pslot];
+            if (pc.valid && std::memcmp(pc.rows, rows, sizeof(rows)) == 0) {
+                std::memcpy(row_dst, pc.bf16, ds::DS_ENGRAM_ROW_WIDTH * sizeof(uint16_t));
+            } else {
+                for (uint32_t k = 0u; k < 24u; ++k) {
+                    lookup_or_queue(ei, rows[k], row_dst + k * 256u);
                 }
+                PosFill &pf = pos_fills[n_pos_fills++];
+                pf.ei = ei;
+                pf.slot = pslot;
+                std::memcpy(pf.rows, rows, sizeof(rows));
+                pf.src = row_dst;
             }
         }
         gather_misses();
@@ -587,14 +586,22 @@ struct FastEngramStager {
 
         const bool parallel = ds::ds_session_parallel_dram_safe(sess);
         constexpr size_t kRowBytes = ds::DS_ENGRAM_ROW_WIDTH * sizeof(uint16_t);
+        const uint32_t dram_addr = plan.embed_in_dram_addr + uint32_t(ei) * 16384u;
+        const uint32_t fence_ch = m_rows - 1u;
         ds::ds_chip_upload_pool().run_4chip(parallel, [&](uint32_t chip, uint8_t * /*staging*/) {
             for (uint32_t r = 0u; r < m_rows; ++r) {
-                for (uint32_t ei = 0u; ei < 2u; ++ei) {
-                    const uint16_t *src = stage_multi_buf.data() + (size_t(r) * 2u + size_t(ei)) * ds::DS_ENGRAM_ROW_WIDTH;
-                    sess.write_dram(chip, r, plan.embed_in_dram_addr + ei * 16384u, src, kRowBytes);
-                }
+                const uint16_t *src = stage_multi_buf.data() + (size_t(r) * 2u + size_t(ei)) * ds::DS_ENGRAM_ROW_WIDTH;
+                sess.write_dram(chip, r, dram_addr, src, kRowBytes);
             }
+            uint32_t fence_u32 = 0u;
+            sess.read_dram(chip, fence_ch, dram_addr, &fence_u32, sizeof(fence_u32));
         });
+    }
+
+    void stage_multi(TtQb2Session &sess, const EngramTables &tables, const ds::DsDramPlan &plan,
+                     const std::vector<uint32_t> &ids, size_t start_pos, uint32_t m_rows) {
+        stage_multi_ei(sess, tables, plan, ids, start_pos, m_rows, 0u);
+        stage_multi_ei(sess, tables, plan, ids, start_pos, m_rows, 1u);
     }
 
     void stage_striped(TtQb2Session &sess, const EngramTables &tables, const ds::DsDramPlan &plan,
@@ -652,6 +659,10 @@ struct FastEngramStager {
                     sess.write_dram(chip, ch, dram_addr, stage_ch[ei][ch].data(),
                                     stage_ch[ei][ch].size() * sizeof(uint16_t));
                 }
+            }
+            if (total_rows > 0u) {
+                uint32_t fence_u32 = 0u;
+                sess.read_dram(chip, 0u, plan.scratch_dram_addr + offs[1], &fence_u32, sizeof(fence_u32));
             }
         });
     }
@@ -3446,7 +3457,8 @@ int main(int argc, char **argv) {
 
         auto service_router_handshakes = [&](uint32_t m_rows, uint32_t pos_dbg, uint32_t &uniq_sum_out,
                                              uint64_t &hits_out, uint64_t &cpu_misses_out,
-                                             CpuMissTiming &cpu_timing_out) {
+                                             CpuMissTiming &cpu_timing_out,
+                                             const std::function<void()> &stage_l14_fn = nullptr) {
             uniq_sum_out = 0u;
             const auto &slot_tbl = store.slot_table();
             constexpr uint32_t kRtrOff = uint32_t(offsetof(DsStepMailbox, router_seq));
@@ -3456,8 +3468,13 @@ int main(int argc, char **argv) {
                               offsetof(DsStepMailbox, slot_addrs) == offsetof(DsStepMailbox, missing_mask) + 8u,
                           "missing_mask, missing_mask_hi, slot_addrs must be contiguous");
             uint32_t ack_buf[2u + DS_MAX_UNIQUE_EXPERTS]{};
+            bool l14_staged = !static_cast<bool>(stage_l14_fn);
 
             for (uint32_t l = 0u; l < DS_NUM_LAYERS; ++l) {
+                if (l == 13u && !l14_staged) {
+                    stage_l14_fn();
+                    l14_staged = true;
+                }
                 ++rseq;
                 const auto t_p0 = std::chrono::steady_clock::now();
                 if (!wait_router_seq(sess, lead, 4u, rseq, 10000)) {
@@ -3527,6 +3544,12 @@ int main(int argc, char **argv) {
                 }
                 const auto t_p2 = std::chrono::steady_clock::now();
                 cpu_timing_out.rtr_mmio_ms += std::chrono::duration<double, std::milli>(t_p2 - t_p1).count();
+
+                // Stage-34A: Stage L14 Engram (ei=1) on the first zero-cold-miss layer in 0..12 while chips run MoE!
+                if (num_cold == 0u && l < 13u && !l14_staged) {
+                    stage_l14_fn();
+                    l14_staged = true;
+                }
 
                 // Compute cold misses on Zen-5 AVX-512 in parallel while the 4 chips run shared + hit MXFP4!
                 if (num_cold > 0u) {
@@ -3628,13 +3651,16 @@ int main(int argc, char **argv) {
                 sess.write_l1(r, lead[r], DS_L1_STEP_MB_ADDR + 8u, reinterpret_cast<const uint8_t *>(&cmd) + 8u, 56u);
                 sess.write_l1_u32(r, lead[r], DS_L1_STEP_MB_ADDR, step_seq);
             }
-            // Stage-28: Flush-first + interleaved (pack 2 -> flush 2) + pos_base Engram prewarm inside
-            // DSpark's 11-16 ms dead host window (DSpark never touches plan.expert_pool_dram_addr!).
+            // Stage-28 + Stage-34A: Prewarm pos_base-1 Engram FIRST (so r=0 is always cached!), then
+            // flush-first + interleaved (pack 2 -> flush 2) inside DSpark's dead host window!
             if (sess.is_silicon()) {
                 auto dspark_done = [&]() {
                     return sess.read_l1_u32(0u, lead[0],
                                             DS_L1_STEP_MB_ADDR + uint32_t(offsetof(DsStepMailbox, done))) == step_seq;
                 };
+                if (prewarm_ids != nullptr && pos_base > 0u && pos_base <= prewarm_ids->size() && !dspark_done()) {
+                    engram_stager.prewarm_pos(tables, *prewarm_ids, size_t(pos_base - 1u));
+                }
                 if (!promoter.is_disabled()) {
                     uint32_t flushed_so_far = 0u;
                     if (flush_cap > 0u && promoter.ready_count() > 0u && !dspark_done()) {
@@ -3665,9 +3691,6 @@ int main(int argc, char **argv) {
                     if (flushed_in_draft_out != nullptr) {
                         *flushed_in_draft_out = flushed_so_far;
                     }
-                }
-                if (prewarm_ids != nullptr && pos_base > 0u && pos_base <= prewarm_ids->size() && !dspark_done()) {
-                    engram_stager.prewarm_pos(tables, *prewarm_ids, size_t(pos_base - 1u));
                 }
                 if (!promoter.is_disabled() && !dspark_done()) {
                     uint16_t ul = 0u;
@@ -3701,8 +3724,7 @@ int main(int argc, char **argv) {
                                     std::array<uint32_t, 6> &verified_out, StepProfMs &pm, uint32_t &uniq_sum_out,
                                     uint64_t &hits_out, uint64_t &cpu_misses_out, CpuMissTiming &cpu_timing_out,
                                     double *vfy_wall_ms_out = nullptr) {
-            const auto t_eg0 = std::chrono::steady_clock::now();
-            engram_stager.stage_multi(sess, tables, plan, ctx_with_batch, pos_base, m_rows);
+            const auto t_vfy0 = std::chrono::steady_clock::now();
             for (uint32_t r = 0u; r < m_rows; ++r) {
                 std::memcpy(x_in_multi.data() + size_t(r) * DS_DIM,
                             embed_bf16 + size_t(batch_toks[r]) * DS_DIM, DS_DIM * sizeof(uint16_t));
@@ -3711,8 +3733,6 @@ int main(int argc, char **argv) {
                 sess.write_l1(chp, lead[chp], DS_L1_X_ACT_ADDR, x_in_multi.data(),
                               size_t(m_rows) * DS_DIM * sizeof(uint16_t));
             }
-            const auto t_vfy0 = std::chrono::steady_clock::now();
-            cpu_timing_out.engram_stage_ms += std::chrono::duration<double, std::milli>(t_vfy0 - t_eg0).count();
             ++step_seq;
             DsStepMailbox cmd{};
             cmd.op = DS_OP_STEP_DECODE_40L;
@@ -3724,7 +3744,19 @@ int main(int argc, char **argv) {
                 sess.write_l1(chp, lead[chp], DS_L1_STEP_MB_ADDR + 8u, reinterpret_cast<const uint8_t *>(&cmd) + 8u, 56u);
                 sess.write_l1_u32(chp, lead[chp], DS_L1_STEP_MB_ADDR, step_seq);
             }
-            service_router_handshakes(m_rows, pos_base, uniq_sum_out, hits_out, cpu_misses_out, cpu_timing_out);
+            // Stage-34A: Overlap L1 Engram (ei=0) with Layer 0 Steps 1..6, and L14 Engram (ei=1) inside L0..L13!
+            {
+                const auto t_eg0 = std::chrono::steady_clock::now();
+                engram_stager.stage_multi_ei(sess, tables, plan, ctx_with_batch, pos_base, m_rows, 0u);
+                cpu_timing_out.engram_stage_ms +=
+                    std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_eg0).count();
+            }
+            service_router_handshakes(m_rows, pos_base, uniq_sum_out, hits_out, cpu_misses_out, cpu_timing_out, [&]() {
+                const auto t_eg1 = std::chrono::steady_clock::now();
+                engram_stager.stage_multi_ei(sess, tables, plan, ctx_with_batch, pos_base, m_rows, 1u);
+                cpu_timing_out.engram_stage_ms +=
+                    std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_eg1).count();
+            });
             if (!wait_done(sess, lead, 4u, step_seq, 30000)) {
                 throw std::runtime_error("Timeout waiting for multi-row verify (m_rows=" + std::to_string(m_rows) +
                                          ") at pos=" + std::to_string(pos_base));
@@ -3990,11 +4022,7 @@ int main(int argc, char **argv) {
                                         bool do_lm, StepProfMs &pm, uint32_t &uniq_sum_out, uint64_t &hits_out,
                                         uint64_t &cpu_misses_out, CpuMissTiming &cpu_timing_out,
                                         uint32_t extra_pf_flags = 0u) -> uint32_t {
-            const auto t_eg0 = std::chrono::steady_clock::now();
-            engram_stager.stage_striped(sess, tables, plan, all_ids, pos_base, m_rows, DS_PF32_ENGRAM_L1_OFF,
-                                        DS_PF32_ENGRAM_L14_OFF);
             const auto t_em0 = std::chrono::steady_clock::now();
-            cpu_timing_out.engram_stage_ms += std::chrono::duration<double, std::milli>(t_em0 - t_eg0).count();
             const bool parallel = ds::ds_session_parallel_dram_safe(sess);
             std::vector<uint16_t> ch_emb[8];
             for (uint32_t ch = 0u; ch < 8u; ++ch) {
@@ -4027,6 +4055,14 @@ int main(int argc, char **argv) {
             for (size_t chp = 0; chp < 4; ++chp) {
                 sess.write_l1(chp, lead[chp], DS_L1_STEP_MB_ADDR + 8u, reinterpret_cast<const uint8_t *>(&cmd) + 8u, 56u);
                 sess.write_l1_u32(chp, lead[chp], DS_L1_STEP_MB_ADDR, step_seq);
+            }
+            // Stage-34A: Overlap striped L1+L14 Engram staging with Layer 0 execution!
+            {
+                const auto t_eg0 = std::chrono::steady_clock::now();
+                engram_stager.stage_striped(sess, tables, plan, all_ids, pos_base, m_rows, DS_PF32_ENGRAM_L1_OFF,
+                                            DS_PF32_ENGRAM_L14_OFF);
+                cpu_timing_out.engram_stage_ms +=
+                    std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_eg0).count();
             }
             service_router_handshakes_pf32(m_rows, pos_base, uniq_sum_out, hits_out, cpu_misses_out, cpu_timing_out);
             if (!wait_done(sess, lead, 4u, step_seq, 60000)) {
@@ -4318,11 +4354,7 @@ int main(int argc, char **argv) {
                                          bool do_lm, StepProfMs &pm, uint32_t &uniq_sum_out, uint64_t &hits_out,
                                          uint64_t &cpu_misses_out, CpuMissTiming &cpu_timing_out,
                                          uint32_t extra_pf_flags = 0u) -> uint32_t {
-            const auto t_eg0 = std::chrono::steady_clock::now();
-            engram_stager.stage_striped(sess, tables, plan, all_ids, pos_base, total_rows, DS_PF256_ENGRAM_L1_OFF,
-                                        DS_PF256_ENGRAM_L14_OFF);
             const auto t_em0 = std::chrono::steady_clock::now();
-            cpu_timing_out.engram_stage_ms += std::chrono::duration<double, std::milli>(t_em0 - t_eg0).count();
             const bool parallel = ds::ds_session_parallel_dram_safe(sess);
             std::vector<uint16_t> ch_emb[8];
             for (uint32_t ch = 0u; ch < 8u; ++ch) {
@@ -4357,6 +4389,14 @@ int main(int argc, char **argv) {
             for (size_t chp = 0; chp < 4; ++chp) {
                 sess.write_l1(chp, lead[chp], DS_L1_STEP_MB_ADDR + 8u, reinterpret_cast<const uint8_t *>(&cmd) + 8u, 56u);
                 sess.write_l1_u32(chp, lead[chp], DS_L1_STEP_MB_ADDR, step_seq);
+            }
+            // Stage-34A: Overlap striped L1+L14 Engram staging with Layer 0 execution (~95-190 ms window)!
+            {
+                const auto t_eg0 = std::chrono::steady_clock::now();
+                engram_stager.stage_striped(sess, tables, plan, all_ids, pos_base, total_rows, DS_PF256_ENGRAM_L1_OFF,
+                                            DS_PF256_ENGRAM_L14_OFF);
+                cpu_timing_out.engram_stage_ms +=
+                    std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_eg0).count();
             }
             service_router_handshakes_pf256(total_rows, pos_base, uniq_sum_out, hits_out, cpu_misses_out,
                                             cpu_timing_out, use_pcie_cpu_miss);
@@ -4433,9 +4473,10 @@ int main(int argc, char **argv) {
                 prefill_prof_out.mxfp4_exp, prefill_prof_out.mxfp4_mm,
                 prefill_prof_out.engram, prefill_prof_out.lmhead, prefill_prof_out.eth, prefill_prof_out.wait);
             const double host_oh = wall_ms - prefill_prof_out.tot;
-            std::printf("  [%s Timing Audit] host_overhead=%.1f ms (engram_stage=%.1f embed_stage=%.1f other=%.1f)\n",
-                        tag, host_oh, cpu_t_acc.engram_stage_ms, cpu_t_acc.embed_stage_ms,
-                        host_oh - cpu_t_acc.engram_stage_ms - cpu_t_acc.embed_stage_ms);
+            std::printf(
+                "  [%s Timing Audit] host_overhead=%.1f ms (embed_stage=%.1f other=%.1f | engram_stage_ovl=%.1f)\n",
+                tag, host_oh, cpu_t_acc.embed_stage_ms, host_oh - cpu_t_acc.embed_stage_ms,
+                cpu_t_acc.engram_stage_ms);
             return cur_tok;
         };
 

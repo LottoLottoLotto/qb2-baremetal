@@ -283,8 +283,10 @@ static float g_pf32_engram_gates[DS_PF32_MAX_ROWS][4];
                 const uint32_t dst_lead = out_base + global_s * strip_out_b;
                 if (c.core_rank == 0u) {
                     memcpy((void *)dst_lead, (const void *)out_slot, strip_out_b);
-                } else {
+                } else if ((c.core_rank & 1u) == 0u) {
                     noc0_write_sync(c.lead_coord, dst_lead, out_slot, strip_out_b);
+                } else {
+                    noc1_write_sync(c.lead_noc1_coord, dst_lead, out_slot, strip_out_b, vc);
                 }
             }
             ++out_done;
@@ -4890,8 +4892,8 @@ static inline void pf32_pack_w2_active_dual(float *dst, const float *out_ring, u
     }
 }
 
-// Stage-15A + Stage-18B: 18-core Dual-NOC h_norm read & Dual-RISC local B8 tiling for `sub` (2..16) active rows.
-// Even rows on NOC0 (dram_noc0), odd rows on NOC1 (dram_noc1); K-tiles split 50/50 between BRISC and NCRISC!
+// Stage-15A + Stage-18B + Stage-34C: 18-core NIU-balanced (3:1 NOC0:NOC1) h_norm read & Dual-RISC local B8 tiling
+// for `sub` (2..16) active rows. Matches the 24:8 NOC0:NOC1 DRAM NIU ratio; K-tiles split 50/50 BRISC/NCRISC!
 [[gnu::noinline, gnu::optimize("Os")]] static void pf256_parallel_tile_hnorm_slice(const uint16_t *act_rows,
                                                                                    uint32_t sub, uint32_t ot,
                                                                                    uint32_t vc) {
@@ -4909,7 +4911,7 @@ static inline void pf32_pack_w2_active_dual(float *dst, const float *out_ring, u
         const uint32_t r_g = uint32_t(act_rows[i]);
         const uint32_t src_addr = scr + DS_PF256_HNORM_OFF + (r_g >> 3) * (DS_DIM * 2u) + kt0 * 32u;
         const uint32_t dst_l1 = DS_L1_SCRATCH_ADDR + i * col_bytes;
-        if ((i & 1u) == 0u) {
+        if ((i & 3u) != 3u) {
             noc0_read_chunked(c.dram_noc0[r_g & 7u], src_addr, dst_l1, col_bytes, 0u, vc, rd0);
         } else {
             noc1_read_chunked(c.dram_noc1[r_g & 7u], src_addr, dst_l1, col_bytes, 0u, vc, rd1);
@@ -4922,6 +4924,60 @@ static inline void pf32_pack_w2_active_dual(float *dst, const float *out_ring, u
 
     pf32_tile_b8_groups_dual((const uint16_t *)DS_L1_SCRATCH_ADDR, k_in_sub, sub, kt_cnt,
                              kPf256L1ActWork + kt0 * 256u, 81920u);
+}
+
+// Stage-34C: Independent 18-core subgroup barrier for expert u (cores [u*18 .. u*18+17]) using unused L1
+// [0x03A900..0x03AA30) (zeroed in boot_workers). Eliminates chip-wide 120-core sync_chip() serialization
+// across the 6 independent experts in pf256_run_mxfp4_batch Phase 1!
+static uint32_t g_u18_sync_epoch = 0u;
+constexpr uint32_t kPf256U18GoAddr = 0x03A900u;   //  16 B: subgroup go epoch
+constexpr uint32_t kPf256U18ArrAddr = 0x03A910u;  // 288 B: 18 x 16 B subgroup arrival slots
+
+[[gnu::noinline, gnu::optimize("Os")]] static void pf256_sync_u18(uint32_t u, uint32_t ot) {
+    noc_drain_all();
+    const volatile DsDecodeConfig &c = cfg_ro();
+    const uint32_t epoch = ++g_u18_sync_epoch;
+    const uint32_t u_base = u * DS_MOE_HIDDEN_TILES_CHIP;
+    volatile uint32_t *go_ptr = (volatile uint32_t *)kPf256U18GoAddr;
+    if (ot == 0u) {
+        for (uint32_t s = 1u; s < DS_MOE_HIDDEN_TILES_CHIP; ++s) {
+            volatile uint32_t *arr = (volatile uint32_t *)(kPf256U18ArrAddr + s * 16u);
+            while (*arr != epoch) {
+                FENCE();
+            }
+        }
+        *go_ptr = epoch;
+        FENCE();
+        uint32_t wr0 = PHYS_RD32(kNoc0WrAck);
+        uint32_t wr1 = PHYS_RD32(kNoc1WrAck);
+        for (uint32_t s = 1u; s < DS_MOE_HIDDEN_TILES_CHIP; ++s) {
+            const uint32_t dst_coord = c.all_coords[u_base + s];
+            if ((s & 1u) == 0u) {
+                noc0_write_async(dst_coord, kPf256U18GoAddr, kPf256U18GoAddr, 4u, 9u, s & 3u);
+                ++wr0;
+            } else {
+                noc1_write_async(dst_coord, kPf256U18GoAddr, kPf256U18GoAddr, 4u, 9u, s & 3u);
+                ++wr1;
+            }
+        }
+        noc0_wait_wr_ack(wr0, 9u);
+        noc1_wait_wr_ack(wr1, 9u);
+        g_noc0_active &= ~(1u << 9u);
+        g_noc1_active &= ~(1u << 9u);
+    } else {
+        *(volatile uint32_t *)kPf256U18ArrAddr = epoch;
+        FENCE();
+        const uint32_t lead_u_coord = c.all_coords[u_base];
+        if ((ot & 1u) == 0u) {
+            noc0_write_sync(lead_u_coord, kPf256U18ArrAddr + ot * 16u, kPf256U18ArrAddr, 4u);
+        } else {
+            noc1_write_sync(lead_u_coord, kPf256U18ArrAddr + ot * 16u, kPf256U18ArrAddr, 4u, ot & 3u);
+        }
+        while (*go_ptr != epoch) {
+            FENCE();
+        }
+    }
+    FENCE();
 }
 
 // Stage-15A + Stage-18B: Staggered 18-core Dual-NOC L1 all-gather for tiled h_norm!
@@ -5023,11 +5079,7 @@ static inline void pf32_pack_w2_active_dual(float *dst, const float *out_ring, u
         auto *h_stg = (uint16_t *)kPf256L1HStg;
 
         if (max_na_batch <= 16u) {
-            // Fast path: all experts in this batch have na <= 16 -> single 18-core parallel tile + staggered all-gather!
-            if (rank < p1_tasks && slot_addr != 0u && na > 1u) {
-                pf256_parallel_tile_hnorm_slice(u_rows, na, ot, vc);
-            }
-            sync_chip();
+            // Fast path: all experts in this batch have na <= 16 -> per-expert 18-core subgroup barrier!
             if (rank < p1_tasks) {
                 if (slot_addr == 0u || na == 0u) {
                     if (na > 0u) memset((void *)h_stg, 0, na * 64u);
@@ -5040,6 +5092,8 @@ static inline void pf32_pack_w2_active_dual(float *dst, const float *out_ring, u
                     mxfp4_swiglu_b1_o2(h_stg, (const float *)DS_L1_OUT_RING_ADDR,
                                        (const float *)(DS_L1_OUT_RING_ADDR + 128u), u_w[0]);
                 } else {
+                    pf256_parallel_tile_hnorm_slice(u_rows, na, ot, vc);
+                    pf256_sync_u18(u, ot);
                     const uint32_t rg = (na + 7u) >> 3;
                     pf256_allgather_tiled_hnorm(rg, u, ot, vc);
                     const uint32_t s3_off = rg * 1024u;
@@ -5056,53 +5110,46 @@ static inline void pf32_pack_w2_active_dual(float *dst, const float *out_ring, u
             }
             sync_chip();
         } else {
-            // Stage-15A: Expand w1 and w3 ONCE before the blk0/n0 loop (eliminates 7-8x redundant MXFP4 reads & expands!)
-            if (rank < p1_tasks && slot_addr != 0u && na > 0u) {
-                run_mxfp4_expand_only(slot_addr, ot * 10u, 10u, 0u, DS_L1_MXFP4_EXP_ADDR);
-                run_mxfp4_expand_only(slot_addr, 180u + ot * 10u, 10u, 0u, kPf256L1W3Exp);
-            }
-            for (uint32_t blk0 = 0u; blk0 < max_na_batch; blk0 += kPf256HStgMaxRows) {
-                const uint32_t blk_max =
-                    ((max_na_batch - blk0) > kPf256HStgMaxRows) ? kPf256HStgMaxRows : (max_na_batch - blk0);
-                const uint32_t blk_na =
-                    (na > blk0) ? (((na - blk0) > kPf256HStgMaxRows) ? kPf256HStgMaxRows : (na - blk0)) : 0u;
-                for (uint32_t n0 = 0u; n0 < blk_max; n0 += 16u) {
-                    if (rank < p1_tasks && slot_addr != 0u && n0 < blk_na) {
-                        const uint32_t sub = ((blk_na - n0) > 16u) ? 16u : (blk_na - n0);
-                        if (sub == 1u) {
-                            pf256_read_hnorm_rows(u_rows + blk0 + n0, 1u, kPf256L1ActWork, vc);
-                        } else {
-                            pf256_parallel_tile_hnorm_slice(u_rows + blk0 + n0, sub, ot, vc);
-                        }
-                    }
-                    sync_chip();
-                    if (rank < p1_tasks && slot_addr != 0u && n0 < blk_na) {
-                        const uint32_t sub = ((blk_na - n0) > 16u) ? 16u : (blk_na - n0);
-                        if (sub == 1u) {
-                            run_mxfp4_mm_only(10u, 0u, kPf256L1ActWork, DS_L1_OUT_RING_ADDR, 1u, 0u,
-                                              DS_L1_MXFP4_EXP_ADDR);
-                            run_mxfp4_mm_only(10u, 0u, kPf256L1ActWork, DS_L1_OUT_RING_ADDR + 128u, 1u, 0u,
-                                              kPf256L1W3Exp);
-                            mxfp4_swiglu_b1_o2(h_stg + n0 * 32u, (const float *)DS_L1_OUT_RING_ADDR,
-                                               (const float *)(DS_L1_OUT_RING_ADDR + 128u), u_w[blk0 + n0]);
-                        } else {
-                            const uint32_t sub_rg = (sub + 7u) >> 3;
-                            pf256_allgather_tiled_hnorm(sub_rg, u, ot, vc);
-                            const uint32_t s3_off = sub_rg * 1024u;
-                            run_mxfp4_mm_only(10u, 0u, kPf256L1ActWork, DS_L1_OUT_RING_ADDR, sub, 81920u,
-                                              DS_L1_MXFP4_EXP_ADDR);
-                            run_mxfp4_mm_only(10u, 0u, kPf256L1ActWork, DS_L1_OUT_RING_ADDR + s3_off, sub, 81920u,
-                                              kPf256L1W3Exp);
-                            pf32_mxfp4_swiglu_active_dual(h_stg + n0 * 32u, (const float *)DS_L1_OUT_RING_ADDR,
-                                                          (const float *)(DS_L1_OUT_RING_ADDR + s3_off),
-                                                          u_w + blk0 + n0, sub, sub_rg * 128u);
-                        }
-                    }
-                    sync_chip();
+            // Stage-15A + Stage-34C: Each expert u runs its own na loop independently with 18-core pf256_sync_u18!
+            if (rank < p1_tasks && na > 0u) {
+                if (slot_addr != 0u) {
+                    run_mxfp4_expand_only(slot_addr, ot * 10u, 10u, 0u, DS_L1_MXFP4_EXP_ADDR);
+                    run_mxfp4_expand_only(slot_addr, 180u + ot * 10u, 10u, 0u, kPf256L1W3Exp);
                 }
-                if (rank < p1_tasks && blk_na > 0u) {
+                for (uint32_t blk0 = 0u; blk0 < na; blk0 += kPf256HStgMaxRows) {
+                    const uint32_t blk_na =
+                        ((na - blk0) > kPf256HStgMaxRows) ? kPf256HStgMaxRows : (na - blk0);
                     if (slot_addr == 0u) {
                         memset((void *)h_stg, 0, blk_na * 64u);
+                    } else {
+                        for (uint32_t n0 = 0u; n0 < blk_na; n0 += 16u) {
+                            const uint32_t sub = ((blk_na - n0) > 16u) ? 16u : (blk_na - n0);
+                            if (sub == 1u) {
+                                pf256_read_hnorm_rows(u_rows + blk0 + n0, 1u, kPf256L1ActWork, vc);
+                                run_mxfp4_mm_only(10u, 0u, kPf256L1ActWork, DS_L1_OUT_RING_ADDR, 1u, 0u,
+                                                  DS_L1_MXFP4_EXP_ADDR);
+                                run_mxfp4_mm_only(10u, 0u, kPf256L1ActWork, DS_L1_OUT_RING_ADDR + 128u, 1u, 0u,
+                                                  kPf256L1W3Exp);
+                                mxfp4_swiglu_b1_o2(h_stg + n0 * 32u, (const float *)DS_L1_OUT_RING_ADDR,
+                                                   (const float *)(DS_L1_OUT_RING_ADDR + 128u), u_w[blk0 + n0]);
+                            } else {
+                                pf256_parallel_tile_hnorm_slice(u_rows + blk0 + n0, sub, ot, vc);
+                                pf256_sync_u18(u, ot);
+                                const uint32_t sub_rg = (sub + 7u) >> 3;
+                                pf256_allgather_tiled_hnorm(sub_rg, u, ot, vc);
+                                if (n0 + 16u < blk_na || blk0 + kPf256HStgMaxRows < na) {
+                                    pf256_sync_u18(u, ot);
+                                }
+                                const uint32_t s3_off = sub_rg * 1024u;
+                                run_mxfp4_mm_only(10u, 0u, kPf256L1ActWork, DS_L1_OUT_RING_ADDR, sub, 81920u,
+                                                  DS_L1_MXFP4_EXP_ADDR);
+                                run_mxfp4_mm_only(10u, 0u, kPf256L1ActWork, DS_L1_OUT_RING_ADDR + s3_off, sub, 81920u,
+                                                  kPf256L1W3Exp);
+                                pf32_mxfp4_swiglu_active_dual(h_stg + n0 * 32u, (const float *)DS_L1_OUT_RING_ADDR,
+                                                              (const float *)(DS_L1_OUT_RING_ADDR + s3_off),
+                                                              u_w + blk0 + n0, sub, sub_rg * 128u);
+                            }
+                        }
                     }
                     FENCE();
                     if (!use_l1_aux) {

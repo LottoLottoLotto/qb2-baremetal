@@ -292,8 +292,10 @@ namespace {
             const uint32_t dst_lead = DS_L1_Y_ADDR + b * 16384u + h * 1024u;
             if (rank == 0u) {
                 memcpy((void *)dst_lead, (const void *)DS_L1_H_NORM_ADDR, 1024u);
-            } else {
+            } else if ((rank & 1u) == 0u) {
                 noc0_write_sync(c.lead_coord, dst_lead, DS_L1_H_NORM_ADDR, 1024u);
+            } else {
+                noc1_write_sync(c.lead_noc1_coord, dst_lead, DS_L1_H_NORM_ADDR, 1024u, rank & 3u);
             }
         }
         sync_chip();
@@ -339,7 +341,12 @@ namespace {
                                   rank, DS_DSPARK_BLOCK_SIZE, (uint16_t *)(kWoAOutL1 + rank * 2048u * 2u));
         FENCE();
         if (rank > 0u) {
-            noc0_write_sync(c.lead_coord, kWoAOutL1 + rank * 2048u * 2u, kWoAOutL1 + rank * 2048u * 2u, 2048u * 2u);
+            if ((rank & 1u) == 0u) {
+                noc0_write_sync(c.lead_coord, kWoAOutL1 + rank * 2048u * 2u, kWoAOutL1 + rank * 2048u * 2u, 2048u * 2u);
+            } else {
+                noc1_write_sync(c.lead_noc1_coord, kWoAOutL1 + rank * 2048u * 2u, kWoAOutL1 + rank * 2048u * 2u,
+                                2048u * 2u, rank & 3u);
+            }
         }
     }
     sync_chip();
@@ -490,7 +497,12 @@ namespace {
                                 (float *)(DS_L1_SCRATCH_ADDR + 0x8000u), rr->picks, rr->weights);
             FENCE();
             if (rank > 0u) {
-                noc0_write_sync(c.lead_coord, kDspRtrResL1 + rank * 32u, kDspRtrResL1 + rank * 32u, 32u);
+                if ((rank & 1u) == 0u) {
+                    noc0_write_sync(c.lead_coord, kDspRtrResL1 + rank * 32u, kDspRtrResL1 + rank * 32u, 32u);
+                } else {
+                    noc1_write_sync(c.lead_noc1_coord, kDspRtrResL1 + rank * 32u, kDspRtrResL1 + rank * 32u, 32u,
+                                    rank & 3u);
+                }
             }
         }
         sync_chip();
@@ -553,8 +565,14 @@ namespace {
                                  rank, DS_DSPARK_BLOCK_SIZE, h_sh, DS_MOE_HIDDEN_CHIP);
             FENCE();
             if (rank > 0u) {
-                noc0_write_sync(c.lead_coord, kDspXUntiledL1 + rank * DS_MOE_HIDDEN_CHIP * 2u,
-                                kDspXUntiledL1 + rank * DS_MOE_HIDDEN_CHIP * 2u, DS_MOE_HIDDEN_CHIP * 2u);
+                if ((rank & 1u) == 0u) {
+                    noc0_write_sync(c.lead_coord, kDspXUntiledL1 + rank * DS_MOE_HIDDEN_CHIP * 2u,
+                                    kDspXUntiledL1 + rank * DS_MOE_HIDDEN_CHIP * 2u, DS_MOE_HIDDEN_CHIP * 2u);
+                } else {
+                    noc1_write_sync(c.lead_noc1_coord, kDspXUntiledL1 + rank * DS_MOE_HIDDEN_CHIP * 2u,
+                                    kDspXUntiledL1 + rank * DS_MOE_HIDDEN_CHIP * 2u, DS_MOE_HIDDEN_CHIP * 2u,
+                                    rank & 3u);
+                }
             }
         }
         sync_chip();
@@ -651,8 +669,10 @@ namespace {
         const uint32_t dst_lead = kDspXUntiledL1 + b * DS_DIM * 2u;
         if (rank == 0u) {
             memcpy((void *)dst_lead, (const void *)hn_local, DS_DIM * 2u);
-        } else {
+        } else if ((rank & 1u) == 0u) {
             noc0_write_sync(c.lead_coord, dst_lead, DS_L1_H_NORM_ADDR, DS_DIM * 2u);
+        } else {
+            noc1_write_sync(c.lead_noc1_coord, dst_lead, DS_L1_H_NORM_ADDR, DS_DIM * 2u, rank & 3u);
         }
     }
     sync_chip();
@@ -920,7 +940,11 @@ namespace {
         *(volatile uint32_t *)slot_addr = ds_math::f2u(ds_math::fast_sigmoid(acc));
         FENCE();
         if (rank > 0u) {
-            noc0_write_sync(c.lead_coord, slot_addr, slot_addr, 16u);
+            if ((rank & 1u) == 0u) {
+                noc0_write_sync(c.lead_coord, slot_addr, slot_addr, 16u);
+            } else {
+                noc1_write_sync(c.lead_noc1_coord, slot_addr, slot_addr, 16u, rank & 3u);
+            }
         }
     }
     sync_chip();
