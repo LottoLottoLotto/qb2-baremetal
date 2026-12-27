@@ -1948,8 +1948,9 @@ int main(int argc, char **argv) {
                     }
                     for (size_t i = 0u; i < sc.size(); ++i) {
                         s = s * 1664525u + 1013904223u;
-                        // Include occasional E=0 all-zero blocks alongside realistic exponents [121..126]
-                        sc[i] = ((i & 63u) == 17u) ? uint8_t(0u) : static_cast<uint8_t>(121u + ((s >> 24u) % 6u));
+                        // Include E=0 all-zero blocks across ~25% of tiles in BOTH halves (BRISC [0..7] & NCRISC [8..15])
+                        // while ~75% of tiles are all-nonzero to exercise BOTH fast-path and zero-block fallback!
+                        sc[i] = ((i % 257u) == 17u) ? uint8_t(0u) : static_cast<uint8_t>(121u + ((s >> 24u) % 6u));
                     }
                 };
                 fill_nf2(w1_q2, w1_sc, 0x12345678u);

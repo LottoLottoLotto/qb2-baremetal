@@ -8,6 +8,7 @@
 #include "ds_config.h"
 #include "ds_cpu_experts.h"
 #include "ds_expert_store.h"
+#include "ds_fw_common.h"
 #include "ds_model_loader.h"
 #include "ds_safetensors.h"
 #include "ds_weight_cache.h"
@@ -1136,6 +1137,51 @@ void test_weight_cache_roundtrip() {
 
 void test_nf2_stage25(const ds::DsSafetensors &st) {
     std::string err;
+
+    // 0. Stage-26: Verify ds_nf2_byte_to_bfp4_u16 Dual-LUT assembly & exact Mycroft zero-byte detection.
+    {
+        static constexpr uint8_t kN[4] = {0xCu, 0x9u, 0x1u, 0x4u};
+        uint16_t lut_lo[256];
+        uint32_t lut_hi[256];
+        for (uint32_t b = 0u; b < 256u; ++b) {
+            const uint16_t v = ds_nf2_byte_to_bfp4_u16(b);
+            const uint16_t exp = static_cast<uint16_t>(kN[b & 3u] | (kN[(b >> 2u) & 3u] << 4u) |
+                                                       (kN[(b >> 4u) & 3u] << 8u) | (kN[(b >> 6u) & 3u] << 12u));
+            if (v != exp) {
+                fail("Stage-26 ds_nf2_byte_to_bfp4_u16 mismatch at b=" + std::to_string(b));
+            }
+            lut_lo[b] = v;
+            lut_hi[b] = uint32_t(v) << 16u;
+        }
+        for (uint32_t b0 = 0u; b0 < 256u; ++b0) {
+            const uint32_t b1 = (b0 * 73u + 19u) & 0xFFu;
+            const uint32_t b2 = (b0 * 131u + 7u) & 0xFFu;
+            const uint32_t b3 = (b0 * 211u + 53u) & 0xFFu;
+            const uint32_t w = b0 | (b1 << 8u) | (b2 << 16u) | (b3 << 24u);
+            const uint32_t o0 = uint32_t(lut_lo[w & 0xFFu]) | lut_hi[(w >> 8u) & 0xFFu];
+            const uint32_t o1 = uint32_t(lut_lo[(w >> 16u) & 0xFFu]) | lut_hi[w >> 24u];
+            if (o0 != (uint32_t(lut_lo[b0]) | (uint32_t(lut_lo[b1]) << 16u)) ||
+                o1 != (uint32_t(lut_lo[b2]) | (uint32_t(lut_lo[b3]) << 16u))) {
+                fail("Stage-26 Dual-LUT 32-bit word assembly mismatch");
+            }
+        }
+        static constexpr uint8_t kEdge[7] = {0x00u, 0x01u, 0x7Fu, 0x80u, 0x81u, 0xFEu, 0xFFu};
+        for (uint8_t a : kEdge) {
+            for (uint8_t b : kEdge) {
+                for (uint8_t c : kEdge) {
+                    for (uint8_t d : kEdge) {
+                        const uint32_t s = uint32_t(a) | (uint32_t(b) << 8u) | (uint32_t(c) << 16u) |
+                                           (uint32_t(d) << 24u);
+                        const bool has_zero_ref = (a == 0u || b == 0u || c == 0u || d == 0u);
+                        const bool has_zero_mycroft = (((s - 0x01010101u) & ~s) & 0x80808080u) != 0u;
+                        if (has_zero_mycroft != has_zero_ref) {
+                            fail("Stage-26 Mycroft zero-byte detector mismatch at s=" + std::to_string(s));
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     // 1. Pin 20 real experts in 2.5-bit K-NF2 DDR5 arena and verify AVX-512 EP/CP parity vs FP32 ref!
     ds::DsCpuExperts cpu_mx;

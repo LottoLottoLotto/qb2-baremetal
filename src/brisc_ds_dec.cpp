@@ -1225,7 +1225,6 @@ static inline void noc_drain_all() {
     volatile DsWorkerMailbox &m = wmb();
     const bool is_nf2 = (slot_dram_addr & DS_SLOT_ADDR_FLAG_NF2) != 0u;
     const uint32_t base_addr = slot_dram_addr & DS_SLOT_ADDR_MASK;
-    const uint32_t page_bytes = is_nf2 ? DS_NF2_PAGE_BYTES : DS_MXFP4_PAGE_BYTES;
 
     // 1. Batched double-buffered async DRAM read + 5-RISC MXFP4 / K-NF2 -> BFP8 expand
     const uint32_t t_exp0 = (c.core_rank == 0u) ? wall_clock() : 0u;
@@ -1247,35 +1246,77 @@ static inline void noc_drain_all() {
     FENCE();
 
     const uint32_t vc = c.core_rank & 3u;
-    uint32_t p_issued = 0u;
-    uint32_t p_landed = 0u;
     uint32_t rd_issued = PHYS_RD32(kNoc0RdResp);
     uint32_t slot_rd_target[2]{};
-    while (p_landed < num_pages) {
-        while (p_issued < num_pages && (p_issued - p_landed) < 2u &&
-               (p_issued - (is_nf2 ? m.out_free : m.w_free)) < 2u) {
-            const uint32_t slot = p_issued & 1u;
-            const uint32_t pidx = page_base + p_issued;
-            const uint32_t ch = pidx & 7u;
-            const uint32_t dram_off = base_addr + (pidx >> 3) * page_bytes;
-            noc0_read_chunked(c.dram_noc0[ch], dram_off,
-                              DS_L1_MXFP4_RING_ADDR + slot * DS_MXFP4_RAW_SLOT_STRIDE,
-                              page_bytes, slot, vc, rd_issued);
-            slot_rd_target[slot] = rd_issued;
-            ++p_issued;
+    if (is_nf2) {
+        // Stage-26 Dual-RISC pipelined K-NF2 expand:
+        //   BRISC overlaps page p+1 GDDR6 DMA + tiles [0..8) expansion while NCRISC expands tiles [8..16).
+        if (num_pages > 0u) {
+            const uint32_t pidx0 = page_base;
+            const uint32_t ch0 = pidx0 & 7u;
+            const uint32_t dram_off0 = base_addr + (pidx0 >> 3) * DS_NF2_PAGE_BYTES;
+            noc0_read_chunked(c.dram_noc0[ch0], dram_off0, DS_L1_MXFP4_RING_ADDR, DS_NF2_PAGE_BYTES, 0u, vc, rd_issued);
+            slot_rd_target[0] = rd_issued;
         }
-        while (p_landed < p_issued) {
-            const uint32_t lslot = p_landed & 1u;
-            if ((int32_t)(PHYS_RD32(kNoc0RdResp) - slot_rd_target[lslot]) < 0 || !noc_id_idle(kNoc0, lslot)) {
-                break;
-            }
-            ++p_landed;
-            if (is_nf2) {
-                m.out_ready = p_landed;
-            } else {
-                m.w_ready = p_landed;
+        for (uint32_t p = 0u; p < num_pages; ++p) {
+            const uint32_t slot = p & 1u;
+            while ((int32_t)(PHYS_RD32(kNoc0RdResp) - slot_rd_target[slot]) < 0 || !noc_id_idle(kNoc0, slot)) {
             }
             FENCE();
+
+            const uint32_t next_p = p + 1u;
+            if (next_p < num_pages) {
+                const uint32_t nslot = next_p & 1u;
+                const uint32_t pidx = page_base + next_p;
+                const uint32_t ch = pidx & 7u;
+                const uint32_t dram_off = base_addr + (pidx >> 3) * DS_NF2_PAGE_BYTES;
+                noc0_read_chunked(c.dram_noc0[ch], dram_off,
+                                  DS_L1_MXFP4_RING_ADDR + nslot * DS_MXFP4_RAW_SLOT_STRIDE, DS_NF2_PAGE_BYTES, nslot,
+                                  vc, rd_issued);
+                slot_rd_target[nslot] = rd_issued;
+            }
+
+            while (p >= 2u && m.w_free <= (p - 2u)) {
+                FENCE();
+            }
+            m.out_ready = p + 1u;
+            FENCE();
+
+            const uint32_t raw_base = DS_L1_MXFP4_RING_ADDR + slot * DS_MXFP4_RAW_SLOT_STRIDE;
+            const uint32_t stg_base =
+                DS_L1_MXFP4_RING_ADDR + DS_MXFP4_STAGE_BASE_OFF + slot * DS_MXFP4_STAGE_SLOT_STRIDE;
+            ds_nf2_expand_tiles_fast(raw_base, stg_base, 0u, 8u);
+
+            while (m.out_free <= p) {
+                FENCE();
+            }
+            m.w_ready = p + 1u;
+            FENCE();
+        }
+    } else {
+        uint32_t p_issued = 0u;
+        uint32_t p_landed = 0u;
+        while (p_landed < num_pages) {
+            while (p_issued < num_pages && (p_issued - p_landed) < 2u && (p_issued - m.w_free) < 2u) {
+                const uint32_t slot = p_issued & 1u;
+                const uint32_t pidx = page_base + p_issued;
+                const uint32_t ch = pidx & 7u;
+                const uint32_t dram_off = base_addr + (pidx >> 3) * DS_MXFP4_PAGE_BYTES;
+                noc0_read_chunked(c.dram_noc0[ch], dram_off,
+                                  DS_L1_MXFP4_RING_ADDR + slot * DS_MXFP4_RAW_SLOT_STRIDE, DS_MXFP4_PAGE_BYTES, slot,
+                                  vc, rd_issued);
+                slot_rd_target[slot] = rd_issued;
+                ++p_issued;
+            }
+            while (p_landed < p_issued) {
+                const uint32_t lslot = p_landed & 1u;
+                if ((int32_t)(PHYS_RD32(kNoc0RdResp) - slot_rd_target[lslot]) < 0 || !noc_id_idle(kNoc0, lslot)) {
+                    break;
+                }
+                ++p_landed;
+                m.w_ready = p_landed;
+                FENCE();
+            }
         }
     }
     for (uint32_t r = 1u; r <= 4u; ++r) {
@@ -3013,6 +3054,7 @@ extern "C" uint32_t __bss_end[];
 
 extern "C" [[gnu::optimize("Os")]] void brisc_main() {
     disable_dcache_and_sg();
+    ds_nf2_init_local_lut();
     for (volatile uint32_t *p = __bss_start; p < __bss_end; ++p) {
         *p = 0u;
     }

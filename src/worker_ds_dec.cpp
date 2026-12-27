@@ -302,66 +302,26 @@ static void run_mxfp4_stage_ncrisc() {
 static inline void run_mxfp4_expand_ncrisc() {}
 
 // ============================================================================
-// Primitive 15 (NCRISC): Stage-25 2.5-bit K-NF2 (5,120 B) -> BFP4_b (9,216 B) Expand
-//   BRISC reads 5,120 B K-NF2 pages into raw_slot[0..1] (+0x0000/+0x4800) via out_ready/out_free.
-//   NCRISC expands each 320 B tile (64 B BFP4_b exponents + 256 B 2-bit codes) into a 576 B
-//   BFP4_b staging tile in stage_slot[0..1] (+0x9000/+0xD800) via a 512 B LUT and hands off
-//   to TRISC0 via w_ready/w_free.
+// Primitive 15 (NCRISC): Stage-26 Dual-RISC 2.5-bit K-NF2 (5,120 B) -> BFP4_b (9,216 B) Expand
+//   BRISC reads 5,120 B K-NF2 pages into raw_slot[0..1] (+0x0000/+0x4800), ensures stg_slot[slot]
+//   is free (m.w_free > p - 2), publishes m.out_ready = p + 1, and expands tiles [0..8) in parallel
+//   while NCRISC expands tiles [8..16) via MEM_LOCAL_BASE Dual-LUT + L0 D-cache + 16B coalescing,
+//   then signals BRISC via m.out_free = p + 1 so BRISC hands all 16 tiles to TRISC0 via m.w_ready.
 // ============================================================================
-struct Nf2ToBfp4LutTable {
-    uint16_t entries[256];
-    constexpr Nf2ToBfp4LutTable() : entries{} {
-        constexpr uint8_t kN[4] = {0xCu, 0x9u, 0x1u, 0x4u}; // {-4, -1, +1, +4} in BFP4_b
-        for (uint32_t b = 0u; b < 256u; ++b) {
-            const uint32_t n0 = kN[(b >> 0u) & 3u];
-            const uint32_t n1 = kN[(b >> 2u) & 3u];
-            const uint32_t n2 = kN[(b >> 4u) & 3u];
-            const uint32_t n3 = kN[(b >> 6u) & 3u];
-            entries[b] = uint16_t(n0 | (n1 << 4u) | (n2 << 8u) | (n3 << 12u));
-        }
-    }
-};
-static constexpr Nf2ToBfp4LutTable kNf2ToBfp4Lut{};
-
 [[gnu::noinline, gnu::optimize("O2,no-tree-loop-distribute-patterns")]] static void run_nf2_expand_ncrisc() {
     volatile DsWorkerMailbox &m = wmb();
     const uint32_t num_pages = mx_desc().num_pages;
-    const uint16_t *lut = kNf2ToBfp4Lut.entries;
 
     for (uint32_t p = 0u; p < num_pages; ++p) {
         while (m.out_ready <= p) {
-            FENCE();
-        }
-        while (p >= 2u && m.w_free <= (p - 2u)) {
             FENCE();
         }
         const uint32_t slot = p & 1u;
         const uint32_t raw_base = DS_L1_MXFP4_RING_ADDR + slot * DS_MXFP4_RAW_SLOT_STRIDE;
         const uint32_t stg_base = DS_L1_MXFP4_RING_ADDR + DS_MXFP4_STAGE_BASE_OFF + slot * DS_MXFP4_STAGE_SLOT_STRIDE;
 
-        for (uint32_t t = 0u; t < DS_MXFP4_TILES_PER_PAGE; ++t) {
-            const auto *src_sc = (const uint8_t *)(raw_base + t * DS_NF2_STAGE_TILE_BYTES);
-            auto *dst_sc = (uint8_t *)(stg_base + t * DS_BFP4_STAGE_TILE_BYTES);
-            const auto *q32 = (const uint32_t *)(src_sc + 64u);
-            auto *n32 = (uint32_t *)(dst_sc + 64u);
-            // Each face-row i in [0..63] pairs 1 exponent byte src_sc[i] with 1 uint32_t q32[i] (16 2-bit codes -> 8 B).
-            // Blackhole BFP8ToBF16 computes uint8_t(ExpBits - LZ), so sc == 0 MUST emit zero nibbles (Mag == 0) to avoid underflow!
-            for (uint32_t i = 0u; i < 64u; ++i) {
-                const uint8_t sc = src_sc[i];
-                dst_sc[i] = sc;
-                if (sc == 0u) {
-                    n32[2u * i + 0u] = 0u;
-                    n32[2u * i + 1u] = 0u;
-                } else {
-                    const uint32_t w = q32[i];
-                    n32[2u * i + 0u] = uint32_t(lut[w & 0xFFu]) | (uint32_t(lut[(w >> 8u) & 0xFFu]) << 16u);
-                    n32[2u * i + 1u] = uint32_t(lut[(w >> 16u) & 0xFFu]) | (uint32_t(lut[w >> 24u]) << 16u);
-                }
-            }
-        }
-        FENCE();
+        ds_nf2_expand_tiles_fast(raw_base, stg_base, 8u, DS_MXFP4_TILES_PER_PAGE);
         m.out_free = p + 1u;
-        m.w_ready = p + 1u;
         FENCE();
     }
 }
@@ -1609,6 +1569,9 @@ static void run_mxfp4_expand_trisc2() {
 
 extern "C" [[gnu::optimize("Os")]] void worker_5r_main() {
     disable_dcache_and_sg();
+#if DS_WORKER_RISC == DS_RISC_NCRISC
+    ds_nf2_init_local_lut();
+#endif
     volatile DsWorkerMailbox &m = wmb();
     m.heartbeat[DS_WORKER_RISC] = 1u;
     FENCE();

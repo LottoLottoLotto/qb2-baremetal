@@ -80,6 +80,131 @@
 #define DS_SLOT_ADDR_FLAG_NF2 1u
 #define DS_SLOT_ADDR_MASK (~uint32_t(3u))
 
+// Stage-26: Private 2-cycle MEM_LOCAL_BASE Dual-LUT for BRISC & NCRISC K-NF2 expansion.
+// Placed at the bottom 1.5 KiB of each RISC's 8 KiB local SRAM [0xFFB00000..0xFFB02000),
+// leaving 6.5 KiB [0xFFB00600..0xFFB02000) for call stacks (max observed depth < 2 KiB).
+#define DS_NF2_LOCAL_LUT_LO_ADDR 0xFFB00000u // 256 x uint16_t =   512 B (low 16b nibbles)
+#define DS_NF2_LOCAL_LUT_HI_ADDR 0xFFB00200u // 256 x uint32_t = 1,024 B (pre-shifted << 16)
+
+static constexpr inline uint16_t ds_nf2_byte_to_bfp4_u16(uint32_t b) {
+    constexpr uint8_t kN[4] = {0xCu, 0x9u, 0x1u, 0x4u}; // {-4, -1, +1, +4} in BFP4_b
+    const uint32_t n0 = kN[(b >> 0u) & 3u];
+    const uint32_t n1 = kN[(b >> 2u) & 3u];
+    const uint32_t n2 = kN[(b >> 4u) & 3u];
+    const uint32_t n3 = kN[(b >> 6u) & 3u];
+    return static_cast<uint16_t>(n0 | (n1 << 4u) | (n2 << 8u) | (n3 << 12u));
+}
+
+#ifdef __riscv
+[[maybe_unused, gnu::noinline, gnu::optimize("Os")]] static void ds_nf2_init_local_lut() {
+    auto *lut_lo = (uint16_t *)DS_NF2_LOCAL_LUT_LO_ADDR;
+    auto *lut_hi = (uint32_t *)DS_NF2_LOCAL_LUT_HI_ADDR;
+    for (uint32_t b = 0u; b < 256u; ++b) {
+        const uint16_t v = ds_nf2_byte_to_bfp4_u16(b);
+        lut_lo[b] = v;
+        lut_hi[b] = uint32_t(v) << 16u;
+    }
+    __asm__ volatile("fence rw, rw" ::: "memory");
+}
+
+// Stage-26 Fast K-NF2 Tile Expander:
+//   - Temporarily enables Blackhole L0 data cache (clear DisLowCash bit 3, set DisLowCachePeriodicFlush bit 24)
+//     for 4x fewer L1 read requests on sequential raw tile streams.
+//   - Reads 2-cycle zero-contention MEM_LOCAL_BASE Dual-LUT (zero L1 LUT traffic).
+//   - Splits 64 B exponent header + 512 B body into contiguous 16-byte aligned 4x sw bursts
+//     so Blackhole's store queue coalesces 4 stores into 1x 128-bit L1 write (1 store/cycle).
+//   - Exact Mycroft zero-byte detector fast-paths all-nonzero exponent tiles while preserving
+//     zero-nibble output (Mag == 0 -> 0.0f) for sc == 0 blocks (avoiding BFP8ToBF16 ExpBits-LZ underflow).
+//   - Restores DisLowCash, fences, and reads back the last written L1 word before returning.
+[[maybe_unused, gnu::noinline, gnu::optimize("O2,no-tree-loop-distribute-patterns")]] static void
+ds_nf2_expand_tiles_fast(uint32_t raw_base, uint32_t stg_base, uint32_t t_begin, uint32_t t_end) {
+    __asm__ volatile("fence rw, rw\n\t"
+                     "li t1, 0x01000000\n\t"
+                     "csrs 0x7c0, t1\n\t"
+                     "csrrci x0, 0x7c0, 0x8\n\t"
+                     "fence rw, rw"
+                     :
+                     :
+                     : "t1", "memory");
+
+    const auto *__restrict__ lut_lo = (const uint16_t *)DS_NF2_LOCAL_LUT_LO_ADDR;
+    const auto *__restrict__ lut_hi = (const uint32_t *)DS_NF2_LOCAL_LUT_HI_ADDR;
+
+    for (uint32_t t = t_begin; t < t_end; ++t) {
+        const auto *__restrict__ src_sc32 = (const uint32_t *)(raw_base + t * DS_NF2_STAGE_TILE_BYTES);
+        auto *__restrict__ dst_sc32 = (uint32_t *)(stg_base + t * DS_BFP4_STAGE_TILE_BYTES);
+
+        // Pass 1: 64 B exponent header (4 x 16-byte coalesced L1 writes + exact Mycroft zero-byte check)
+        uint32_t any_zero = 0u;
+        for (uint32_t g = 0u; g < 16u; g += 4u) {
+            const uint32_t s0 = src_sc32[g + 0u];
+            const uint32_t s1 = src_sc32[g + 1u];
+            const uint32_t s2 = src_sc32[g + 2u];
+            const uint32_t s3 = src_sc32[g + 3u];
+            dst_sc32[g + 0u] = s0;
+            dst_sc32[g + 1u] = s1;
+            dst_sc32[g + 2u] = s2;
+            dst_sc32[g + 3u] = s3;
+            any_zero |= ((s0 - 0x01010101u) & ~s0) | ((s1 - 0x01010101u) & ~s1) | ((s2 - 0x01010101u) & ~s2) |
+                        ((s3 - 0x01010101u) & ~s3);
+        }
+
+        // Pass 2: 256 B packed 2-bit codes -> 512 B BFP4_b nibbles (32 x 16-byte coalesced L1 writes)
+        const auto *__restrict__ q32 = src_sc32 + 16u;
+        auto *__restrict__ n32 = dst_sc32 + 16u;
+        if (__builtin_expect((any_zero & 0x80808080u) == 0u, 1)) {
+            for (uint32_t i = 0u; i < 64u; i += 2u) {
+                const uint32_t w0 = q32[i + 0u];
+                const uint32_t w1 = q32[i + 1u];
+                const uint32_t o0 = uint32_t(lut_lo[w0 & 0xFFu]) | lut_hi[(w0 >> 8u) & 0xFFu];
+                const uint32_t o1 = uint32_t(lut_lo[(w0 >> 16u) & 0xFFu]) | lut_hi[w0 >> 24u];
+                const uint32_t o2 = uint32_t(lut_lo[w1 & 0xFFu]) | lut_hi[(w1 >> 8u) & 0xFFu];
+                const uint32_t o3 = uint32_t(lut_lo[(w1 >> 16u) & 0xFFu]) | lut_hi[w1 >> 24u];
+                n32[2u * i + 0u] = o0;
+                n32[2u * i + 1u] = o1;
+                n32[2u * i + 2u] = o2;
+                n32[2u * i + 3u] = o3;
+            }
+        } else {
+            const auto *__restrict__ src_sc = (const uint8_t *)src_sc32;
+            for (uint32_t i = 0u; i < 64u; i += 2u) {
+                uint32_t o0 = 0u;
+                uint32_t o1 = 0u;
+                uint32_t o2 = 0u;
+                uint32_t o3 = 0u;
+                if (src_sc[i + 0u] != 0u) {
+                    const uint32_t w0 = q32[i + 0u];
+                    o0 = uint32_t(lut_lo[w0 & 0xFFu]) | lut_hi[(w0 >> 8u) & 0xFFu];
+                    o1 = uint32_t(lut_lo[(w0 >> 16u) & 0xFFu]) | lut_hi[w0 >> 24u];
+                }
+                if (src_sc[i + 1u] != 0u) {
+                    const uint32_t w1 = q32[i + 1u];
+                    o2 = uint32_t(lut_lo[w1 & 0xFFu]) | lut_hi[(w1 >> 8u) & 0xFFu];
+                    o3 = uint32_t(lut_lo[(w1 >> 16u) & 0xFFu]) | lut_hi[w1 >> 24u];
+                }
+                n32[2u * i + 0u] = o0;
+                n32[2u * i + 1u] = o1;
+                n32[2u * i + 2u] = o2;
+                n32[2u * i + 3u] = o3;
+            }
+        }
+    }
+
+    __asm__ volatile("fence rw, rw\n\t"
+                     "csrrsi x0, 0x7c0, 0x8\n\t"
+                     "li t1, 0x01000000\n\t"
+                     "csrc 0x7c0, t1\n\t"
+                     "fence rw, rw"
+                     :
+                     :
+                     : "t1", "memory");
+    if (t_end > t_begin) {
+        (void)*(const volatile uint32_t *)(stg_base + t_end * DS_BFP4_STAGE_TILE_BYTES - 4u);
+        __asm__ volatile("fence rw, rw" ::: "memory");
+    }
+}
+#endif
+
 // ============================================================================
 // DeepSeek-V4.1-Flash Persistent Decode Overlay L1 Memory Map (1.5 MiB/core)
 //
