@@ -165,6 +165,32 @@ static inline void disable_dcache_and_sg() {
     FENCE();
 }
 
+[[gnu::noinline, gnu::optimize("Os")]] static void noc0_write_async(uint32_t dst_coord, uint32_t dst_addr,
+                                                                     uint32_t src_l1, uint32_t bytes, uint32_t id) {
+    const uint32_t base = kNoc0 + 1u * NOC_CMD_BUF_OFFSET;
+    while (PHYS_RD32(base + NOC_CMD_CTRL) != 0u) {}
+    PHYS_WR32(base + NOC_TARG_ADDR_LO, src_l1);
+    PHYS_WR32(base + NOC_TARG_ADDR_MID, 0u);
+    PHYS_WR32(base + NOC_TARG_ADDR_HI, g_my_noc0);
+    PHYS_WR32(base + NOC_RET_ADDR_LO, dst_addr);
+    PHYS_WR32(base + NOC_RET_ADDR_MID, 0u);
+    PHYS_WR32(base + NOC_RET_ADDR_HI, dst_coord);
+    PHYS_WR32(base + NOC_PACKET_TAG, id << 10);
+    PHYS_WR32(base + NOC_CTRL, 0x02u | 0x10u | 0x80u | (1u << 13));
+    PHYS_WR32(base + NOC_AT_LEN_BE, bytes);
+    PHYS_WR32(base + NOC_CMD_CTRL, 1u);
+}
+
+static inline void noc0_wait_wr_ack(uint32_t expected_ack, uint32_t id) {
+    while ((int32_t)(PHYS_RD32(kNoc0WrAck) - expected_ack) < 0 || !noc_id_idle(kNoc0, id)) {}
+    FENCE();
+}
+
+static inline void noc1_wait_wr_ack(uint32_t expected_ack, uint32_t id) {
+    while ((int32_t)(PHYS_RD32(kNoc1WrAck) - expected_ack) < 0 || !noc_id_idle(kNoc1, id)) {}
+    FENCE();
+}
+
 [[gnu::noinline, gnu::optimize("Os")]] static void noc1_write_async(uint32_t dst_coord, uint32_t dst_addr,
                                                                      uint32_t src_l1, uint32_t bytes, uint32_t id,
                                                                      uint32_t vc) {
@@ -339,6 +365,14 @@ static inline void disable_dcache_and_sg() {
     g_tensix_mode = mode;
 }
 
+[[gnu::noinline, gnu::optimize("O2")]] static void ling_sum4_f32_o2(
+    float *__restrict__ dst, const float *__restrict__ p0, const float *__restrict__ p1,
+    const float *__restrict__ p2, const float *__restrict__ p3, uint32_t count) {
+    for (uint32_t i = 0u; i < count; ++i) {
+        dst[i] = (p0[i] + p1[i]) + (p2[i] + p3[i]);
+    }
+}
+
 // 4-Chip ERISC1 All-Reduce over FP32 L1 buffer on Core 0 (reuses LING_L1_SCRATCH_ADDR staging).
 [[gnu::noinline, gnu::optimize("Os")]] static void ling_erisc_all_reduce_f32(uint32_t buf_l1, uint32_t count) {
     const volatile LingDecodeConfig &c = cfg_ro();
@@ -375,12 +409,9 @@ static inline void disable_dcache_and_sg() {
             while (*dp != seq) FENCE();
         }
         FENCE();
-        auto *dst = (float *)buf_l1;
-        const auto *p0 = (const float *)(stg + 0u * bytes_pad);
-        const auto *p1 = (const float *)(stg + 1u * bytes_pad);
-        const auto *p2 = (const float *)(stg + 2u * bytes_pad);
-        const auto *p3 = (const float *)(stg + 3u * bytes_pad);
-        for (uint32_t i = 0u; i < count; ++i) dst[i] = (p0[i] + p1[i]) + (p2[i] + p3[i]);
+        ling_sum4_f32_o2((float *)buf_l1, (const float *)(stg + 0u * bytes_pad),
+                         (const float *)(stg + 1u * bytes_pad), (const float *)(stg + 2u * bytes_pad),
+                         (const float *)(stg + 3u * bytes_pad), count);
         FENCE();
     }
     sync_chip();
@@ -619,14 +650,30 @@ static inline void disable_dcache_and_sg() {
             while (out_done < my_strips && m.out_ready > out_done) {
                 const uint32_t gs = rank + out_done * nc;
                 const uint32_t out_slot = LING_L1_OUT_RING_ADDR + (out_done & (LING_OUT_RING_SLOTS - 1u)) * 4096u;
-                for (uint32_t r = 0u; r < m_rows; ++r) {
-                    const uint32_t src_r = out_slot + r * 64u;
-                    const uint32_t dst_lead = out_lead_l1 + (r * n_out + (gs << 4u)) * 4u;
-                    if (rank == 0u) {
+                if (rank == 0u) {
+                    for (uint32_t r = 0u; r < m_rows; ++r) {
+                        const uint32_t src_r = out_slot + r * 64u;
+                        const uint32_t dst_lead = out_lead_l1 + (r * n_out + (gs << 4u)) * 4u;
                         memcpy((void *)dst_lead, (const void *)src_r, 64u);
-                    } else {
-                        noc0_write_sync(c.lead_coord, dst_lead, src_r, 64u);
                     }
+                } else if (c.is_silicon != 0u && (rank & 1u) != 0u) {
+                    uint32_t wr_t = PHYS_RD32(kNoc1WrAck);
+                    for (uint32_t r = 0u; r < m_rows; ++r) {
+                        const uint32_t src_r = out_slot + r * 64u;
+                        const uint32_t dst_lead = out_lead_l1 + (r * n_out + (gs << 4u)) * 4u;
+                        noc1_write_async(c.lead_noc1_coord, dst_lead, src_r, 64u, 9u, vc);
+                        ++wr_t;
+                    }
+                    noc1_wait_wr_ack(wr_t, 9u);
+                } else {
+                    uint32_t wr_t = PHYS_RD32(kNoc0WrAck);
+                    for (uint32_t r = 0u; r < m_rows; ++r) {
+                        const uint32_t src_r = out_slot + r * 64u;
+                        const uint32_t dst_lead = out_lead_l1 + (r * n_out + (gs << 4u)) * 4u;
+                        noc0_write_async(c.lead_coord, dst_lead, src_r, 64u, 9u);
+                        ++wr_t;
+                    }
+                    noc0_wait_wr_ack(wr_t, 9u);
                 }
                 ++out_done;
                 m.out_free = out_done;
@@ -644,9 +691,202 @@ static inline void disable_dcache_and_sg() {
     }
 }
 
-// Common -O2 scalar helpers
+// -O2 local 16-col strip accumulator used by BOTH M=1 and M=2..8 MoE w2 (guarantees max_diff==0.0f!).
+[[gnu::noinline, gnu::optimize("O2")]] static void ling_acc_strip16_o2(
+    float *__restrict__ local_acc, uint32_t s_idx, uint32_t m_total, const float *__restrict__ out_slot,
+    const uint8_t *act_t, const float *row_w, uint32_t cnt, const float *ad16, bool init_zero) {
+    if (init_zero) {
+        for (uint32_t t = 0u; t < m_total; ++t) {
+            float *dst16 = local_acc + (s_idx * m_total + t) * 16u;
+            const float *src16 = out_slot + t * 16u;
+            for (uint32_t c = 0u; c < 16u; ++c) dst16[c] = src16[c];
+        }
+        return;
+    }
+    for (uint32_t j = 0u; j < cnt; ++j) {
+        const uint32_t tj = act_t ? uint32_t(act_t[j]) : j;
+        const float wj = row_w[j];
+        float *dst16 = local_acc + (s_idx * m_total + tj) * 16u;
+        const float *src16 = out_slot + j * 16u;
+        if (ad16) {
+            for (uint32_t c = 0u; c < 16u; ++c) dst16[c] += (src16[c] * ad16[c]) * wj;
+        } else {
+            for (uint32_t c = 0u; c < 16u; ++c) dst16[c] += src16[c] * wj;
+        }
+    }
+}
+
+// Distributed per-core w2 MVMUL: accumulates strips directly in local L1 with ZERO NOC gathers!
+[[gnu::noinline, gnu::optimize("Os")]] static void ling_mvmul_w2_acc_local(
+    uint32_t w_dram_base, uint32_t n_out, uint32_t k_in, uint32_t cnt, uint32_t m_total, uint32_t x_l1_addr,
+    float *local_acc, const uint8_t *act_t, const float *row_w, const float *alpha_down, bool init_zero,
+    bool bcast_x_row1, uint32_t wfmt) {
+    const volatile LingDecodeConfig &c = cfg_ro();
+    const uint32_t rank = c.core_rank;
+    const uint32_t nc = c.num_cores;
+    if (bcast_x_row1) {
+        if (rank == 0u) noc0_mcast_all(x_l1_addr, x_l1_addr, k_in * 2u, false);
+        sync_chip();
+    }
+    const uint32_t n_strips = n_out >> 4u;
+    const uint32_t k_tiles = k_in >> 4u;
+    const uint32_t tile_b = (wfmt == 1u) ? 144u : ((wfmt >= 2u) ? 512u : 272u);
+    const uint32_t strip_b = k_tiles * tile_b;
+    const uint32_t my_strips = (n_strips > rank) ? ((n_strips - 1u - rank) / nc + 1u) : 0u;
+
+    if (my_strips > 0u) {
+        setup_mvmul_cfg(wfmt, cnt);
+        const uint32_t w_slots = (wfmt >= 2u) ? 2u : 4u;
+        const uint32_t w_stride = (wfmt >= 2u) ? 163840u : 81920u;
+        const uint32_t w_mask = w_slots - 1u;
+
+        volatile LingMvmulDesc &md = mm_desc();
+        md.num_strips = my_strips;
+        md.k_tiles = k_tiles;
+        md.chunk_tiles = 128u;
+        md.x_l1_addr = x_l1_addr;
+        md.w_ring_base = LING_L1_W_RING_ADDR;
+        md.w_ring_stride = w_stride;
+        md.w_ring_mask = w_mask;
+        md.out_ring_base = LING_L1_OUT_RING_ADDR;
+        md.out_ring_stride = 4096u;
+        md.preloaded_w = 0u;
+        md.m_rows = cnt;
+        md.wfmt = wfmt;
+        md.row_groups = 1u;
+        md.x_grp_bytes = 0u;
+        FENCE();
+
+        volatile LingWorkerMailbox &m = wmb();
+        const uint32_t seq = ++g_worker_seq;
+        m.cmd = LING_WCMD_MVMUL;
+        m.w_ready = 0u;
+        m.w_free = 0u;
+        m.out_ready = 0u;
+        m.out_free = 0u;
+        m.sem_init_done = 0u;
+        FENCE();
+        m.go = seq;
+        FENCE();
+
+        const uint32_t vc = rank & 3u;
+        uint32_t w_issued = 0u, w_landed = 0u, out_done = 0u;
+        uint32_t rd_issued = PHYS_RD32(kNoc0RdResp);
+        uint32_t slot_rd_target[4]{};
+
+        while (w_landed < my_strips || out_done < my_strips) {
+            if (w_issued < my_strips && (w_issued - w_landed) < w_slots && (w_issued - m.w_free) < w_slots) {
+                const uint32_t gs = rank + w_issued * nc;
+                const uint32_t slot = w_issued & w_mask;
+                noc0_read_chunked(c.dram_noc0[gs & 7u], w_dram_base + (gs >> 3u) * strip_b,
+                                  LING_L1_W_RING_ADDR + slot * w_stride, strip_b, slot, vc, rd_issued);
+                slot_rd_target[slot] = rd_issued;
+                ++w_issued;
+            }
+            while (w_landed < w_issued) {
+                const uint32_t ls = w_landed & w_mask;
+                if ((int32_t)(PHYS_RD32(kNoc0RdResp) - slot_rd_target[ls]) < 0 || !noc_id_idle(kNoc0, ls)) break;
+                ++w_landed;
+                m.w_ready = w_landed;
+                FENCE();
+            }
+            while (out_done < my_strips && m.out_ready > out_done) {
+                const uint32_t gs = rank + out_done * nc;
+                const uint32_t out_slot = LING_L1_OUT_RING_ADDR + (out_done & (LING_OUT_RING_SLOTS - 1u)) * 4096u;
+                ling_acc_strip16_o2(local_acc, out_done, m_total, (const float *)out_slot, act_t, row_w, cnt,
+                                    alpha_down ? (alpha_down + (gs << 4u)) : nullptr, init_zero);
+                ++out_done;
+                m.out_free = out_done;
+                FENCE();
+            }
+        }
+        for (uint32_t r = 1u; r <= 4u; ++r) {
+            while (m.done[r] != seq) FENCE();
+        }
+        FENCE();
+    }
+    sync_chip();
+}
+
+// Single end-of-MoE-layer async dual-NOC gather of local_acc[my_strips][m_total][16] -> row-major out_lead_l1!
+[[gnu::noinline, gnu::optimize("Os")]] static void ling_gather_w2_acc_local(const float *local_acc, uint32_t n_out,
+                                                                            uint32_t m_total, uint32_t out_lead_l1) {
+    const volatile LingDecodeConfig &c = cfg_ro();
+    const uint32_t rank = c.core_rank;
+    const uint32_t nc = c.num_cores;
+    const uint32_t n_strips = n_out >> 4u;
+    const uint32_t my_strips = (n_strips > rank) ? ((n_strips - 1u - rank) / nc + 1u) : 0u;
+    const uint32_t base_l1 = uint32_t((uintptr_t)local_acc);
+    const uint32_t vc = rank & 3u;
+    if (my_strips > 0u) {
+        if (rank == 0u) {
+            for (uint32_t s = 0u; s < my_strips; ++s) {
+                const uint32_t gs = rank + s * nc;
+                for (uint32_t r = 0u; r < m_total; ++r) {
+                    const uint32_t src_r = base_l1 + (s * m_total + r) * 64u;
+                    const uint32_t dst_lead = out_lead_l1 + (r * n_out + (gs << 4u)) * 4u;
+                    memcpy((void *)dst_lead, (const void *)src_r, 64u);
+                }
+            }
+        } else if (c.is_silicon != 0u && (rank & 1u) != 0u) {
+            for (uint32_t s = 0u; s < my_strips; ++s) {
+                const uint32_t gs = rank + s * nc;
+                uint32_t wr_t = PHYS_RD32(kNoc1WrAck);
+                for (uint32_t r = 0u; r < m_total; ++r) {
+                    const uint32_t src_r = base_l1 + (s * m_total + r) * 64u;
+                    const uint32_t dst_lead = out_lead_l1 + (r * n_out + (gs << 4u)) * 4u;
+                    noc1_write_async(c.lead_noc1_coord, dst_lead, src_r, 64u, 9u, vc);
+                    ++wr_t;
+                }
+                noc1_wait_wr_ack(wr_t, 9u);
+            }
+        } else {
+            for (uint32_t s = 0u; s < my_strips; ++s) {
+                const uint32_t gs = rank + s * nc;
+                uint32_t wr_t = PHYS_RD32(kNoc0WrAck);
+                for (uint32_t r = 0u; r < m_total; ++r) {
+                    const uint32_t src_r = base_l1 + (s * m_total + r) * 64u;
+                    const uint32_t dst_lead = out_lead_l1 + (r * n_out + (gs << 4u)) * 4u;
+                    noc0_write_async(c.lead_coord, dst_lead, src_r, 64u, 9u);
+                    ++wr_t;
+                }
+                noc0_wait_wr_ack(wr_t, 9u);
+            }
+        }
+    }
+    sync_chip();
+}
+
+// Common -O2 scalar helpers (paired-BF16 uint32_t fast paths)
 [[gnu::noinline, gnu::optimize("O2")]] static void ling_rmsnorm_bf16_o2(
     const uint16_t *x_bf16, const float *w_f32, uint16_t *out_bf16, uint32_t n, float eps) {
+    if ((((uintptr_t)x_bf16 | (uintptr_t)out_bf16) & 3u) == 0u && (n & 7u) == 0u) {
+        const auto *x32 = (const uint32_t *)x_bf16;
+        auto *o32 = (uint32_t *)out_bf16;
+        const uint32_t n32 = n >> 1u;
+        constexpr uint32_t kHi = 0xFFFF0000u;
+        float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+        for (uint32_t i = 0u; i < n32; i += 4u) {
+            const uint32_t p0 = x32[i + 0u], p1 = x32[i + 1u], p2 = x32[i + 2u], p3 = x32[i + 3u];
+            const float a0 = ds_math::u2f(p0 << 16), b0 = ds_math::u2f(p0 & kHi);
+            const float a1 = ds_math::u2f(p1 << 16), b1 = ds_math::u2f(p1 & kHi);
+            const float a2 = ds_math::u2f(p2 << 16), b2 = ds_math::u2f(p2 & kHi);
+            const float a3 = ds_math::u2f(p3 << 16), b3 = ds_math::u2f(p3 & kHi);
+            s0 += a0 * a0 + b0 * b0;
+            s1 += a1 * a1 + b1 * b1;
+            s2 += a2 * a2 + b2 * b2;
+            s3 += a3 * a3 + b3 * b3;
+        }
+        const float sq = (s0 + s1) + (s2 + s3);
+        const float inv = ds_math::fast_rsqrt(sq * ds_math::fast_rcp(float(n)) + eps);
+        for (uint32_t i = 0u; i < n32; ++i) {
+            const uint32_t p = x32[i];
+            const uint32_t lo = ds_math::f32_to_bf16(ds_math::u2f(p << 16) * inv * w_f32[i * 2u + 0u]);
+            const uint32_t hi = ds_math::f32_to_bf16(ds_math::u2f(p & kHi) * inv * w_f32[i * 2u + 1u]);
+            o32[i] = lo | (hi << 16);
+        }
+        return;
+    }
     float sq = 0.0f;
     for (uint32_t i = 0u; i < n; ++i) {
         const float v = ds_math::bf16_to_f32(x_bf16[i]);
@@ -710,6 +950,18 @@ static inline void disable_dcache_and_sg() {
 
 [[gnu::noinline, gnu::optimize("O2")]] static void ling_add_residual_bf16_o2(
     uint16_t *x_bf16, const float *delta_f32, uint32_t n) {
+    if (((uintptr_t)x_bf16 & 3u) == 0u && (n & 3u) == 0u) {
+        auto *x32 = (uint32_t *)x_bf16;
+        const uint32_t n32 = n >> 1u;
+        constexpr uint32_t kHi = 0xFFFF0000u;
+        for (uint32_t i = 0u; i < n32; ++i) {
+            const uint32_t p = x32[i];
+            const uint32_t lo = ds_math::f32_to_bf16(ds_math::u2f(p << 16) + delta_f32[i * 2u + 0u]);
+            const uint32_t hi = ds_math::f32_to_bf16(ds_math::u2f(p & kHi) + delta_f32[i * 2u + 1u]);
+            x32[i] = lo | (hi << 16);
+        }
+        return;
+    }
     for (uint32_t i = 0u; i < n; ++i) {
         x_bf16[i] = ds_math::f32_to_bf16(ds_math::bf16_to_f32(x_bf16[i]) + delta_f32[i]);
     }

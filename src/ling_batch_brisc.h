@@ -71,19 +71,30 @@ constexpr uint32_t kBkMeta   = LING_L1_ACT_ADDR + 0x78400u; //   9 KiB kda_meta
     const uint32_t nc = c.num_cores;
     constexpr uint32_t kConvB = 3u * 3u * LING_FW_KDA_PROJ_CHIP * 2u; // 36,864 B
 
-    // 1. Load x[M][4096], input_norm, kda_meta -> h_norm_rm[M][4096] in kBkQ -> mcast
+    // 1. Load x[M][4096], input_norm, kda_meta -> parallel M-row RMSNorm -> h_norm_rm[M][4096] in kBkQ -> mcast
     if (rank == 0u) {
         noc0_read_sync(c.dram_noc0[0], c.x_dram_addr, kBkX, M * LING_FW_DIM * 2u);
         noc0_read_sync(c.dram_noc0[0], ld.input_norm_addr, LING_L1_SCRATCH_ADDR, LING_FW_DIM * 4u);
         noc0_read_sync(c.dram_noc0[0], ld.kda_meta_addr, kBkMeta,
                        (LING_FW_KDA_HEADS_CHIP + LING_FW_KDA_PROJ_CHIP + LING_FW_KDA_HEAD_DIM) * 4u);
-        for (uint32_t t = 0u; t < M; ++t) {
-            ling_rmsnorm_bf16_o2((const uint16_t *)(kBkX + t * LING_FW_DIM * 2u), (const float *)LING_L1_SCRATCH_ADDR,
-                                 (uint16_t *)(kBkQ + t * LING_FW_DIM * 2u), LING_FW_DIM, 1.0e-6f);
-        }
         FENCE();
-        noc0_mcast_all(kBkQ, kBkQ, M * LING_FW_DIM * 2u, false);
+        noc0_mcast_all(kBkX, kBkX, M * LING_FW_DIM * 2u, false);
+        noc0_mcast_all(LING_L1_SCRATCH_ADDR, LING_L1_SCRATCH_ADDR, LING_FW_DIM * 4u, false);
         noc0_mcast_all(kBkMeta, kBkMeta, 0x2400u, false);
+    }
+    sync_chip();
+    for (uint32_t t = rank; t < M; t += nc) {
+        const uint32_t off = t * LING_FW_DIM * 2u;
+        ling_rmsnorm_bf16_o2((const uint16_t *)(kBkX + off), (const float *)LING_L1_SCRATCH_ADDR,
+                             (uint16_t *)(kBkQ + off), LING_FW_DIM, 1.0e-6f);
+        if (rank > 0u) {
+            FENCE();
+            noc0_write_sync(c.lead_coord, kBkQ + off, kBkQ + off, LING_FW_DIM * 2u);
+        }
+    }
+    sync_chip();
+    if (rank == 0u) {
+        noc0_mcast_all(kBkQ, kBkQ, M * LING_FW_DIM * 2u, false);
     }
     sync_chip();
 
@@ -827,6 +838,7 @@ constexpr uint32_t kBcBlkScr   = LING_L1_ACT_ADDR + 0x68000u; //  96 KiB blk_sco
     const volatile LingDecodeConfig &c = cfg_ro();
     const volatile LingLayerDesc &ld = layer_desc(layer_idx);
     const uint32_t rank = c.core_rank;
+    const uint32_t nc = c.num_cores;
     const bool clamp10 = (ld.flags & LING_LAYER_FLAG_SWIGLU_CLAMP10) != 0u;
 
     constexpr uint32_t kBdX      = LING_L1_ACT_ADDR + 0x00000u; //  64 KiB [M][4096] BF16
@@ -839,11 +851,22 @@ constexpr uint32_t kBcBlkScr   = LING_L1_ACT_ADDR + 0x68000u; //  96 KiB blk_sco
     if (rank == 0u) {
         noc0_read_sync(c.dram_noc0[0], c.x_dram_addr, kBdX, M * LING_FW_DIM * 2u);
         noc0_read_sync(c.dram_noc0[0], ld.post_norm_addr, LING_L1_SCRATCH_ADDR, LING_FW_DIM * 4u);
-        for (uint32_t t = 0u; t < M; ++t) {
-            ling_rmsnorm_bf16_o2((const uint16_t *)(kBdX + t * LING_FW_DIM * 2u), (const float *)LING_L1_SCRATCH_ADDR,
-                                 (uint16_t *)(kBdW1Out + t * LING_FW_DIM * 2u), LING_FW_DIM, 1.0e-6f);
-        }
         FENCE();
+        noc0_mcast_all(kBdX, kBdX, M * LING_FW_DIM * 2u, false);
+        noc0_mcast_all(LING_L1_SCRATCH_ADDR, LING_L1_SCRATCH_ADDR, LING_FW_DIM * 4u, false);
+    }
+    sync_chip();
+    for (uint32_t t = rank; t < M; t += nc) {
+        const uint32_t off = t * LING_FW_DIM * 2u;
+        ling_rmsnorm_bf16_o2((const uint16_t *)(kBdX + off), (const float *)LING_L1_SCRATCH_ADDR,
+                             (uint16_t *)(kBdW1Out + off), LING_FW_DIM, 1.0e-6f);
+        if (rank > 0u) {
+            FENCE();
+            noc0_write_sync(c.lead_coord, kBdW1Out + off, kBdW1Out + off, LING_FW_DIM * 2u);
+        }
+    }
+    sync_chip();
+    if (rank == 0u) {
         noc0_mcast_all(kBdW1Out, kBdW1Out, M * LING_FW_DIM * 2u, false);
     }
     sync_chip();
@@ -852,17 +875,7 @@ constexpr uint32_t kBcBlkScr   = LING_L1_ACT_ADDR + 0x68000u; //  96 KiB blk_sco
 
     ling_mvmul_batch(ld.shared_w1_addr, LING_FW_DENSE_HIDDEN_CHIP, LING_FW_DIM, M, kBdXTiled, kBdW1Out, false, 0u);
     ling_mvmul_batch(ld.shared_w3_addr, LING_FW_DENSE_HIDDEN_CHIP, LING_FW_DIM, M, kBdXTiled, kBdW3Out, false, 0u);
-    if (rank == 0u) {
-        for (uint32_t t = 0u; t < M; ++t) {
-            ling_swiglu_scaled_o2((const float *)kBdW1Out + t * LING_FW_DENSE_HIDDEN_CHIP,
-                                  (const float *)kBdW3Out + t * LING_FW_DENSE_HIDDEN_CHIP, nullptr, nullptr,
-                                  (uint16_t *)kBdHMid + t * LING_FW_DENSE_HIDDEN_CHIP,
-                                  LING_FW_DENSE_HIDDEN_CHIP, clamp10);
-        }
-        FENCE();
-        noc0_mcast_all(kBdHMid, kBdHMid, M * LING_FW_DENSE_HIDDEN_CHIP * 2u, false);
-    }
-    sync_chip();
+    ling_swiglu_parallel(kBdW1Out, kBdW3Out, nullptr, nullptr, kBdHMid, M, LING_FW_DENSE_HIDDEN_CHIP, clamp10, true);
     ling_tile_x_local_o2((const uint16_t *)kBdHMid, M, LING_FW_DENSE_HIDDEN_CHIP, kBdXTiled);
     sync_chip();
 
@@ -901,25 +914,21 @@ constexpr uint32_t kBmExpTbl  = LING_L1_ACT_ADDR + 0x7B800u; //   2 KiB exp_slot
     const bool exp_bfp8 = (ld.flags & LING_LAYER_FLAG_EXP_BFP8) != 0u;
     const uint32_t exp_wfmt = exp_bfp8 ? 0u : 1u;
 
-    // 3. Shared Expert (batched M rows) -> initialize kBmAcc[M][4096] FP32
-    ling_tile_x_local_o2((const uint16_t *)kBmHNorm, M, LING_FW_DIM, kBmXTiled);
+    // Distributed local_acc ([my_strips][M][16] <= 16 KiB) at LING_L1_SCRATCH_ADDR + cached full-M tiled h_norm (64 KiB)
+    // at LING_L1_SCRATCH_ADDR + 0x20000u (completely disjoint from ERISC1 AR staging at +0x10000u..+0x20000u!).
+    auto *local_acc = (float *)LING_L1_SCRATCH_ADDR;
+    constexpr uint32_t kBmAllXTiled = LING_L1_SCRATCH_ADDR + 0x20000u;
+
+    // 3. Shared Expert (batched M rows) -> initialize distributed local_acc directly (ZERO NOC gather!)
+    ling_tile_x_local_o2((const uint16_t *)kBmHNorm, M, LING_FW_DIM, kBmAllXTiled);
     sync_chip();
-    ling_mvmul_batch(ld.shared_w1_addr, LING_FW_MOE_HIDDEN_CHIP, LING_FW_DIM, M, kBmXTiled, kBmW1Out, false, 0u);
-    ling_mvmul_batch(ld.shared_w3_addr, LING_FW_MOE_HIDDEN_CHIP, LING_FW_DIM, M, kBmXTiled, kBmW3Out, false, 0u);
-    if (rank == 0u) {
-        for (uint32_t t = 0u; t < M; ++t) {
-            ling_swiglu_scaled_o2((const float *)kBmW1Out + t * LING_FW_MOE_HIDDEN_CHIP,
-                                  (const float *)kBmW3Out + t * LING_FW_MOE_HIDDEN_CHIP, nullptr, nullptr,
-                                  (uint16_t *)kBmHMid + t * LING_FW_MOE_HIDDEN_CHIP,
-                                  LING_FW_MOE_HIDDEN_CHIP, clamp10);
-        }
-        FENCE();
-        noc0_mcast_all(kBmHMid, kBmHMid, M * LING_FW_MOE_HIDDEN_CHIP * 2u, false);
-    }
-    sync_chip();
+    ling_mvmul_batch(ld.shared_w1_addr, LING_FW_MOE_HIDDEN_CHIP, LING_FW_DIM, M, kBmAllXTiled, kBmW1Out, false, 0u);
+    ling_mvmul_batch(ld.shared_w3_addr, LING_FW_MOE_HIDDEN_CHIP, LING_FW_DIM, M, kBmAllXTiled, kBmW3Out, false, 0u);
+    ling_swiglu_parallel(kBmW1Out, kBmW3Out, nullptr, nullptr, kBmHMid, M, LING_FW_MOE_HIDDEN_CHIP, clamp10, true);
     ling_tile_x_local_o2((const uint16_t *)kBmHMid, M, LING_FW_MOE_HIDDEN_CHIP, kBmXTiled);
     sync_chip();
-    ling_mvmul_batch(ld.shared_w2_addr, LING_FW_DIM, LING_FW_MOE_HIDDEN_CHIP, M, kBmXTiled, kBmAcc, false, 0u);
+    ling_mvmul_w2_acc_local(ld.shared_w2_addr, LING_FW_DIM, LING_FW_MOE_HIDDEN_CHIP, M, M, kBmXTiled, local_acc,
+                            nullptr, nullptr, nullptr, true, false, 0u);
 
     // 4. Deduplicated Unique Routed Experts in strictly ascending expert_id order!
     const uint32_t tile_b = exp_bfp8 ? 272u : 144u;
@@ -935,9 +944,19 @@ constexpr uint32_t kBmExpTbl  = LING_L1_ACT_ADDR + 0x7B800u; //   2 KiB exp_slot
         const uint16_t eid = br->unique_eids[u];
 
         uint8_t act_t[LING_MAX_BATCH];
+        float row_w[LING_MAX_BATCH];
         uint32_t cnt = 0u;
         for (uint32_t t = 0u; t < M; ++t) {
-            if ((mask & (1u << t)) != 0u) act_t[cnt++] = uint8_t(t);
+            if ((mask & (1u << t)) != 0u) {
+                act_t[cnt] = uint8_t(t);
+                float wt = 0.0f;
+                const uint32_t na = br->tok_num_act[t];
+                for (uint32_t k = 0u; k < na; ++k) {
+                    if (br->tok_picks[t][k] == eid) { wt = br->tok_weights[t][k]; break; }
+                }
+                row_w[cnt] = wt;
+                ++cnt;
+            }
         }
 
         const uint32_t w1_addr = slot_addr;
@@ -946,8 +965,7 @@ constexpr uint32_t kBmExpTbl  = LING_L1_ACT_ADDR + 0x7B800u; //   2 KiB exp_slot
         const uint32_t sc_addr = w2_addr + w2_ch_b;
 
         if (cnt == 1u) {
-            const uint32_t t0 = act_t[0];
-            const uint32_t x_t0 = kBmHNorm + t0 * LING_FW_DIM * 2u;
+            const uint32_t x_t0 = kBmHNorm + uint32_t(act_t[0]) * LING_FW_DIM * 2u;
             ling_mvmul_generic(w1_addr, LING_FW_MOE_HIDDEN_CHIP, LING_FW_DIM, x_t0, kBmW1Out, false, false, exp_wfmt);
             ling_mvmul_generic(w3_addr, LING_FW_MOE_HIDDEN_CHIP, LING_FW_DIM, x_t0, kBmW3Out, false, false, exp_wfmt);
             if (rank == 0u) {
@@ -956,6 +974,7 @@ constexpr uint32_t kBmExpTbl  = LING_L1_ACT_ADDR + 0x7B800u; //   2 KiB exp_slot
                 if (!exp_bfp8) {
                     noc0_read_sync(c.dram_noc0[0], sc_addr, kBmScales,
                                    (LING_FW_MOE_HIDDEN_CHIP * 2u + LING_FW_DIM) * 4u);
+                    noc0_mcast_all(kBmScales, kBmScales, (LING_FW_MOE_HIDDEN_CHIP * 2u + LING_FW_DIM) * 4u, false);
                     ag = (const float *)kBmScales;
                     au = ag + LING_FW_MOE_HIDDEN_CHIP;
                 }
@@ -964,72 +983,39 @@ constexpr uint32_t kBmExpTbl  = LING_L1_ACT_ADDR + 0x7B800u; //   2 KiB exp_slot
                 FENCE();
             }
             sync_chip();
-            ling_mvmul_generic(w2_addr, LING_FW_DIM, LING_FW_MOE_HIDDEN_CHIP, kBmHMid, kBmYTmp, false, true, exp_wfmt);
-            if (rank == 0u) {
-                float wt = 0.0f;
-                const uint32_t na = br->tok_num_act[t0];
-                for (uint32_t k = 0u; k < na; ++k) {
-                    if (br->tok_picks[t0][k] == eid) { wt = br->tok_weights[t0][k]; break; }
-                }
-                auto *acc = (float *)kBmAcc + t0 * LING_FW_DIM;
-                const auto *yt = (const float *)kBmYTmp;
-                const float *ad = exp_bfp8 ? nullptr : ((const float *)kBmScales + LING_FW_MOE_HIDDEN_CHIP * 2u);
-                for (uint32_t d = 0u; d < LING_FW_DIM; ++d) {
-                    acc[d] += yt[d] * (ad ? ad[d] : 1.0f) * wt;
-                }
-                FENCE();
-            }
-            sync_chip();
+            const float *ad = exp_bfp8 ? nullptr : ((const float *)kBmScales + LING_FW_MOE_HIDDEN_CHIP * 2u);
+            ling_mvmul_w2_acc_local(w2_addr, LING_FW_DIM, LING_FW_MOE_HIDDEN_CHIP, 1u, M, kBmHMid, local_acc,
+                                    act_t, row_w, ad, false, true, exp_wfmt);
         } else {
-            // Shared across cnt >= 2 tokens: pack subset locally (0 mcast!) and stream expert weights ONCE!
-            ling_tile_x_indexed_o2((const uint16_t *)kBmHNorm, act_t, cnt, LING_FW_DIM, kBmXTiled);
-            sync_chip();
-            ling_mvmul_batch(w1_addr, LING_FW_MOE_HIDDEN_CHIP, LING_FW_DIM, cnt, kBmXTiled, kBmW1Out, false, exp_wfmt);
-            ling_mvmul_batch(w3_addr, LING_FW_MOE_HIDDEN_CHIP, LING_FW_DIM, cnt, kBmXTiled, kBmW3Out, false, exp_wfmt);
-            if (rank == 0u) {
-                const float *ag = nullptr;
-                const float *au = nullptr;
-                if (!exp_bfp8) {
+            uint32_t x_use = kBmAllXTiled;
+            if (cnt != M) {
+                ling_tile_x_indexed_o2((const uint16_t *)kBmHNorm, act_t, cnt, LING_FW_DIM, kBmXTiled);
+                sync_chip();
+                x_use = kBmXTiled;
+            }
+            ling_mvmul_batch(w1_addr, LING_FW_MOE_HIDDEN_CHIP, LING_FW_DIM, cnt, x_use, kBmW1Out, false, exp_wfmt);
+            ling_mvmul_batch(w3_addr, LING_FW_MOE_HIDDEN_CHIP, LING_FW_DIM, cnt, x_use, kBmW3Out, false, exp_wfmt);
+            if (!exp_bfp8) {
+                if (rank == 0u) {
                     noc0_read_sync(c.dram_noc0[0], sc_addr, kBmScales,
                                    (LING_FW_MOE_HIDDEN_CHIP * 2u + LING_FW_DIM) * 4u);
-                    ag = (const float *)kBmScales;
-                    au = ag + LING_FW_MOE_HIDDEN_CHIP;
+                    noc0_mcast_all(kBmScales, kBmScales, (LING_FW_MOE_HIDDEN_CHIP * 2u + LING_FW_DIM) * 4u, false);
                 }
-                for (uint32_t j = 0u; j < cnt; ++j) {
-                    ling_swiglu_scaled_o2((const float *)kBmW1Out + j * LING_FW_MOE_HIDDEN_CHIP,
-                                          (const float *)kBmW3Out + j * LING_FW_MOE_HIDDEN_CHIP, ag, au,
-                                          (uint16_t *)kBmHMid + j * LING_FW_MOE_HIDDEN_CHIP,
-                                          LING_FW_MOE_HIDDEN_CHIP, clamp10);
-                }
-                FENCE();
-                noc0_mcast_all(kBmHMid, kBmHMid, cnt * LING_FW_MOE_HIDDEN_CHIP * 2u, false);
+                sync_chip();
             }
-            sync_chip();
+            const float *ag = exp_bfp8 ? nullptr : (const float *)kBmScales;
+            const float *au = exp_bfp8 ? nullptr : (ag + LING_FW_MOE_HIDDEN_CHIP);
+            const float *ad = exp_bfp8 ? nullptr : (ag + LING_FW_MOE_HIDDEN_CHIP * 2u);
+            ling_swiglu_parallel(kBmW1Out, kBmW3Out, ag, au, kBmHMid, cnt, LING_FW_MOE_HIDDEN_CHIP, clamp10, true);
             ling_tile_x_local_o2((const uint16_t *)kBmHMid, cnt, LING_FW_MOE_HIDDEN_CHIP, kBmXTiled);
             sync_chip();
-            ling_mvmul_batch(w2_addr, LING_FW_DIM, LING_FW_MOE_HIDDEN_CHIP, cnt, kBmXTiled, kBmYTmp, false, exp_wfmt);
-            if (rank == 0u) {
-                const float *ad = exp_bfp8 ? nullptr : ((const float *)kBmScales + LING_FW_MOE_HIDDEN_CHIP * 2u);
-                for (uint32_t j = 0u; j < cnt; ++j) {
-                    const uint32_t tj = act_t[j];
-                    float wt = 0.0f;
-                    const uint32_t na = br->tok_num_act[tj];
-                    for (uint32_t k = 0u; k < na; ++k) {
-                        if (br->tok_picks[tj][k] == eid) { wt = br->tok_weights[tj][k]; break; }
-                    }
-                    auto *acc = (float *)kBmAcc + tj * LING_FW_DIM;
-                    const auto *yt = (const float *)kBmYTmp + j * LING_FW_DIM;
-                    for (uint32_t d = 0u; d < LING_FW_DIM; ++d) {
-                        acc[d] += yt[d] * (ad ? ad[d] : 1.0f) * wt;
-                    }
-                }
-                FENCE();
-            }
-            sync_chip();
+            ling_mvmul_w2_acc_local(w2_addr, LING_FW_DIM, LING_FW_MOE_HIDDEN_CHIP, cnt, M, kBmXTiled, local_acc,
+                                    act_t, row_w, ad, false, false, exp_wfmt);
         }
     }
 
-    // 5. Chunked 4-chip ERISC1 All-Reduce -> residual add into x_dram_addr!
+    // 5. Gather distributed local_acc ONCE -> chunked ERISC1 AR -> residual add into x_dram_addr!
+    ling_gather_w2_acc_local(local_acc, LING_FW_DIM, M, kBmAcc);
     if (c.num_chips > 1u) {
         ling_erisc_all_reduce_f32_chunked(kBmAcc, M * LING_FW_DIM);
     }
@@ -1041,10 +1027,18 @@ constexpr uint32_t kBmExpTbl  = LING_L1_ACT_ADDR + 0x7B800u; //   2 KiB exp_slot
     sync_chip();
 }
 
+struct alignas(64) LingRtrTokSlot {
+    uint16_t picks[LING_FW_TOP_K];
+    float weights[LING_FW_TOP_K];
+    uint32_t _pad[4];
+};
+static_assert(sizeof(LingRtrTokSlot) == 64u, "LingRtrTokSlot must be 64 B");
+
 [[gnu::noinline, gnu::optimize("Os")]] static void ling_run_moe_layer_batch(uint32_t layer_idx, uint32_t M) {
     const volatile LingDecodeConfig &c = cfg_ro();
     const volatile LingLayerDesc &ld = layer_desc(layer_idx);
     const uint32_t rank = c.core_rank;
+    const uint32_t nc = c.num_cores;
     const bool is_dspark = (ld.flags & LING_LAYER_FLAG_DSPARK_MOE) != 0u;
     const uint32_t num_exp = is_dspark ? 128u : LING_FW_NUM_EXPERTS;
     const uint32_t n_group = is_dspark ? 1u : LING_FW_N_GROUP;
@@ -1054,13 +1048,25 @@ constexpr uint32_t kBmExpTbl  = LING_L1_ACT_ADDR + 0x7B800u; //   2 KiB exp_slot
     if (rank == 0u) {
         noc0_read_sync(c.dram_noc0[0], c.x_dram_addr, kBmX, M * LING_FW_DIM * 2u);
         noc0_read_sync(c.dram_noc0[0], ld.post_norm_addr, LING_L1_SCRATCH_ADDR, LING_FW_DIM * 4u);
-        for (uint32_t t = 0u; t < M; ++t) {
-            ling_rmsnorm_bf16_o2((const uint16_t *)(kBmX + t * LING_FW_DIM * 2u), (const float *)LING_L1_SCRATCH_ADDR,
-                                 (uint16_t *)(kBmHNorm + t * LING_FW_DIM * 2u), LING_FW_DIM, 1.0e-6f);
-        }
         noc0_read_sync(c.dram_noc0[0], ld.router_bias_addr, kBmRtrBias, num_exp * 4u);
         noc0_read_sync(c.dram_noc0[0], ld.exp_table_addr, kBmExpTbl, num_exp * 4u);
         FENCE();
+        noc0_mcast_all(kBmX, kBmX, M * LING_FW_DIM * 2u, false);
+        noc0_mcast_all(LING_L1_SCRATCH_ADDR, LING_L1_SCRATCH_ADDR, LING_FW_DIM * 4u, false);
+        noc0_mcast_all(kBmRtrBias, kBmRtrBias, num_exp * 4u, false);
+    }
+    sync_chip();
+    for (uint32_t t = rank; t < M; t += nc) {
+        const uint32_t off = t * LING_FW_DIM * 2u;
+        ling_rmsnorm_bf16_o2((const uint16_t *)(kBmX + off), (const float *)LING_L1_SCRATCH_ADDR,
+                             (uint16_t *)(kBmHNorm + off), LING_FW_DIM, 1.0e-6f);
+        if (rank > 0u) {
+            FENCE();
+            noc0_write_sync(c.lead_coord, kBmHNorm + off, kBmHNorm + off, LING_FW_DIM * 2u);
+        }
+    }
+    sync_chip();
+    if (rank == 0u) {
         noc0_mcast_all(kBmHNorm, kBmHNorm, M * LING_FW_DIM * 2u, false);
     }
     sync_chip();
@@ -1070,25 +1076,42 @@ constexpr uint32_t kBmExpTbl  = LING_L1_ACT_ADDR + 0x7B800u; //   2 KiB exp_slot
     const uint32_t rtr_wfmt = (ld.flags & LING_LAYER_FLAG_RTR_BF16) ? 3u : 0u;
     ling_mvmul_batch(ld.router_w_addr, num_exp, LING_FW_DIM, M, kBmXTiled, kBmYTmp, false, rtr_wfmt);
 
+    // Parallel M-row Router Top-K across rank < M!
+    constexpr uint32_t kBmRtrPerTok = kBmYTmp + 0x8000u; // 8 x 64 B = 512 B (disjoint from [0..16K) logits!)
+    if (rank == 0u) {
+        noc0_mcast_all(kBmYTmp, kBmYTmp, M * num_exp * 4u, false);
+    }
+    sync_chip();
+    float rtr_scale = 2.5f;
+    if (ld.router_scale_bits != 0u) {
+        const uint32_t sb = ld.router_scale_bits;
+        memcpy(&rtr_scale, &sb, 4u);
+    }
+    for (uint32_t t = rank; t < M; t += nc) {
+        auto *sl = (LingRtrTokSlot *)(kBmRtrPerTok + t * sizeof(LingRtrTokSlot));
+        ling_router_group_topk_o2((const float *)kBmYTmp + t * num_exp, (const float *)kBmRtrBias,
+                                  num_exp, n_group, topk_grp, top_k, rtr_scale, sl->picks, sl->weights);
+        if (rank > 0u) {
+            FENCE();
+            noc0_write_sync(c.lead_coord, kBmRtrPerTok + t * sizeof(LingRtrTokSlot),
+                            kBmRtrPerTok + t * sizeof(LingRtrTokSlot), sizeof(LingRtrTokSlot));
+        }
+    }
+    sync_chip();
+
     if (rank == 0u) {
         auto *br = (LingBatchRouterResult *)LING_L1_SCALAR_ADDR;
         memset((void *)br, 0, sizeof(LingBatchRouterResult));
         br->m_rows = M;
 
-        float rtr_scale = 2.5f;
-        if (ld.router_scale_bits != 0u) {
-            const uint32_t sb = ld.router_scale_bits;
-            memcpy(&rtr_scale, &sb, 4u);
-        }
-
         uint32_t n_uniq = 0u;
         for (uint32_t t = 0u; t < M; ++t) {
-            ling_router_group_topk_o2((const float *)kBmYTmp + t * num_exp, (const float *)kBmRtrBias,
-                                      num_exp, n_group, topk_grp, top_k, rtr_scale,
-                                      br->tok_picks[t], br->tok_weights[t]);
+            const auto *sl = (const LingRtrTokSlot *)(kBmRtrPerTok + t * sizeof(LingRtrTokSlot));
             br->tok_num_act[t] = uint8_t(top_k);
             for (uint32_t k = 0u; k < top_k; ++k) {
-                const uint16_t eid = br->tok_picks[t][k];
+                const uint16_t eid = sl->picks[k];
+                br->tok_picks[t][k] = eid;
+                br->tok_weights[t][k] = sl->weights[k];
                 uint32_t found = n_uniq;
                 for (uint32_t u = 0u; u < n_uniq; ++u) {
                     if (br->unique_eids[u] == eid) { found = u; break; }
