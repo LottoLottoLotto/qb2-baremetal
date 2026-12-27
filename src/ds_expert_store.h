@@ -59,6 +59,23 @@ bool ds_prepack_expert_to_chip_ptrs(const uint8_t *w1_nib, const uint8_t *w1_sc,
                                     const uint8_t *w2_nib, const uint8_t *w2_sc,
                                     uint8_t *const chip_banks_out[DS_NUM_CHIPS]) noexcept;
 
+// Stage-25: 1-pass K-NF2 packers from row-major DDR5 K-NF2 weight/scale pointers into 8-channel
+// bank-striped 5,120 B/page K-NF2 staging buffers (2,785,280 B/chip).
+bool ds_prepack_nf2_expert_all_chips_banks(const uint8_t *w1_q2, const uint8_t *w1_sc,
+                                           const uint8_t *w3_q2, const uint8_t *w3_sc,
+                                           const uint8_t *w2_q2, const uint8_t *w2_sc,
+                                           uint8_t *banks_out_4chip) noexcept;
+
+bool ds_prepack_nf2_expert_to_chip_ptrs(const uint8_t *w1_q2, const uint8_t *w1_sc,
+                                        const uint8_t *w3_q2, const uint8_t *w3_sc,
+                                        const uint8_t *w2_q2, const uint8_t *w2_sc,
+                                        uint8_t *const chip_banks_out[DS_NUM_CHIPS]) noexcept;
+
+// Stage-25: Reads one routed MXFP4 expert from safetensors (via ::pread + POSIX_FADV_DONTNEED),
+// quantizes to 2.5-bit K-NF2, and packs all 4 chips into `banks_out_4chip` (4 * DS_NF2_CHIP_STAGING_BYTES).
+bool ds_pack_nf2_expert_banks_from_safetensors(const DsSafetensors &sf, uint16_t layer, uint16_t expert,
+                                               uint8_t *banks_out_4chip, std::string *err = nullptr);
+
 // 2 MiB hugepage-aligned anonymous host memory (MAP_PRIVATE | MAP_ANONYMOUS, MADV_HUGEPAGE, MADV_DONTFORK).
 // Never backed by a file (avoids kernel 7.0 KMD pin hang on file-backed pages).
 class DsHugeBuffer {
@@ -160,6 +177,12 @@ inline constexpr size_t DS_EXPERT_BANK_MAX_PAGES =
 inline constexpr size_t DS_EXPERT_BANK_STRIDE = DS_EXPERT_BANK_MAX_PAGES * DS_EXPERT_DRAM_PAGE; // 626,688 B
 inline constexpr size_t DS_EXPERT_CHIP_STAGING_BYTES = DS_DRAM_CHANNELS * DS_EXPERT_BANK_STRIDE; // 5,013,504 B
 
+// Stage-25: Per-bank coalescing geometry for 2.5-bit K-NF2 expert slots (5,120 B/page):
+//   ch = 0..3 receive 68 pages (68 * 5,120 = 348,160 B = 85 * 4 KiB, already 4 KiB aligned)
+//   ch = 4..7 receive 67 pages (67 * 5,120 = 343,040 B)
+inline constexpr size_t DS_NF2_BANK_STRIDE = DS_EXPERT_BANK_MAX_PAGES * DS_NF2_DRAM_PAGE; // 348,160 B
+inline constexpr size_t DS_NF2_CHIP_STAGING_BYTES = DS_DRAM_CHANNELS * DS_NF2_BANK_STRIDE; // 2,785,280 B
+
 constexpr size_t ds_expert_bank_pages(uint32_t ch) noexcept {
     return (ch < (DS_EXPERT_PAGES % DS_DRAM_CHANNELS)) ? DS_EXPERT_BANK_MAX_PAGES : (DS_EXPERT_BANK_MAX_PAGES - 1u);
 }
@@ -227,22 +250,26 @@ inline void ds_upload_expert_to_slot(SessionT &session, uint64_t slot_dram_addr,
     });
 }
 
-// Stage-9B: Zero-CPU-packing 4-chip parallel DRAM upload from a pre-staged 4-chip bank buffer
-// (`4 * DS_EXPERT_CHIP_STAGING_BYTES`, chip `c` bank `ch` at
-// `all_chips_banks + c * DS_EXPERT_CHIP_STAGING_BYTES + ch * DS_EXPERT_BANK_STRIDE`).
+// Stage-9B + Stage-25: Zero-CPU-packing 4-chip parallel DRAM upload from a pre-staged 4-chip bank buffer.
+// Automatically handles both lossless MXFP4 (bit 0 == 0, 5,013,504 B/chip) and K-NF2 (bit 0 == 1, 2,785,280 B/chip).
 template <typename SessionT>
 inline void ds_upload_prepacked_banks_to_slot(SessionT &session, uint64_t slot_dram_addr,
                                               const uint8_t *all_chips_banks) {
+    const bool is_nf2 = (slot_dram_addr & 1ull) != 0ull;
+    const uint64_t raw_addr = slot_dram_addr & ~3ull;
+    const size_t chip_bytes = is_nf2 ? DS_NF2_CHIP_STAGING_BYTES : DS_EXPERT_CHIP_STAGING_BYTES;
+    const size_t bank_stride = is_nf2 ? DS_NF2_BANK_STRIDE : DS_EXPERT_BANK_STRIDE;
+    const size_t page_bytes = is_nf2 ? DS_NF2_DRAM_PAGE : DS_EXPERT_DRAM_PAGE;
     const bool parallel = ds_session_parallel_dram_safe(session);
     ds_chip_upload_pool().run_4chip(parallel, [&](uint32_t chip, uint8_t * /*chip_staging*/) {
-        const uint8_t *chip_banks = all_chips_banks + size_t(chip) * DS_EXPERT_CHIP_STAGING_BYTES;
+        const uint8_t *chip_banks = all_chips_banks + size_t(chip) * chip_bytes;
         for (uint32_t ch = 0u; ch < DS_DRAM_CHANNELS; ++ch) {
-            const size_t bytes = ds_expert_bank_pages(ch) * DS_EXPERT_DRAM_PAGE;
-            session.write_dram(chip, ch, slot_dram_addr, chip_banks + size_t(ch) * DS_EXPERT_BANK_STRIDE, bytes);
+            const size_t bytes = ds_expert_bank_pages(ch) * page_bytes;
+            session.write_dram(chip, ch, raw_addr, chip_banks + size_t(ch) * bank_stride, bytes);
         }
-        if constexpr (requires(uint32_t &f) { session.read_dram(chip, 0u, slot_dram_addr, &f, sizeof(f)); }) {
+        if constexpr (requires(uint32_t &f) { session.read_dram(chip, 0u, raw_addr, &f, sizeof(f)); }) {
             uint32_t fence_u32 = 0u;
-            session.read_dram(chip, 0u, slot_dram_addr, &fence_u32, sizeof(fence_u32));
+            session.read_dram(chip, 0u, raw_addr, &fence_u32, sizeof(fence_u32));
         }
     });
 }
@@ -291,6 +318,15 @@ class DsExpertStore {
     bool init(uint32_t host_slots, uint32_t card_slots, uint64_t slot_dram_base = 0x10000000ull,
               uint64_t slot_dram_stride = DS_EXPERT_BANK_STRIDE, bool populate_write = false,
               std::string *err = nullptr);
+
+    // Stage-25: Initializes a dual-pool GDDR6 expert store inside `total_pool_bank_bytes`:
+    //   slots [0 .. fixed_mxfp4_slots - 1]         : lossless MXFP4 (626,688 B/bank, bit 0 == 0)
+    //   slots [fixed_mxfp4_slots .. card_slots - 1]: 2.5-bit K-NF2 (348,160 B/bank, bit 0 == 1)
+    bool init_hybrid_nf2(uint32_t fixed_mxfp4_slots, uint64_t pool_dram_base, uint64_t total_pool_bank_bytes,
+                         std::string *err = nullptr);
+
+    bool is_hybrid_nf2() const noexcept { return hybrid_nf2_; }
+    uint32_t hybrid_mxfp4_slots() const noexcept { return hybrid_mxfp4_slots_; }
 
     void attach_packed_file(const DsPackedExpertsFile *packed) noexcept { packed_ = packed; }
     void attach_safetensors(const DsSafetensors *sf) noexcept { sf_ = sf; }
@@ -383,6 +419,9 @@ class DsExpertStore {
     }
     int32_t slot_of(uint16_t layer, uint16_t expert) const noexcept { return slot_of_[layer][expert]; }
     uint64_t slot_dram_address(uint32_t slot) const noexcept {
+        if (hybrid_nf2_ && slot >= hybrid_mxfp4_slots_) {
+            return (hybrid_nf2_base_ + uint64_t(slot - hybrid_mxfp4_slots_) * DS_NF2_BANK_STRIDE) | 1ull;
+        }
         return slot_dram_base_ + uint64_t(slot) * slot_dram_stride_;
     }
 
@@ -426,6 +465,9 @@ class DsExpertStore {
     uint32_t fixed_count_ = 0u;
     uint64_t slot_dram_base_ = 0u;
     uint64_t slot_dram_stride_ = 0u;
+    bool hybrid_nf2_ = false;
+    uint32_t hybrid_mxfp4_slots_ = 0u;
+    uint64_t hybrid_nf2_base_ = 0u;
 
     DsHugeBuffer host_pool_;
     size_t host_chip_stride_ = 0u;

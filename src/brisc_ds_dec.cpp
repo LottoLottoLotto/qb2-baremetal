@@ -1223,8 +1223,11 @@ static inline void noc_drain_all() {
                                                                           uint32_t exp_l1_addr = DS_L1_MXFP4_EXP_ADDR) {
     const volatile DsDecodeConfig &c = cfg_ro();
     volatile DsWorkerMailbox &m = wmb();
+    const bool is_nf2 = (slot_dram_addr & DS_SLOT_ADDR_FLAG_NF2) != 0u;
+    const uint32_t base_addr = slot_dram_addr & DS_SLOT_ADDR_MASK;
+    const uint32_t page_bytes = is_nf2 ? DS_NF2_PAGE_BYTES : DS_MXFP4_PAGE_BYTES;
 
-    // 1. Batched double-buffered async DRAM read + 5-RISC MXFP4 -> BFP8 expand
+    // 1. Batched double-buffered async DRAM read + 5-RISC MXFP4 / K-NF2 -> BFP8 expand
     const uint32_t t_exp0 = (c.core_rank == 0u) ? wall_clock() : 0u;
     setup_mxfp4_expand_cfg();
     mx_desc().num_pages = num_pages;
@@ -1233,7 +1236,7 @@ static inline void noc_drain_all() {
     FENCE();
 
     const uint32_t seq = ++g_worker_seq;
-    m.cmd = DS_WCMD_MXFP4_EXPAND;
+    m.cmd = is_nf2 ? DS_WCMD_NF2_EXPAND : DS_WCMD_MXFP4_EXPAND;
     m.w_ready = 0u;
     m.w_free = 0u;
     m.out_ready = 0u;
@@ -1249,14 +1252,15 @@ static inline void noc_drain_all() {
     uint32_t rd_issued = PHYS_RD32(kNoc0RdResp);
     uint32_t slot_rd_target[2]{};
     while (p_landed < num_pages) {
-        while (p_issued < num_pages && (p_issued - p_landed) < 2u && (p_issued - m.w_free) < 2u) {
+        while (p_issued < num_pages && (p_issued - p_landed) < 2u &&
+               (p_issued - (is_nf2 ? m.out_free : m.w_free)) < 2u) {
             const uint32_t slot = p_issued & 1u;
             const uint32_t pidx = page_base + p_issued;
             const uint32_t ch = pidx & 7u;
-            const uint32_t dram_off = slot_dram_addr + (pidx >> 3) * DS_MXFP4_PAGE_BYTES;
+            const uint32_t dram_off = base_addr + (pidx >> 3) * page_bytes;
             noc0_read_chunked(c.dram_noc0[ch], dram_off,
                               DS_L1_MXFP4_RING_ADDR + slot * DS_MXFP4_RAW_SLOT_STRIDE,
-                              DS_MXFP4_PAGE_BYTES, slot, vc, rd_issued);
+                              page_bytes, slot, vc, rd_issued);
             slot_rd_target[slot] = rd_issued;
             ++p_issued;
         }
@@ -1266,7 +1270,11 @@ static inline void noc_drain_all() {
                 break;
             }
             ++p_landed;
-            m.w_ready = p_landed;
+            if (is_nf2) {
+                m.out_ready = p_landed;
+            } else {
+                m.w_ready = p_landed;
+            }
             FENCE();
         }
     }

@@ -27,7 +27,7 @@ struct DsCpuExpertTask {
     float weights[DS_CPU_MAX_ROWS]{}; // per-row routing weights (0.0f => row inactive for this expert)
 };
 
-// Read-only view of one routed MXFP4 expert's DDR5-pinned (or safetensors) weight & scale pointers.
+// Read-only view of one routed MXFP4 or K-NF2 expert's DDR5-pinned (or safetensors) weight & scale pointers.
 struct DsCpuExpertRawPtrs {
     const uint8_t *w1_nib = nullptr;
     const uint8_t *w1_sc = nullptr;
@@ -35,7 +35,14 @@ struct DsCpuExpertRawPtrs {
     const uint8_t *w3_sc = nullptr;
     const uint8_t *w2_nib = nullptr;
     const uint8_t *w2_sc = nullptr;
+    bool is_nf2 = false; // true => 2.5-bit K-NF2 (cols/4 weight bytes, cols/16 BFP4_b scale bytes)
 };
+
+// Stage-25: Exact integer MSE-optimal quantizer from row-major MXFP4 (4-bit E2M1 + UE8M0/32)
+// to row-major 2.5-bit K-NF2 ({-4,-1,+1,+4} * 2^(E-129) per 16 inputs; E=0 for all-zero blocks).
+void ds_quantize_mxfp4_matrix_to_nf2(const uint8_t *src_nib, const uint8_t *src_sc,
+                                     uint32_t rows, uint32_t cols,
+                                     uint8_t *dst_q2, uint8_t *dst_sc) noexcept;
 
 class DsCpuExperts {
   public:
@@ -56,7 +63,14 @@ class DsCpuExperts {
                                  size_t max_experts, uint32_t copy_threads = 12u,
                                  std::string *err = nullptr);
 
+    // Stage-25: Quantizes and pins up to `max_experts` cold experts in 2.5-bit K-NF2 format
+    // (10.55 MiB/expert -> all 13,312 non-fixed experts fit in 137.1 GiB DDR5 with 1.8x faster AVX-512).
+    bool pin_cold_experts_nf2_in_ram(const std::vector<std::pair<uint16_t, uint16_t>> &cold_order,
+                                     size_t max_experts, uint32_t copy_threads = 12u,
+                                     std::string *err = nullptr);
+
     bool is_ready() const noexcept;
+    bool is_nf2_mode() const noexcept;
     uint32_t num_threads() const noexcept;
     size_t pinned_expert_count() const noexcept;
     size_t pinned_arena_bytes() const noexcept;

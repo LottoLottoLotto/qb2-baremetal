@@ -92,6 +92,13 @@ inline constexpr size_t DS_EXPERT_SCALE_BYTES = size_t(DS_WIDTH) * 72u;    // 36
 inline constexpr uint8_t DS_EXPERT_SCALE_MIN = 111u;
 inline constexpr uint8_t DS_EXPERT_SCALE_MAX = 127u;
 
+// Stage-25: Opt-in Hybrid MXFP4 + 2.5-bit K-NF2 ({-4,-1,+1,+4} * 2^(E-129) per 16 inputs) constants.
+inline constexpr size_t DS_NF2_STAGE_TILE_BYTES = 320u;                    // 64 B BFP4_b exponents + 256 B 2-bit codes
+inline constexpr size_t DS_NF2_DRAM_PAGE = 5120u;                          // 16 tiles * 320 B (80 * 64B, 5 KiB/page)
+inline constexpr size_t DS_EXPERT_NF2_WEIGHT_BYTES = size_t(DS_WIDTH) * 576u; // 2,949,120 per matrix (2-bit packed 4/byte)
+inline constexpr size_t DS_EXPERT_NF2_SCALE_BYTES = size_t(DS_WIDTH) * 144u;  //   737,280 per matrix (1 B per 16 inputs)
+inline constexpr uint32_t DS_DEFAULT_LOSSY_HOT_MXFP4_SLOTS = 2048u;        // lossless MXFP4 hot core in hybrid mode
+
 // Engram parameters.
 inline constexpr uint32_t DS_NUM_ENGRAM_LAYERS = 2u;
 inline constexpr std::array<uint32_t, DS_NUM_ENGRAM_LAYERS> DS_ENGRAM_LAYERS = {1u, 14u};

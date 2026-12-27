@@ -319,6 +319,122 @@ inline void pack_expert_chip_to_banks(uint32_t chip,
     }
 }
 
+// Stage-25: 1-pass K-NF2 pair packer into a 320 B tile (64 B BFP4_b exponents + 256 B packed 2-bit codes).
+inline void pack_nf2_pair_direct(const uint8_t *w_q2, const uint8_t *w_sc,
+                                 uint32_t line0, uint32_t in_tile_a,
+                                 uint32_t q2_width_bytes, uint32_t scale_cols,
+                                 uint8_t *tile_dst) noexcept {
+    // 1. Scales: 16 rows x 4 contiguous bytes (4 faces of 16 cols) -> [f0(16) | f1(16) | f2(16) | f3(16)]
+    const uint8_t *sc_ptr = w_sc + size_t(line0) * scale_cols + size_t(in_tile_a) * 2u;
+    uint8_t *f0_sc = tile_dst + 0u;
+    uint8_t *f1_sc = tile_dst + 16u;
+    uint8_t *f2_sc = tile_dst + 32u;
+    uint8_t *f3_sc = tile_dst + 48u;
+    for (uint32_t r = 0u; r < 16u; ++r, sc_ptr += scale_cols) {
+        f0_sc[r] = sc_ptr[0];
+        f1_sc[r] = sc_ptr[1];
+        f2_sc[r] = sc_ptr[2];
+        f3_sc[r] = sc_ptr[3];
+    }
+
+    // 2. 2-bit codes: 16 rows x 16 contiguous bytes -> 4 faces of 16 x 4B
+    const uint8_t *q2_ptr = w_q2 + size_t(line0) * q2_width_bytes + size_t(in_tile_a) * 8u;
+    auto *d0 = reinterpret_cast<uint32_t *>(tile_dst + 64u);
+    auto *d1 = reinterpret_cast<uint32_t *>(tile_dst + 128u);
+    auto *d2 = reinterpret_cast<uint32_t *>(tile_dst + 192u);
+    auto *d3 = reinterpret_cast<uint32_t *>(tile_dst + 256u);
+    for (uint32_t r = 0u; r < 16u; ++r, q2_ptr += q2_width_bytes) {
+        d0[r] = load_le32(q2_ptr + 0u);
+        d1[r] = load_le32(q2_ptr + 4u);
+        d2[r] = load_le32(q2_ptr + 8u);
+        d3[r] = load_le32(q2_ptr + 12u);
+    }
+}
+
+inline void pack_nf2_expert_chip_to_banks(uint32_t chip,
+                                          const uint8_t *w1_q2, const uint8_t *w1_sc,
+                                          const uint8_t *w3_q2, const uint8_t *w3_sc,
+                                          const uint8_t *w2_q2, const uint8_t *w2_sc,
+                                          uint8_t *banks_c) noexcept {
+    constexpr size_t kTileBytes = DS_NF2_STAGE_TILE_BYTES; // 320 B
+    auto bank_page_dst = [banks_c](size_t p) noexcept -> uint8_t * {
+        const size_t ch = p & (DS_DRAM_CHANNELS - 1u);
+        const size_t bank_idx = p >> 3u;
+        return banks_c + ch * DS_NF2_BANK_STRIDE + bank_idx * DS_NF2_DRAM_PAGE;
+    };
+
+    // w1: pages 0..179
+    for (uint32_t p = 0u; p < 180u; ++p) {
+        uint8_t *dst = bank_page_dst(p);
+        const uint32_t out_tile = 18u * chip + (p / 10u);
+        const uint32_t in_base = 16u * (p % 10u);
+        const uint32_t line_lo = 32u * out_tile;
+        const uint32_t line_hi = line_lo + 16u;
+        for (uint32_t g = 0u; g < 8u; ++g) {
+            pack_nf2_pair_direct(w1_q2, w1_sc, line_lo, in_base + 2u * g, 1280u, 320u, dst + size_t(g) * kTileBytes);
+            pack_nf2_pair_direct(w1_q2, w1_sc, line_hi, in_base + 2u * g, 1280u, 320u,
+                                 dst + size_t(8u + g) * kTileBytes);
+        }
+    }
+
+    // w3: pages 180..359
+    for (uint32_t p = 0u; p < 180u; ++p) {
+        uint8_t *dst = bank_page_dst(180u + p);
+        const uint32_t out_tile = 18u * chip + (p / 10u);
+        const uint32_t in_base = 16u * (p % 10u);
+        const uint32_t line_lo = 32u * out_tile;
+        const uint32_t line_hi = line_lo + 16u;
+        for (uint32_t g = 0u; g < 8u; ++g) {
+            pack_nf2_pair_direct(w3_q2, w3_sc, line_lo, in_base + 2u * g, 1280u, 320u, dst + size_t(g) * kTileBytes);
+            pack_nf2_pair_direct(w3_q2, w3_sc, line_hi, in_base + 2u * g, 1280u, 320u,
+                                 dst + size_t(8u + g) * kTileBytes);
+        }
+    }
+
+    // w2 part 1: pages 360..519
+    const uint32_t w2_in_base = 18u * chip;
+    for (uint32_t q = 0u; q < 160u; ++q) {
+        uint8_t *dst = bank_page_dst(360u + q);
+        const uint32_t line_lo = 32u * q;
+        const uint32_t line_hi = line_lo + 16u;
+        for (uint32_t g = 0u; g < 8u; ++g) {
+            pack_nf2_pair_direct(w2_q2, w2_sc, line_lo, w2_in_base + 2u * g, 576u, 144u,
+                                 dst + size_t(g) * kTileBytes);
+            pack_nf2_pair_direct(w2_q2, w2_sc, line_hi, w2_in_base + 2u * g, 576u, 144u,
+                                 dst + size_t(8u + g) * kTileBytes);
+        }
+    }
+
+    // w2 part 2: pages 520..539
+    const uint32_t w2_in_tail = 18u * chip + 16u;
+    for (uint32_t r = 0u; r < 20u; ++r) {
+        uint8_t *dst = bank_page_dst(520u + r);
+        for (uint32_t j = 0u; j < 8u; ++j) {
+            const uint32_t line_lo = 32u * (8u * r + j);
+            pack_nf2_pair_direct(w2_q2, w2_sc, line_lo, w2_in_tail, 576u, 144u,
+                                 dst + size_t(2u * j + 0u) * kTileBytes);
+            pack_nf2_pair_direct(w2_q2, w2_sc, line_lo + 16u, w2_in_tail, 576u, 144u,
+                                 dst + size_t(2u * j + 1u) * kTileBytes);
+        }
+    }
+}
+
+bool pread_full_store(int fd, uint64_t off, uint8_t *dst, size_t nbytes) noexcept {
+    if (fd < 0) return false;
+    size_t done = 0u;
+    while (done < nbytes) {
+        const ssize_t r = ::pread(fd, dst + done, nbytes - done, static_cast<off_t>(off + done));
+        if (r > 0) {
+            done += static_cast<size_t>(r);
+        } else if (r < 0 && errno == EINTR) {
+            continue;
+        } else {
+            return false;
+        }
+    }
+    return true;
+}
+
 } // namespace
 
 bool ds_pack_expert_from_raw_ptrs(const uint8_t *w1_nib, const uint8_t *w1_sc,
@@ -366,6 +482,90 @@ bool ds_prepack_expert_to_chip_ptrs(const uint8_t *w1_nib, const uint8_t *w1_sc,
         pack_expert_chip_to_banks(chip, w1_nib, w1_sc, w3_nib, w3_sc, w2_nib, w2_sc, chip_banks_out[chip]);
     }
     return true;
+}
+
+bool ds_prepack_nf2_expert_all_chips_banks(const uint8_t *w1_q2, const uint8_t *w1_sc,
+                                           const uint8_t *w3_q2, const uint8_t *w3_sc,
+                                           const uint8_t *w2_q2, const uint8_t *w2_sc,
+                                           uint8_t *banks_out_4chip) noexcept {
+    if (!w1_q2 || !w1_sc || !w3_q2 || !w3_sc || !w2_q2 || !w2_sc || !banks_out_4chip) {
+        return false;
+    }
+    for (uint32_t chip = 0u; chip < DS_NUM_CHIPS; ++chip) {
+        uint8_t *banks_c = banks_out_4chip + size_t(chip) * DS_NF2_CHIP_STAGING_BYTES;
+        pack_nf2_expert_chip_to_banks(chip, w1_q2, w1_sc, w3_q2, w3_sc, w2_q2, w2_sc, banks_c);
+    }
+    return true;
+}
+
+bool ds_prepack_nf2_expert_to_chip_ptrs(const uint8_t *w1_q2, const uint8_t *w1_sc,
+                                        const uint8_t *w3_q2, const uint8_t *w3_sc,
+                                        const uint8_t *w2_q2, const uint8_t *w2_sc,
+                                        uint8_t *const chip_banks_out[DS_NUM_CHIPS]) noexcept {
+    if (!w1_q2 || !w1_sc || !w3_q2 || !w3_sc || !w2_q2 || !w2_sc || !chip_banks_out) {
+        return false;
+    }
+    for (uint32_t chip = 0u; chip < DS_NUM_CHIPS; ++chip) {
+        if (!chip_banks_out[chip]) return false;
+        pack_nf2_expert_chip_to_banks(chip, w1_q2, w1_sc, w3_q2, w3_sc, w2_q2, w2_sc, chip_banks_out[chip]);
+    }
+    return true;
+}
+
+bool ds_pack_nf2_expert_banks_from_safetensors(const DsSafetensors &sf, uint16_t layer, uint16_t expert,
+                                               uint8_t *banks_out_4chip, std::string *err) {
+    if (layer >= DS_NUM_LAYERS || expert >= DS_NUM_ROUTED_EXPERTS || banks_out_4chip == nullptr) {
+        if (err) *err = "ds_pack_nf2_expert_banks_from_safetensors: invalid arguments";
+        return false;
+    }
+    const std::string base =
+        "layers." + std::to_string(layer) + ".ffn.experts." + std::to_string(expert) + ".";
+    const DsTensorView *w1 = sf.find(base + "w1.weight");
+    const DsTensorView *s1 = sf.find(base + "w1.scale");
+    const DsTensorView *w3 = sf.find(base + "w3.weight");
+    const DsTensorView *s3 = sf.find(base + "w3.scale");
+    const DsTensorView *w2 = sf.find(base + "w2.weight");
+    const DsTensorView *s2 = sf.find(base + "w2.scale");
+    if (!w1 || !s1 || !w3 || !s3 || !w2 || !s2) {
+        if (err) *err = "ds_pack_nf2_expert_banks_from_safetensors: missing tensor(s) under " + base;
+        return false;
+    }
+    if (w1->nbytes != DS_EXPERT_WEIGHT_BYTES || w3->nbytes != DS_EXPERT_WEIGHT_BYTES ||
+        w2->nbytes != DS_EXPERT_WEIGHT_BYTES || s1->nbytes != DS_EXPERT_SCALE_BYTES ||
+        s3->nbytes != DS_EXPERT_SCALE_BYTES || s2->nbytes != DS_EXPERT_SCALE_BYTES) {
+        if (err) *err = "ds_pack_nf2_expert_banks_from_safetensors: unexpected tensor size under " + base;
+        return false;
+    }
+
+    thread_local std::vector<uint8_t> tmp_w(DS_EXPERT_WEIGHT_BYTES);
+    thread_local std::vector<uint8_t> tmp_s(DS_EXPERT_SCALE_BYTES);
+    thread_local std::vector<uint8_t> q1(DS_EXPERT_NF2_WEIGHT_BYTES), qs1(DS_EXPERT_NF2_SCALE_BYTES);
+    thread_local std::vector<uint8_t> q3(DS_EXPERT_NF2_WEIGHT_BYTES), qs3(DS_EXPERT_NF2_SCALE_BYTES);
+    thread_local std::vector<uint8_t> q2(DS_EXPERT_NF2_WEIGHT_BYTES), qs2(DS_EXPERT_NF2_SCALE_BYTES);
+
+    auto load_quant = [&](const DsTensorView *wt, const DsTensorView *st, uint32_t rows, uint32_t cols,
+                          uint8_t *dst_q2, uint8_t *dst_sc) {
+        const int wfd = sf.shard_fd(wt->shard_index);
+        const int sfd = sf.shard_fd(st->shard_index);
+        const uint8_t *wp = tmp_w.data();
+        const uint8_t *sp = tmp_s.data();
+        if (pread_full_store(wfd, wt->file_offset, tmp_w.data(), DS_EXPERT_WEIGHT_BYTES)) {
+            (void)::posix_fadvise(wfd, static_cast<off_t>(wt->file_offset),
+                                  static_cast<off_t>(DS_EXPERT_WEIGHT_BYTES), POSIX_FADV_DONTNEED);
+        } else {
+            wp = wt->data;
+        }
+        if (!pread_full_store(sfd, st->file_offset, tmp_s.data(), DS_EXPERT_SCALE_BYTES)) {
+            sp = st->data;
+        }
+        ds_quantize_mxfp4_matrix_to_nf2(wp, sp, rows, cols, dst_q2, dst_sc);
+    };
+
+    load_quant(w1, s1, DS_MOE_INTERMEDIATE, DS_WIDTH, q1.data(), qs1.data());
+    load_quant(w3, s3, DS_MOE_INTERMEDIATE, DS_WIDTH, q3.data(), qs3.data());
+    load_quant(w2, s2, DS_WIDTH, DS_MOE_INTERMEDIATE, q2.data(), qs2.data());
+    return ds_prepack_nf2_expert_all_chips_banks(q1.data(), qs1.data(), q3.data(), qs3.data(), q2.data(), qs2.data(),
+                                                 banks_out_4chip);
 }
 
 bool ds_pack_expert_from_safetensors(const DsSafetensors &sf, uint16_t layer, uint16_t expert,
@@ -1166,6 +1366,9 @@ bool DsExpertStore::init(uint32_t host_slots, uint32_t card_slots, uint64_t slot
     fixed_count_ = 0u;
     slot_dram_base_ = slot_dram_base;
     slot_dram_stride_ = slot_dram_stride;
+    hybrid_nf2_ = false;
+    hybrid_mxfp4_slots_ = 0u;
+    hybrid_nf2_base_ = 0u;
 
     std::memset(ds_slot_table_, 0, sizeof(ds_slot_table_));
     std::memset(slot_of_, -1, sizeof(slot_of_));
@@ -1200,6 +1403,33 @@ bool DsExpertStore::init(uint32_t host_slots, uint32_t card_slots, uint64_t slot
     host_lru_head_ = -1;
     host_lru_tail_ = -1;
 
+    return true;
+}
+
+bool DsExpertStore::init_hybrid_nf2(uint32_t fixed_mxfp4_slots, uint64_t pool_dram_base,
+                                    uint64_t total_pool_bank_bytes, std::string *err) {
+    if (pool_dram_base == 0u || (pool_dram_base & 3ull) != 0ull) {
+        if (err) *err = "init_hybrid_nf2: pool_dram_base must be non-zero and 4B aligned";
+        return false;
+    }
+    const uint64_t mxfp4_bytes = uint64_t(fixed_mxfp4_slots) * uint64_t(DS_EXPERT_BANK_STRIDE);
+    if (mxfp4_bytes >= total_pool_bank_bytes) {
+        if (err) *err = "init_hybrid_nf2: fixed_mxfp4_slots exceeds total_pool_bank_bytes";
+        return false;
+    }
+    const uint64_t rem_bytes = total_pool_bank_bytes - mxfp4_bytes;
+    const uint32_t nf2_slots = static_cast<uint32_t>(rem_bytes / uint64_t(DS_NF2_BANK_STRIDE));
+    if (nf2_slots == 0u) {
+        if (err) *err = "init_hybrid_nf2: zero remaining K-NF2 slots";
+        return false;
+    }
+    const uint32_t total_slots = fixed_mxfp4_slots + nf2_slots;
+    if (!init(0u, total_slots, pool_dram_base, DS_EXPERT_BANK_STRIDE, false, err)) {
+        return false;
+    }
+    hybrid_nf2_ = true;
+    hybrid_mxfp4_slots_ = fixed_mxfp4_slots;
+    hybrid_nf2_base_ = pool_dram_base + mxfp4_bytes;
     return true;
 }
 
@@ -1425,11 +1655,19 @@ size_t DsExpertStore::preload_hot_experts(const uint32_t counts[DS_NUM_LAYERS][D
     const bool can_load = load_bytes && (packed_ != nullptr || sf_ != nullptr);
     constexpr size_t kBatch = 16u;
     DsHugeBuffer scratch;
+    DsHugeBuffer nf2_scratch;
+    constexpr size_t kNf2SlotBytes = size_t(DS_NUM_CHIPS) * DS_NF2_CHIP_STAGING_BYTES;
     const size_t batch_n = std::min<size_t>(kBatch, items.size());
     if (can_load) {
         if (!scratch.allocate(batch_n * size_t(DS_NUM_CHIPS) * DS_EXPERT_STEP, false, err)) {
             for (const auto &it : items) card_free_.push_back(it.slot);
             return 0u;
+        }
+        if (hybrid_nf2_ && target_total > hybrid_mxfp4_slots_) {
+            if (!nf2_scratch.allocate(batch_n * kNf2SlotBytes, false, err)) {
+                for (const auto &it : items) card_free_.push_back(it.slot);
+                return 0u;
+            }
         }
     }
 
@@ -1441,11 +1679,25 @@ size_t DsExpertStore::preload_hot_experts(const uint32_t counts[DS_NUM_LAYERS][D
         const size_t cur_n = std::min<size_t>(kBatch, items.size() - base);
         std::vector<uint8_t> ok(cur_n, 1u);
         std::vector<uint8_t> loaded(cur_n, 0u);
+        std::vector<uint8_t> loaded_nf2(cur_n, 0u);
         std::vector<std::string> errs(cur_n);
 
         if (can_load) {
             ds_pack_thread_pool().parallel_for(cur_n, 16u, [&](size_t j) {
-                const DsExpertKey k = items[base + j].key;
+                const auto &it = items[base + j];
+                const DsExpertKey k = it.key;
+                if (hybrid_nf2_ && it.slot >= hybrid_mxfp4_slots_) {
+                    if (sf_ != nullptr) {
+                        uint8_t *nf2_dst = nf2_scratch.data() + j * kNf2SlotBytes;
+                        const uint8_t r =
+                            ds_pack_nf2_expert_banks_from_safetensors(*sf_, k.layer, k.expert, nf2_dst, &errs[j]) ? 1u
+                                                                                                                  : 0u;
+                        ok[j] = r;
+                        loaded[j] = r;
+                        loaded_nf2[j] = r;
+                    }
+                    return;
+                }
                 uint8_t *ptrs[DS_NUM_CHIPS];
                 uint8_t *ebase = scratch.data() + j * size_t(DS_NUM_CHIPS) * DS_EXPERT_STEP;
                 for (uint32_t c = 0u; c < DS_NUM_CHIPS; ++c) {
@@ -1478,7 +1730,13 @@ size_t DsExpertStore::preload_hot_experts(const uint32_t counts[DS_NUM_LAYERS][D
             }
             if (loaded[j] != 0u) {
                 stats_.disk_reads++;
-                if (upload_fn_) {
+                if (loaded_nf2[j] != 0u) {
+                    if (upload_banks_fn_) {
+                        const uint8_t *nf2_src = nf2_scratch.data() + j * kNf2SlotBytes;
+                        upload_banks_fn_(it.slot, slot_dram_address(it.slot), nf2_src);
+                        stats_.uploads++;
+                    }
+                } else if (upload_fn_) {
                     uint8_t *ebase = scratch.data() + j * size_t(DS_NUM_CHIPS) * DS_EXPERT_STEP;
                     const uint8_t *cptrs[DS_NUM_CHIPS] = {
                         ebase + 0u * DS_EXPERT_STEP,
@@ -1932,7 +2190,7 @@ uint32_t DsExpertStore::reserve_stream_scratch_slots(uint32_t count) noexcept {
 }
 
 uint32_t DsExpertStore::unlock_tail_fixed_to_dynamic(uint32_t unlock_count) noexcept {
-    if (unlock_count == 0u || fixed_count_ == 0u || card_slots_ == 0u) {
+    if (hybrid_nf2_ || unlock_count == 0u || fixed_count_ == 0u || card_slots_ == 0u) {
         return 0u;
     }
     uint32_t unlocked = 0u;
@@ -2126,8 +2384,13 @@ struct DsAdaptivePromoter::Impl {
             const uint32_t tid = next_task.fetch_add(1u, std::memory_order_relaxed);
             if (tid >= num_tasks) break;
             const PackTask &pt = batch_tasks[tid];
-            pack_expert_chip_to_banks(pt.chip, pt.raw.w1_nib, pt.raw.w1_sc, pt.raw.w3_nib, pt.raw.w3_sc,
-                                      pt.raw.w2_nib, pt.raw.w2_sc, pt.banks_c);
+            if (pt.raw.is_nf2) {
+                pack_nf2_expert_chip_to_banks(pt.chip, pt.raw.w1_nib, pt.raw.w1_sc, pt.raw.w3_nib, pt.raw.w3_sc,
+                                              pt.raw.w2_nib, pt.raw.w2_sc, pt.banks_c);
+            } else {
+                pack_expert_chip_to_banks(pt.chip, pt.raw.w1_nib, pt.raw.w1_sc, pt.raw.w3_nib, pt.raw.w3_sc,
+                                          pt.raw.w2_nib, pt.raw.w2_sc, pt.banks_c);
+            }
         }
     }
 
@@ -2329,9 +2592,10 @@ uint32_t DsAdaptivePromoter::pack_top_candidates_until(const DsExpertStore &stor
             }
             const uint32_t dst_slot = (impl_->ready_tail + valid_b) % impl_->ready_cap;
             uint8_t *banks_base = impl_->ready_buf.data() + size_t(dst_slot) * Impl::kSlotStride;
+            const size_t chip_bytes = raw.is_nf2 ? DS_NF2_CHIP_STAGING_BYTES : DS_EXPERT_CHIP_STAGING_BYTES;
             for (uint32_t c = 0u; c < DS_NUM_CHIPS; ++c) {
                 impl_->batch_tasks[task_cnt++] =
-                    Impl::PackTask{raw, c, banks_base + size_t(c) * DS_EXPERT_CHIP_STAGING_BYTES};
+                    Impl::PackTask{raw, c, banks_base + size_t(c) * chip_bytes};
             }
             b_keys[valid_b] = ek;
             b_slots[valid_b] = dst_slot;

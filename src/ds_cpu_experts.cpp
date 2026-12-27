@@ -26,10 +26,14 @@ namespace {
 
 constexpr uint32_t kWidth = DS_WIDTH;              // 5120
 constexpr uint32_t kInner = DS_MOE_INTERMEDIATE;   // 2304
-constexpr uint32_t kWidthNib = kWidth / 2u;        // 2560 bytes/row
-constexpr uint32_t kWidthSc = kWidth / 32u;        // 160 scales/row
-constexpr uint32_t kInnerNib = kInner / 2u;        // 1152 bytes/row
-constexpr uint32_t kInnerSc = kInner / 32u;        // 72 scales/row
+constexpr uint32_t kWidthNib = kWidth / 2u;        // 2560 bytes/row (MXFP4)
+constexpr uint32_t kWidthSc = kWidth / 32u;        // 160 scales/row (MXFP4, also # of 32-weight blocks)
+constexpr uint32_t kInnerNib = kInner / 2u;        // 1152 bytes/row (MXFP4)
+constexpr uint32_t kInnerSc = kInner / 32u;        // 72 scales/row (MXFP4, also # of 32-weight blocks)
+constexpr uint32_t kWidthNf2Q2 = kWidth / 4u;      // 1280 bytes/row (K-NF2 2-bit packed)
+constexpr uint32_t kWidthNf2Sc = kWidth / 16u;     // 320 scales/row (K-NF2 BFP4_b exponent/16)
+constexpr uint32_t kInnerNf2Q2 = kInner / 4u;      // 576 bytes/row (K-NF2 2-bit packed)
+constexpr uint32_t kInnerNf2Sc = kInner / 16u;     // 144 scales/row (K-NF2 BFP4_b exponent/16)
 constexpr uint32_t kMaxRows = DS_CPU_MAX_ROWS;     // 2048
 constexpr uint32_t kDecodeMaxRows = 6u;            // Stage-20A: expert-parallel decode fast path (m_rows <= 6)
 constexpr uint32_t kMaxTasks = DS_NUM_ROUTED_EXPERTS; // 384
@@ -63,6 +67,86 @@ struct Mxfp4Values {
 
 const Mxfp4Values kValues;
 
+// Stage-25: 2.5-bit K-NF2 ({-4, -1, +1, +4} * 2^(E - 129)) -> BF16 lookup table (8 KiB, L1D-resident).
+// E == 0 maps all 4 codes to 0.0f (BF16 0x0000).
+struct Nf2Values {
+    alignas(64) uint16_t half_tbl[256][16];
+
+    Nf2Values() noexcept {
+        static constexpr float kLevels[4] = {-4.0f, -1.0f, 1.0f, 4.0f};
+        for (int i = 0; i < 16; ++i) {
+            half_tbl[0][i] = 0u;
+        }
+        for (int sc = 1; sc < 256; ++sc) {
+            const float s = std::ldexp(1.0f, sc - 129);
+            uint16_t bf[4]{};
+            for (int c = 0; c < 4; ++c) {
+                const float v = kLevels[c] * s;
+                uint32_t u = 0u;
+                std::memcpy(&u, &v, sizeof(u));
+                u += 0x7FFFu + ((u >> 16u) & 1u);
+                bf[c] = static_cast<uint16_t>(u >> 16u);
+            }
+            for (int i = 0; i < 16; ++i) {
+                half_tbl[sc][i] = bf[i & 3];
+            }
+        }
+    }
+};
+
+const Nf2Values kNf2Values;
+
+// Stage-25: Exact integer LUTs for MSE-optimal MXFP4 -> K-NF2 quantization.
+// Working in units of 0.125 * 2^(s - 127), MXFP4 nibbles have exact integers:
+//   {0, 4, 8, 12, 16, 24, 32, 48, 0, -4, -8, -12, -16, -24, -32, -48}.
+// For candidate E = s + delta (delta in {-1, 0, +1, +2, +3}, d = delta + 1 in {0..4}):
+//   step8 = 1 << d, levels = {-4*step8, -step8, +step8, +4*step8}.
+struct Nf2QuantTables {
+    uint16_t byte_err2[5][256]{};
+    uint8_t byte_code4[5][256]{};
+
+    Nf2QuantTables() noexcept {
+        static constexpr int kV8[16] = {0, 4, 8, 12, 16, 24, 32, 48, 0, -4, -8, -12, -16, -24, -32, -48};
+        static constexpr int kLvlMul[4] = {-4, -1, 1, 4};
+        for (int d = 0; d < 5; ++d) {
+            const int step8 = 1 << d;
+            int nib_err[16]{};
+            uint8_t nib_code_even[16]{};
+            uint8_t nib_code_odd[16]{};
+            for (int n = 0; n < 16; ++n) {
+                const int v = kV8[n];
+                int best_e = 1 << 30;
+                uint8_t best_c = 2u;
+                for (int c = 0; c < 4; ++c) {
+                    const int diff = v - kLvlMul[c] * step8;
+                    const int e2 = diff * diff;
+                    if (e2 < best_e) {
+                        best_e = e2;
+                        best_c = static_cast<uint8_t>(c);
+                    }
+                }
+                nib_err[n] = best_e;
+                if (v == 0) {
+                    // Exact tie between -1 (code 1) and +1 (code 2): alternate by column parity for zero bias.
+                    nib_code_even[n] = 2u;
+                    nib_code_odd[n] = 1u;
+                } else {
+                    nib_code_even[n] = best_c;
+                    nib_code_odd[n] = best_c;
+                }
+            }
+            for (int b = 0; b < 256; ++b) {
+                const int lo = b & 15;
+                const int hi = (b >> 4) & 15;
+                byte_err2[d][b] = static_cast<uint16_t>(nib_err[lo] + nib_err[hi]);
+                byte_code4[d][b] = static_cast<uint8_t>(nib_code_even[lo] | (nib_code_odd[hi] << 2u));
+            }
+        }
+    }
+};
+
+const Nf2QuantTables kNf2Quant;
+
 struct ExpertPtrs {
     const uint8_t *w1_nib = nullptr;
     const uint8_t *w1_sc = nullptr;
@@ -70,6 +154,7 @@ struct ExpertPtrs {
     const uint8_t *w3_sc = nullptr;
     const uint8_t *w2_nib = nullptr;
     const uint8_t *w2_sc = nullptr;
+    bool is_nf2 = false;
 };
 
 struct ActiveTask {
@@ -101,18 +186,56 @@ inline __m512i load_mxfp4_32(const uint8_t *nib16, uint8_t scale) noexcept {
     return _mm512_permutexvar_epi16(codes, _mm512_load_si512(kValues.of[scale]));
 }
 
+inline __m512i load_nf2_32(const uint8_t *q2_8, uint8_t sc_lo, uint8_t sc_hi) noexcept {
+    alignas(64) static constexpr int8_t kShufBytes[64] = {
+        0, -128, 0, -128, 0, -128, 0, -128, 1, -128, 1, -128, 1, -128, 1, -128,
+        2, -128, 2, -128, 2, -128, 2, -128, 3, -128, 3, -128, 3, -128, 3, -128,
+        4, -128, 4, -128, 4, -128, 4, -128, 5, -128, 5, -128, 5, -128, 5, -128,
+        6, -128, 6, -128, 6, -128, 6, -128, 7, -128, 7, -128, 7, -128, 7, -128,
+    };
+    alignas(64) static constexpr uint16_t kShiftBits[32] = {
+        0, 2, 4, 6, 0, 2, 4, 6, 0, 2, 4, 6, 0, 2, 4, 6,
+        0, 2, 4, 6, 0, 2, 4, 6, 0, 2, 4, 6, 0, 2, 4, 6,
+    };
+    alignas(64) static constexpr uint16_t kHiBias[32] = {
+        0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,
+        16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16,
+    };
+    uint64_t raw64 = 0u;
+    std::memcpy(&raw64, q2_8, sizeof(raw64));
+    const __m512i v = _mm512_set1_epi64(static_cast<long long>(raw64));
+    const __m512i sh = _mm512_shuffle_epi8(v, _mm512_load_si512(kShufBytes));
+    const __m512i shifted = _mm512_srlv_epi16(sh, _mm512_load_si512(kShiftBits));
+    const __m512i idx = _mm512_ternarylogic_epi32(
+        shifted, _mm512_set1_epi16(3), _mm512_load_si512(kHiBias), 0xEA);
+    const __m256i t_lo = _mm256_load_si256(reinterpret_cast<const __m256i *>(kNf2Values.half_tbl[sc_lo]));
+    const __m256i t_hi = _mm256_load_si256(reinterpret_cast<const __m256i *>(kNf2Values.half_tbl[sc_hi]));
+    const __m512i tbl = _mm512_inserti64x4(_mm512_castsi256_si512(t_lo), t_hi, 1);
+    return _mm512_permutexvar_epi16(idx, tbl);
+}
+
+template <bool IsNf2>
+inline __m512i load_w32(const uint8_t *w_row, const uint8_t *s_row, uint32_t k) noexcept {
+    if constexpr (IsNf2) {
+        return load_nf2_32(w_row + size_t(k) * 8u, s_row[size_t(k) * 2u], s_row[size_t(k) * 2u + 1u]);
+    } else {
+        return load_mxfp4_32(w_row + size_t(k) * 16u, s_row[k]);
+    }
+}
+
 inline __m512 dpbf16_acc(__m512 acc, __m512i a, __m512i b) noexcept {
     return _mm512_dpbf16_ps(acc, reinterpret_cast<__m512bh>(a), reinterpret_cast<__m512bh>(b));
 }
 
-// Stage-12B: Decode one MXFP4 weight row ONCE into 64B-aligned L1D BF16 scratch for wide-N reuse (nr > 8).
-template <uint32_t KBlocks>
-inline void decode_mxfp4_row(const uint8_t *nib, const uint8_t *sc, uint16_t *dst) noexcept {
+// Stage-12B: Decode one MXFP4 or K-NF2 weight row ONCE into 64B-aligned L1D BF16 scratch for wide-N reuse (nr > 8).
+template <uint32_t KBlocks, bool IsNf2>
+inline void decode_w_row(const uint8_t *nib, const uint8_t *sc, uint16_t *dst) noexcept {
+    constexpr uint32_t kBytesPerBlock = IsNf2 ? 8u : 16u;
     for (uint32_t k = 0u; k < KBlocks; ++k) {
         if ((k & 3u) == 0u && k + 8u < KBlocks) {
-            _mm_prefetch(reinterpret_cast<const char *>(nib + (k + 8u) * 16u), _MM_HINT_NTA);
+            _mm_prefetch(reinterpret_cast<const char *>(nib + size_t(k + 8u) * kBytesPerBlock), _MM_HINT_NTA);
         }
-        _mm512_store_si512(dst + k * 32u, load_mxfp4_32(nib + k * 16u, sc[k]));
+        _mm512_store_si512(dst + k * 32u, load_w32<IsNf2>(nib, sc, k));
     }
 }
 
@@ -206,10 +329,11 @@ inline void dot_row4_bf16_dispatch(const uint16_t *w0_bf16, const uint16_t *w1_b
 // Fused 2-output-row x (w1 + w3) = 4 weight rows per xs[n] load!
 // Cuts L1D activation loads by 4x and saturates Zen-5's dual 512-bit FMA pipes.
 // Used for N <= 4 (4 * N <= 16 ZMM accumulators, zero register spills).
-template <uint32_t N, uint32_t KBlocks>
+template <uint32_t N, uint32_t KBlocks, bool IsNf2>
 inline void dot_p1_2rows_n(const uint8_t *w1_n0, const uint8_t *w1_s0, const uint8_t *w1_n1, const uint8_t *w1_s1,
                            const uint8_t *w3_n0, const uint8_t *w3_s0, const uint8_t *w3_n1, const uint8_t *w3_s1,
                            const uint16_t *const *xs, float *g0, float *g1, float *u0, float *u1) noexcept {
+    constexpr uint32_t kBytesPerBlock = IsNf2 ? 8u : 16u;
     __m512 ag0[N], ag1[N], au0[N], au1[N];
     for (uint32_t n = 0u; n < N; ++n) {
         ag0[n] = _mm512_setzero_ps();
@@ -220,15 +344,15 @@ inline void dot_p1_2rows_n(const uint8_t *w1_n0, const uint8_t *w1_s0, const uin
 
     for (uint32_t k = 0u; k < KBlocks; ++k) {
         if ((k & 3u) == 0u && k + 16u < KBlocks) {
-            _mm_prefetch(reinterpret_cast<const char *>(w1_n0 + (k + 16u) * 16u), _MM_HINT_NTA);
-            _mm_prefetch(reinterpret_cast<const char *>(w1_n1 + (k + 16u) * 16u), _MM_HINT_NTA);
-            _mm_prefetch(reinterpret_cast<const char *>(w3_n0 + (k + 16u) * 16u), _MM_HINT_NTA);
-            _mm_prefetch(reinterpret_cast<const char *>(w3_n1 + (k + 16u) * 16u), _MM_HINT_NTA);
+            _mm_prefetch(reinterpret_cast<const char *>(w1_n0 + size_t(k + 16u) * kBytesPerBlock), _MM_HINT_NTA);
+            _mm_prefetch(reinterpret_cast<const char *>(w1_n1 + size_t(k + 16u) * kBytesPerBlock), _MM_HINT_NTA);
+            _mm_prefetch(reinterpret_cast<const char *>(w3_n0 + size_t(k + 16u) * kBytesPerBlock), _MM_HINT_NTA);
+            _mm_prefetch(reinterpret_cast<const char *>(w3_n1 + size_t(k + 16u) * kBytesPerBlock), _MM_HINT_NTA);
         }
-        const __m512i wg0 = load_mxfp4_32(w1_n0 + k * 16u, w1_s0[k]);
-        const __m512i wg1 = load_mxfp4_32(w1_n1 + k * 16u, w1_s1[k]);
-        const __m512i wu0 = load_mxfp4_32(w3_n0 + k * 16u, w3_s0[k]);
-        const __m512i wu1 = load_mxfp4_32(w3_n1 + k * 16u, w3_s1[k]);
+        const __m512i wg0 = load_w32<IsNf2>(w1_n0, w1_s0, k);
+        const __m512i wg1 = load_w32<IsNf2>(w1_n1, w1_s1, k);
+        const __m512i wu0 = load_w32<IsNf2>(w3_n0, w3_s0, k);
+        const __m512i wu1 = load_w32<IsNf2>(w3_n1, w3_s1, k);
         for (uint32_t n = 0u; n < N; ++n) {
             const __m512i xv = _mm512_loadu_si512(xs[n] + k * 32u);
             ag0[n] = dpbf16_acc(ag0[n], wg0, xv);
@@ -247,9 +371,10 @@ inline void dot_p1_2rows_n(const uint8_t *w1_n0, const uint8_t *w1_s0, const uin
 }
 
 // Fused 1-output-row x (w1 + w3) = 2 weight rows per xs[n] load (used for N = 5..8, 2 * N <= 16 ZMMs).
-template <uint32_t N, uint32_t KBlocks>
+template <uint32_t N, uint32_t KBlocks, bool IsNf2>
 inline void dot_p1_1row_n(const uint8_t *w1_n, const uint8_t *w1_s, const uint8_t *w3_n, const uint8_t *w3_s,
                           const uint16_t *const *xs, float *g_out, float *u_out) noexcept {
+    constexpr uint32_t kBytesPerBlock = IsNf2 ? 8u : 16u;
     __m512 ag[N], au[N];
     for (uint32_t n = 0u; n < N; ++n) {
         ag[n] = _mm512_setzero_ps();
@@ -258,11 +383,11 @@ inline void dot_p1_1row_n(const uint8_t *w1_n, const uint8_t *w1_s, const uint8_
 
     for (uint32_t k = 0u; k < KBlocks; ++k) {
         if ((k & 3u) == 0u && k + 16u < KBlocks) {
-            _mm_prefetch(reinterpret_cast<const char *>(w1_n + (k + 16u) * 16u), _MM_HINT_NTA);
-            _mm_prefetch(reinterpret_cast<const char *>(w3_n + (k + 16u) * 16u), _MM_HINT_NTA);
+            _mm_prefetch(reinterpret_cast<const char *>(w1_n + size_t(k + 16u) * kBytesPerBlock), _MM_HINT_NTA);
+            _mm_prefetch(reinterpret_cast<const char *>(w3_n + size_t(k + 16u) * kBytesPerBlock), _MM_HINT_NTA);
         }
-        const __m512i wg = load_mxfp4_32(w1_n + k * 16u, w1_s[k]);
-        const __m512i wu = load_mxfp4_32(w3_n + k * 16u, w3_s[k]);
+        const __m512i wg = load_w32<IsNf2>(w1_n, w1_s, k);
+        const __m512i wu = load_w32<IsNf2>(w3_n, w3_s, k);
         for (uint32_t n = 0u; n < N; ++n) {
             const __m512i xv = _mm512_loadu_si512(xs[n] + k * 32u);
             ag[n] = dpbf16_acc(ag[n], wg, xv);
@@ -276,39 +401,40 @@ inline void dot_p1_1row_n(const uint8_t *w1_n, const uint8_t *w1_s, const uint8_
     }
 }
 
-template <uint32_t KBlocks>
+template <uint32_t KBlocks, bool IsNf2>
 inline void dot_p1_2rows_dispatch(const uint8_t *w1_n0, const uint8_t *w1_s0, const uint8_t *w1_n1,
                                   const uint8_t *w1_s1, const uint8_t *w3_n0, const uint8_t *w3_s0,
                                   const uint8_t *w3_n1, const uint8_t *w3_s1, const uint16_t *const *xs,
                                   uint32_t n_rows, float *g0, float *g1, float *u0, float *u1) noexcept {
     switch (n_rows) {
-        case 1u: dot_p1_2rows_n<1u, KBlocks>(w1_n0, w1_s0, w1_n1, w1_s1, w3_n0, w3_s0, w3_n1, w3_s1, xs, g0, g1, u0, u1); break;
-        case 2u: dot_p1_2rows_n<2u, KBlocks>(w1_n0, w1_s0, w1_n1, w1_s1, w3_n0, w3_s0, w3_n1, w3_s1, xs, g0, g1, u0, u1); break;
-        case 3u: dot_p1_2rows_n<3u, KBlocks>(w1_n0, w1_s0, w1_n1, w1_s1, w3_n0, w3_s0, w3_n1, w3_s1, xs, g0, g1, u0, u1); break;
-        case 4u: dot_p1_2rows_n<4u, KBlocks>(w1_n0, w1_s0, w1_n1, w1_s1, w3_n0, w3_s0, w3_n1, w3_s1, xs, g0, g1, u0, u1); break;
+        case 1u: dot_p1_2rows_n<1u, KBlocks, IsNf2>(w1_n0, w1_s0, w1_n1, w1_s1, w3_n0, w3_s0, w3_n1, w3_s1, xs, g0, g1, u0, u1); break;
+        case 2u: dot_p1_2rows_n<2u, KBlocks, IsNf2>(w1_n0, w1_s0, w1_n1, w1_s1, w3_n0, w3_s0, w3_n1, w3_s1, xs, g0, g1, u0, u1); break;
+        case 3u: dot_p1_2rows_n<3u, KBlocks, IsNf2>(w1_n0, w1_s0, w1_n1, w1_s1, w3_n0, w3_s0, w3_n1, w3_s1, xs, g0, g1, u0, u1); break;
+        case 4u: dot_p1_2rows_n<4u, KBlocks, IsNf2>(w1_n0, w1_s0, w1_n1, w1_s1, w3_n0, w3_s0, w3_n1, w3_s1, xs, g0, g1, u0, u1); break;
         case 5u:
-            dot_p1_1row_n<5u, KBlocks>(w1_n0, w1_s0, w3_n0, w3_s0, xs, g0, u0);
-            dot_p1_1row_n<5u, KBlocks>(w1_n1, w1_s1, w3_n1, w3_s1, xs, g1, u1);
+            dot_p1_1row_n<5u, KBlocks, IsNf2>(w1_n0, w1_s0, w3_n0, w3_s0, xs, g0, u0);
+            dot_p1_1row_n<5u, KBlocks, IsNf2>(w1_n1, w1_s1, w3_n1, w3_s1, xs, g1, u1);
             break;
         case 6u:
-            dot_p1_1row_n<6u, KBlocks>(w1_n0, w1_s0, w3_n0, w3_s0, xs, g0, u0);
-            dot_p1_1row_n<6u, KBlocks>(w1_n1, w1_s1, w3_n1, w3_s1, xs, g1, u1);
+            dot_p1_1row_n<6u, KBlocks, IsNf2>(w1_n0, w1_s0, w3_n0, w3_s0, xs, g0, u0);
+            dot_p1_1row_n<6u, KBlocks, IsNf2>(w1_n1, w1_s1, w3_n1, w3_s1, xs, g1, u1);
             break;
         case 7u:
-            dot_p1_1row_n<7u, KBlocks>(w1_n0, w1_s0, w3_n0, w3_s0, xs, g0, u0);
-            dot_p1_1row_n<7u, KBlocks>(w1_n1, w1_s1, w3_n1, w3_s1, xs, g1, u1);
+            dot_p1_1row_n<7u, KBlocks, IsNf2>(w1_n0, w1_s0, w3_n0, w3_s0, xs, g0, u0);
+            dot_p1_1row_n<7u, KBlocks, IsNf2>(w1_n1, w1_s1, w3_n1, w3_s1, xs, g1, u1);
             break;
         default:
-            dot_p1_1row_n<8u, KBlocks>(w1_n0, w1_s0, w3_n0, w3_s0, xs, g0, u0);
-            dot_p1_1row_n<8u, KBlocks>(w1_n1, w1_s1, w3_n1, w3_s1, xs, g1, u1);
+            dot_p1_1row_n<8u, KBlocks, IsNf2>(w1_n0, w1_s0, w3_n0, w3_s0, xs, g0, u0);
+            dot_p1_1row_n<8u, KBlocks, IsNf2>(w1_n1, w1_s1, w3_n1, w3_s1, xs, g1, u1);
             break;
     }
 }
 
 // 4-output-row simultaneous dot product for Phase 2 (w2): loads hs[n] ONCE for 4 consecutive output rows!
-template <uint32_t N, uint32_t KBlocks>
+template <uint32_t N, uint32_t KBlocks, bool IsNf2>
 inline void dot_row4_n(const uint8_t *nib0, const uint8_t *sc0, uint32_t nib_stride, uint32_t sc_stride,
                        const uint16_t *const *xs, float *out0, float *out1, float *out2, float *out3) noexcept {
+    constexpr uint32_t kBytesPerBlock = IsNf2 ? 8u : 16u;
     const uint8_t *n0 = nib0;
     const uint8_t *n1 = nib0 + nib_stride;
     const uint8_t *n2 = nib0 + 2u * nib_stride;
@@ -328,15 +454,15 @@ inline void dot_row4_n(const uint8_t *nib0, const uint8_t *sc0, uint32_t nib_str
 
     for (uint32_t k = 0u; k < KBlocks; ++k) {
         if ((k & 3u) == 0u && k + 16u < KBlocks) {
-            _mm_prefetch(reinterpret_cast<const char *>(n0 + (k + 16u) * 16u), _MM_HINT_NTA);
-            _mm_prefetch(reinterpret_cast<const char *>(n1 + (k + 16u) * 16u), _MM_HINT_NTA);
-            _mm_prefetch(reinterpret_cast<const char *>(n2 + (k + 16u) * 16u), _MM_HINT_NTA);
-            _mm_prefetch(reinterpret_cast<const char *>(n3 + (k + 16u) * 16u), _MM_HINT_NTA);
+            _mm_prefetch(reinterpret_cast<const char *>(n0 + size_t(k + 16u) * kBytesPerBlock), _MM_HINT_NTA);
+            _mm_prefetch(reinterpret_cast<const char *>(n1 + size_t(k + 16u) * kBytesPerBlock), _MM_HINT_NTA);
+            _mm_prefetch(reinterpret_cast<const char *>(n2 + size_t(k + 16u) * kBytesPerBlock), _MM_HINT_NTA);
+            _mm_prefetch(reinterpret_cast<const char *>(n3 + size_t(k + 16u) * kBytesPerBlock), _MM_HINT_NTA);
         }
-        const __m512i w0 = load_mxfp4_32(n0 + k * 16u, s0[k]);
-        const __m512i w1 = load_mxfp4_32(n1 + k * 16u, s1[k]);
-        const __m512i w2 = load_mxfp4_32(n2 + k * 16u, s2[k]);
-        const __m512i w3 = load_mxfp4_32(n3 + k * 16u, s3[k]);
+        const __m512i w0 = load_w32<IsNf2>(n0, s0, k);
+        const __m512i w1 = load_w32<IsNf2>(n1, s1, k);
+        const __m512i w2 = load_w32<IsNf2>(n2, s2, k);
+        const __m512i w3 = load_w32<IsNf2>(n3, s3, k);
         for (uint32_t n = 0u; n < N; ++n) {
             const __m512i xv = _mm512_loadu_si512(xs[n] + k * 32u);
             a0[n] = dpbf16_acc(a0[n], w0, xv);
@@ -355,9 +481,10 @@ inline void dot_row4_n(const uint8_t *nib0, const uint8_t *sc0, uint32_t nib_str
 }
 
 // 2-output-row simultaneous dot product for Phase 2 (w2) when N >= 5 (2 * N <= 16 ZMMs).
-template <uint32_t N, uint32_t KBlocks>
+template <uint32_t N, uint32_t KBlocks, bool IsNf2>
 inline void dot_row2_n(const uint8_t *nib0, const uint8_t *sc0, uint32_t nib_stride, uint32_t sc_stride,
                        const uint16_t *const *xs, float *out0, float *out1) noexcept {
+    constexpr uint32_t kBytesPerBlock = IsNf2 ? 8u : 16u;
     const uint8_t *n0 = nib0;
     const uint8_t *n1 = nib0 + nib_stride;
     const uint8_t *s0 = sc0;
@@ -371,11 +498,11 @@ inline void dot_row2_n(const uint8_t *nib0, const uint8_t *sc0, uint32_t nib_str
 
     for (uint32_t k = 0u; k < KBlocks; ++k) {
         if ((k & 3u) == 0u && k + 16u < KBlocks) {
-            _mm_prefetch(reinterpret_cast<const char *>(n0 + (k + 16u) * 16u), _MM_HINT_NTA);
-            _mm_prefetch(reinterpret_cast<const char *>(n1 + (k + 16u) * 16u), _MM_HINT_NTA);
+            _mm_prefetch(reinterpret_cast<const char *>(n0 + size_t(k + 16u) * kBytesPerBlock), _MM_HINT_NTA);
+            _mm_prefetch(reinterpret_cast<const char *>(n1 + size_t(k + 16u) * kBytesPerBlock), _MM_HINT_NTA);
         }
-        const __m512i w0 = load_mxfp4_32(n0 + k * 16u, s0[k]);
-        const __m512i w1 = load_mxfp4_32(n1 + k * 16u, s1[k]);
+        const __m512i w0 = load_w32<IsNf2>(n0, s0, k);
+        const __m512i w1 = load_w32<IsNf2>(n1, s1, k);
         for (uint32_t n = 0u; n < N; ++n) {
             const __m512i xv = _mm512_loadu_si512(xs[n] + k * 32u);
             a0[n] = dpbf16_acc(a0[n], w0, xv);
@@ -389,30 +516,30 @@ inline void dot_row2_n(const uint8_t *nib0, const uint8_t *sc0, uint32_t nib_str
     }
 }
 
-template <uint32_t KBlocks>
+template <uint32_t KBlocks, bool IsNf2>
 inline void dot_row4_dispatch(const uint8_t *nib0, const uint8_t *sc0, uint32_t nib_stride, uint32_t sc_stride,
                               const uint16_t *const *xs, uint32_t n_rows, float *out0, float *out1, float *out2,
                               float *out3) noexcept {
     switch (n_rows) {
-        case 1u: dot_row4_n<1u, KBlocks>(nib0, sc0, nib_stride, sc_stride, xs, out0, out1, out2, out3); break;
-        case 2u: dot_row4_n<2u, KBlocks>(nib0, sc0, nib_stride, sc_stride, xs, out0, out1, out2, out3); break;
-        case 3u: dot_row4_n<3u, KBlocks>(nib0, sc0, nib_stride, sc_stride, xs, out0, out1, out2, out3); break;
-        case 4u: dot_row4_n<4u, KBlocks>(nib0, sc0, nib_stride, sc_stride, xs, out0, out1, out2, out3); break;
+        case 1u: dot_row4_n<1u, KBlocks, IsNf2>(nib0, sc0, nib_stride, sc_stride, xs, out0, out1, out2, out3); break;
+        case 2u: dot_row4_n<2u, KBlocks, IsNf2>(nib0, sc0, nib_stride, sc_stride, xs, out0, out1, out2, out3); break;
+        case 3u: dot_row4_n<3u, KBlocks, IsNf2>(nib0, sc0, nib_stride, sc_stride, xs, out0, out1, out2, out3); break;
+        case 4u: dot_row4_n<4u, KBlocks, IsNf2>(nib0, sc0, nib_stride, sc_stride, xs, out0, out1, out2, out3); break;
         case 5u:
-            dot_row2_n<5u, KBlocks>(nib0, sc0, nib_stride, sc_stride, xs, out0, out1);
-            dot_row2_n<5u, KBlocks>(nib0 + 2u * nib_stride, sc0 + 2u * sc_stride, nib_stride, sc_stride, xs, out2, out3);
+            dot_row2_n<5u, KBlocks, IsNf2>(nib0, sc0, nib_stride, sc_stride, xs, out0, out1);
+            dot_row2_n<5u, KBlocks, IsNf2>(nib0 + 2u * nib_stride, sc0 + 2u * sc_stride, nib_stride, sc_stride, xs, out2, out3);
             break;
         case 6u:
-            dot_row2_n<6u, KBlocks>(nib0, sc0, nib_stride, sc_stride, xs, out0, out1);
-            dot_row2_n<6u, KBlocks>(nib0 + 2u * nib_stride, sc0 + 2u * sc_stride, nib_stride, sc_stride, xs, out2, out3);
+            dot_row2_n<6u, KBlocks, IsNf2>(nib0, sc0, nib_stride, sc_stride, xs, out0, out1);
+            dot_row2_n<6u, KBlocks, IsNf2>(nib0 + 2u * nib_stride, sc0 + 2u * sc_stride, nib_stride, sc_stride, xs, out2, out3);
             break;
         case 7u:
-            dot_row2_n<7u, KBlocks>(nib0, sc0, nib_stride, sc_stride, xs, out0, out1);
-            dot_row2_n<7u, KBlocks>(nib0 + 2u * nib_stride, sc0 + 2u * sc_stride, nib_stride, sc_stride, xs, out2, out3);
+            dot_row2_n<7u, KBlocks, IsNf2>(nib0, sc0, nib_stride, sc_stride, xs, out0, out1);
+            dot_row2_n<7u, KBlocks, IsNf2>(nib0 + 2u * nib_stride, sc0 + 2u * sc_stride, nib_stride, sc_stride, xs, out2, out3);
             break;
         default:
-            dot_row2_n<8u, KBlocks>(nib0, sc0, nib_stride, sc_stride, xs, out0, out1);
-            dot_row2_n<8u, KBlocks>(nib0 + 2u * nib_stride, sc0 + 2u * sc_stride, nib_stride, sc_stride, xs, out2, out3);
+            dot_row2_n<8u, KBlocks, IsNf2>(nib0, sc0, nib_stride, sc_stride, xs, out0, out1);
+            dot_row2_n<8u, KBlocks, IsNf2>(nib0 + 2u * nib_stride, sc0 + 2u * sc_stride, nib_stride, sc_stride, xs, out2, out3);
             break;
     }
 }
@@ -440,9 +567,15 @@ struct JobState {
     alignas(64) std::atomic<uint32_t> done_workers{0u};
 };
 
-// Stage-20A: Zero-barrier single-expert decode kernel (m_rows <= kDecodeMaxRows).
+// Stage-20A + Stage-25: Zero-barrier single-expert decode kernel (m_rows <= kDecodeMaxRows).
 // Streams w1 + w3 sequentially -> L1D-private local_h (<= 27 KiB) -> streams w2 sequentially -> L2-private local_y (<= 120 KiB).
-void run_expert_decode(const JobState &job, uint32_t t_idx, WorkerScratch &sc) noexcept {
+template <bool IsNf2>
+void run_expert_decode_impl(const JobState &job, uint32_t t_idx, WorkerScratch &sc) noexcept {
+    constexpr uint32_t kW13Stride = IsNf2 ? kWidthNf2Q2 : kWidthNib;
+    constexpr uint32_t kW13ScStride = IsNf2 ? kWidthNf2Sc : kWidthSc;
+    constexpr uint32_t kW2Stride = IsNf2 ? kInnerNf2Q2 : kInnerNib;
+    constexpr uint32_t kW2ScStride = IsNf2 ? kInnerNf2Sc : kInnerSc;
+
     const ActiveTask &task = job.tasks[t_idx];
     const uint32_t nr = task.active_rows;
 
@@ -460,11 +593,11 @@ void run_expert_decode(const JobState &job, uint32_t t_idx, WorkerScratch &sc) n
     for (uint32_t o0 = 0u; o0 < kInner; o0 += 16u) {
         for (uint32_t j = 0u; j < 16u; j += 2u) {
             const uint32_t o = o0 + j;
-            dot_p1_2rows_dispatch<kWidthSc>(
-                task.ptrs.w1_nib + size_t(o) * kWidthNib, task.ptrs.w1_sc + size_t(o) * kWidthSc,
-                task.ptrs.w1_nib + size_t(o + 1u) * kWidthNib, task.ptrs.w1_sc + size_t(o + 1u) * kWidthSc,
-                task.ptrs.w3_nib + size_t(o) * kWidthNib, task.ptrs.w3_sc + size_t(o) * kWidthSc,
-                task.ptrs.w3_nib + size_t(o + 1u) * kWidthNib, task.ptrs.w3_sc + size_t(o + 1u) * kWidthSc,
+            dot_p1_2rows_dispatch<kWidthSc, IsNf2>(
+                task.ptrs.w1_nib + size_t(o) * kW13Stride, task.ptrs.w1_sc + size_t(o) * kW13ScStride,
+                task.ptrs.w1_nib + size_t(o + 1u) * kW13Stride, task.ptrs.w1_sc + size_t(o + 1u) * kW13ScStride,
+                task.ptrs.w3_nib + size_t(o) * kW13Stride, task.ptrs.w3_sc + size_t(o) * kW13ScStride,
+                task.ptrs.w3_nib + size_t(o + 1u) * kW13Stride, task.ptrs.w3_sc + size_t(o + 1u) * kW13ScStride,
                 xs, nr, g0, g1, u0, u1);
             for (uint32_t n = 0u; n < nr; ++n) {
                 const float gv0 = std::min(g0[n], DS_SWIGLU_LIMIT);
@@ -499,9 +632,9 @@ void run_expert_decode(const JobState &job, uint32_t t_idx, WorkerScratch &sc) n
     float *y2 = sc.tmp4[2];
     float *y3 = sc.tmp4[3];
     for (uint32_t o = 0u; o < kWidth; o += 4u) {
-        dot_row4_dispatch<kInnerSc>(task.ptrs.w2_nib + size_t(o) * kInnerNib,
-                                    task.ptrs.w2_sc + size_t(o) * kInnerSc, kInnerNib, kInnerSc, hs, nr,
-                                    y0, y1, y2, y3);
+        dot_row4_dispatch<kInnerSc, IsNf2>(task.ptrs.w2_nib + size_t(o) * kW2Stride,
+                                           task.ptrs.w2_sc + size_t(o) * kW2ScStride, kW2Stride, kW2ScStride, hs, nr,
+                                           y0, y1, y2, y3);
         for (uint32_t n = 0u; n < nr; ++n) {
             float *dst_r = sc.local_y + size_t(task.row_idx[n]) * kWidth;
             if (row_first[n]) {
@@ -519,7 +652,19 @@ void run_expert_decode(const JobState &job, uint32_t t_idx, WorkerScratch &sc) n
     }
 }
 
-void run_p1_chunk(const JobState &job, uint32_t chunk_global, WorkerScratch &sc) noexcept {
+void run_expert_decode(const JobState &job, uint32_t t_idx, WorkerScratch &sc) noexcept {
+    if (job.tasks[t_idx].ptrs.is_nf2) {
+        run_expert_decode_impl<true>(job, t_idx, sc);
+    } else {
+        run_expert_decode_impl<false>(job, t_idx, sc);
+    }
+}
+
+template <bool IsNf2>
+void run_p1_chunk_impl(const JobState &job, uint32_t chunk_global, WorkerScratch &sc) noexcept {
+    constexpr uint32_t kW13Stride = IsNf2 ? kWidthNf2Q2 : kWidthNib;
+    constexpr uint32_t kW13ScStride = IsNf2 ? kWidthNf2Sc : kWidthSc;
+
     const uint32_t local_t = chunk_global / kP1ChunksPerExpert;
     const uint32_t t_idx = job.num_ep + local_t;
     const uint32_t o0 = (chunk_global - local_t * kP1ChunksPerExpert) * kP1Chunk;
@@ -539,11 +684,11 @@ void run_p1_chunk(const JobState &job, uint32_t chunk_global, WorkerScratch &sc)
     if (nr <= 8u) {
         for (uint32_t j = 0u; j < kP1Chunk; j += 2u) {
             const uint32_t o = o0 + j;
-            dot_p1_2rows_dispatch<kWidthSc>(
-                task.ptrs.w1_nib + size_t(o) * kWidthNib, task.ptrs.w1_sc + size_t(o) * kWidthSc,
-                task.ptrs.w1_nib + size_t(o + 1u) * kWidthNib, task.ptrs.w1_sc + size_t(o + 1u) * kWidthSc,
-                task.ptrs.w3_nib + size_t(o) * kWidthNib, task.ptrs.w3_sc + size_t(o) * kWidthSc,
-                task.ptrs.w3_nib + size_t(o + 1u) * kWidthNib, task.ptrs.w3_sc + size_t(o + 1u) * kWidthSc,
+            dot_p1_2rows_dispatch<kWidthSc, IsNf2>(
+                task.ptrs.w1_nib + size_t(o) * kW13Stride, task.ptrs.w1_sc + size_t(o) * kW13ScStride,
+                task.ptrs.w1_nib + size_t(o + 1u) * kW13Stride, task.ptrs.w1_sc + size_t(o + 1u) * kW13ScStride,
+                task.ptrs.w3_nib + size_t(o) * kW13Stride, task.ptrs.w3_sc + size_t(o) * kW13ScStride,
+                task.ptrs.w3_nib + size_t(o + 1u) * kW13Stride, task.ptrs.w3_sc + size_t(o + 1u) * kW13ScStride,
                 xs, nr, g0, g1, u0, u1);
             for (uint32_t n = 0u; n < nr; ++n) {
                 const float gv0 = std::min(g0[n], DS_SWIGLU_LIMIT);
@@ -558,10 +703,10 @@ void run_p1_chunk(const JobState &job, uint32_t chunk_global, WorkerScratch &sc)
         // Stage-12B: Decode w1[o] + w3[o] (20 KiB total, 100% L1D-resident) ONCE, then stream all nr rows!
         for (uint32_t j = 0u; j < kP1Chunk; ++j) {
             const uint32_t o = o0 + j;
-            decode_mxfp4_row<kWidthSc>(task.ptrs.w1_nib + size_t(o) * kWidthNib,
-                                       task.ptrs.w1_sc + size_t(o) * kWidthSc, sc.w1_dec);
-            decode_mxfp4_row<kWidthSc>(task.ptrs.w3_nib + size_t(o) * kWidthNib,
-                                       task.ptrs.w3_sc + size_t(o) * kWidthSc, sc.w3_dec);
+            decode_w_row<kWidthSc, IsNf2>(task.ptrs.w1_nib + size_t(o) * kW13Stride,
+                                          task.ptrs.w1_sc + size_t(o) * kW13ScStride, sc.w1_dec);
+            decode_w_row<kWidthSc, IsNf2>(task.ptrs.w3_nib + size_t(o) * kW13Stride,
+                                          task.ptrs.w3_sc + size_t(o) * kW13ScStride, sc.w3_dec);
             for (uint32_t r_base = 0u; r_base < nr; r_base += 8u) {
                 const uint32_t sub_nr = std::min(8u, nr - r_base);
                 dot_p1_1row_bf16_dispatch<kWidthSc>(sc.w1_dec, sc.w3_dec, xs + r_base, sub_nr,
@@ -586,6 +731,50 @@ void run_p1_chunk(const JobState &job, uint32_t chunk_global, WorkerScratch &sc)
     }
 }
 
+void run_p1_chunk(const JobState &job, uint32_t chunk_global, WorkerScratch &sc) noexcept {
+    const uint32_t local_t = chunk_global / kP1ChunksPerExpert;
+    const uint32_t t_idx = job.num_ep + local_t;
+    if (job.tasks[t_idx].ptrs.is_nf2) {
+        run_p1_chunk_impl<true>(job, chunk_global, sc);
+    } else {
+        run_p1_chunk_impl<false>(job, chunk_global, sc);
+    }
+}
+
+template <bool IsNf2>
+void run_p2_task_rows(const ActiveTask &task, uint32_t o0, const uint16_t *const *hs, uint32_t nr,
+                      WorkerScratch &sc, float *acc, float *y0, float *y1, float *y2, float *y3) noexcept {
+    constexpr uint32_t kW2Stride = IsNf2 ? kInnerNf2Q2 : kInnerNib;
+    constexpr uint32_t kW2ScStride = IsNf2 ? kInnerNf2Sc : kInnerSc;
+    for (uint32_t j = 0u; j < kP2Chunk; j += 4u) {
+        const uint32_t o = o0 + j;
+        if (nr <= 8u) {
+            dot_row4_dispatch<kInnerSc, IsNf2>(task.ptrs.w2_nib + size_t(o) * kW2Stride,
+                                               task.ptrs.w2_sc + size_t(o) * kW2ScStride, kW2Stride, kW2ScStride,
+                                               hs, nr, y0, y1, y2, y3);
+        } else {
+            // Stage-12B: Decode w2[o..o+3] (18 KiB total, 100% L1D-resident) ONCE, then stream all nr rows!
+            for (uint32_t r4 = 0u; r4 < 4u; ++r4) {
+                decode_w_row<kInnerSc, IsNf2>(task.ptrs.w2_nib + size_t(o + r4) * kW2Stride,
+                                              task.ptrs.w2_sc + size_t(o + r4) * kW2ScStride, sc.w2_dec[r4]);
+            }
+            for (uint32_t r_base = 0u; r_base < nr; r_base += 4u) {
+                const uint32_t sub_nr = std::min(4u, nr - r_base);
+                dot_row4_bf16_dispatch<kInnerSc>(sc.w2_dec[0], sc.w2_dec[1], sc.w2_dec[2], sc.w2_dec[3],
+                                                 hs + r_base, sub_nr, y0 + r_base, y1 + r_base, y2 + r_base,
+                                                 y3 + r_base);
+            }
+        }
+        for (uint32_t n = 0u; n < nr; ++n) {
+            float *dst_r = acc + size_t(task.row_idx[n]) * kP2Chunk;
+            dst_r[j] += y0[n];
+            dst_r[j + 1u] += y1[n];
+            dst_r[j + 2u] += y2[n];
+            dst_r[j + 3u] += y3[n];
+        }
+    }
+}
+
 void run_p2_chunk(const JobState &job, uint32_t chunk_idx, WorkerScratch &sc) noexcept {
     const uint32_t o0 = chunk_idx * kP2Chunk;
     float *acc = sc.buf;
@@ -602,32 +791,10 @@ void run_p2_chunk(const JobState &job, uint32_t chunk_idx, WorkerScratch &sc) no
         for (uint32_t n = 0u; n < nr; ++n) {
             hs[n] = job.hidden_buf + size_t(task.hidden_base + n) * kInner;
         }
-        for (uint32_t j = 0u; j < kP2Chunk; j += 4u) {
-            const uint32_t o = o0 + j;
-            if (nr <= 8u) {
-                dot_row4_dispatch<kInnerSc>(task.ptrs.w2_nib + size_t(o) * kInnerNib,
-                                            task.ptrs.w2_sc + size_t(o) * kInnerSc, kInnerNib, kInnerSc, hs, nr,
-                                            y0, y1, y2, y3);
-            } else {
-                // Stage-12B: Decode w2[o..o+3] (18 KiB total, 100% L1D-resident) ONCE, then stream all nr rows!
-                for (uint32_t r4 = 0u; r4 < 4u; ++r4) {
-                    decode_mxfp4_row<kInnerSc>(task.ptrs.w2_nib + size_t(o + r4) * kInnerNib,
-                                               task.ptrs.w2_sc + size_t(o + r4) * kInnerSc, sc.w2_dec[r4]);
-                }
-                for (uint32_t r_base = 0u; r_base < nr; r_base += 4u) {
-                    const uint32_t sub_nr = std::min(4u, nr - r_base);
-                    dot_row4_bf16_dispatch<kInnerSc>(sc.w2_dec[0], sc.w2_dec[1], sc.w2_dec[2], sc.w2_dec[3],
-                                                     hs + r_base, sub_nr, y0 + r_base, y1 + r_base, y2 + r_base,
-                                                     y3 + r_base);
-                }
-            }
-            for (uint32_t n = 0u; n < nr; ++n) {
-                float *dst_r = acc + size_t(task.row_idx[n]) * kP2Chunk;
-                dst_r[j] += y0[n];
-                dst_r[j + 1u] += y1[n];
-                dst_r[j + 2u] += y2[n];
-                dst_r[j + 3u] += y3[n];
-            }
+        if (task.ptrs.is_nf2) {
+            run_p2_task_rows<true>(task, o0, hs, nr, sc, acc, y0, y1, y2, y3);
+        } else {
+            run_p2_task_rows<false>(task, o0, hs, nr, sc, acc, y0, y1, y2, y3);
         }
     }
 
@@ -687,6 +854,14 @@ struct DsCpuExperts::Impl {
     static constexpr size_t kOffW2Sc = align64_cpu(kOffW2Nib + DS_EXPERT_WEIGHT_BYTES);
     static constexpr size_t kExpertStride = align64_cpu(kOffW2Sc + DS_EXPERT_SCALE_BYTES);
 
+    static constexpr size_t kOffNf2W1Q2 = 0u;
+    static constexpr size_t kOffNf2W1Sc = align64_cpu(kOffNf2W1Q2 + DS_EXPERT_NF2_WEIGHT_BYTES);
+    static constexpr size_t kOffNf2W3Q2 = align64_cpu(kOffNf2W1Sc + DS_EXPERT_NF2_SCALE_BYTES);
+    static constexpr size_t kOffNf2W3Sc = align64_cpu(kOffNf2W3Q2 + DS_EXPERT_NF2_WEIGHT_BYTES);
+    static constexpr size_t kOffNf2W2Q2 = align64_cpu(kOffNf2W3Sc + DS_EXPERT_NF2_SCALE_BYTES);
+    static constexpr size_t kOffNf2W2Sc = align64_cpu(kOffNf2W2Q2 + DS_EXPERT_NF2_WEIGHT_BYTES);
+    static constexpr size_t kNf2ExpertStride = align64_cpu(kOffNf2W2Sc + DS_EXPERT_NF2_SCALE_BYTES);
+
     static void drop_interior_4k(const uint8_t *p, size_t len) noexcept {
         constexpr uintptr_t kPage = 4096u;
         const uintptr_t a = (reinterpret_cast<uintptr_t>(p) + kPage - 1u) & ~(kPage - 1u);
@@ -730,6 +905,7 @@ struct DsCpuExperts::Impl {
     uint8_t *pinned_arena = nullptr;
     size_t pinned_arena_bytes = 0u;
     size_t pinned_count = 0u;
+    bool nf2_mode = false;
 
     std::vector<uint16_t> hidden_storage; // [kMaxRows * 6 * kInner]
     std::vector<WorkerScratch> worker_scratches;
@@ -770,6 +946,7 @@ struct DsCpuExperts::Impl {
         pinned_arena = nullptr;
         pinned_arena_bytes = 0u;
         pinned_count = 0u;
+        nf2_mode = false;
     }
 
     void start_pool(uint32_t threads) {
@@ -1116,6 +1293,181 @@ bool DsCpuExperts::pin_cold_experts_in_ram(const std::vector<std::pair<uint16_t,
     impl_->pinned_arena = arena;
     impl_->pinned_arena_bytes = total_bytes;
     impl_->pinned_count = targets.size();
+    impl_->nf2_mode = false;
+    impl_->recycle_cursor = 0u;
+    impl_->dynamic_repin_count = 0u;
+    return true;
+}
+
+void ds_quantize_mxfp4_matrix_to_nf2(const uint8_t *src_nib, const uint8_t *src_sc,
+                                     uint32_t rows, uint32_t cols,
+                                     uint8_t *dst_q2, uint8_t *dst_sc) noexcept {
+    const uint32_t nib_cols = cols >> 1u;
+    const uint32_t sc32_cols = cols >> 5u;
+    const uint32_t q2_cols = cols >> 2u;
+    const uint32_t sc16_cols = cols >> 4u;
+
+    for (uint32_t r = 0u; r < rows; ++r) {
+        const uint8_t *r_nib = src_nib + size_t(r) * nib_cols;
+        const uint8_t *r_sc = src_sc + size_t(r) * sc32_cols;
+        uint8_t *d_q2 = dst_q2 + size_t(r) * q2_cols;
+        uint8_t *d_sc = dst_sc + size_t(r) * sc16_cols;
+
+        for (uint32_t b32 = 0u; b32 < sc32_cols; ++b32) {
+            const int s = int(r_sc[b32]);
+            for (uint32_t half = 0u; half < 2u; ++half) {
+                const uint8_t *in8 = r_nib + size_t(b32) * 16u + half * 8u;
+                uint8_t *out4 = d_q2 + size_t(b32) * 8u + half * 4u;
+                uint8_t *out_sc = d_sc + size_t(b32) * 2u + half;
+
+                const uint8_t b0 = in8[0], b1 = in8[1], b2 = in8[2], b3 = in8[3];
+                const uint8_t b4 = in8[4], b5 = in8[5], b6 = in8[6], b7 = in8[7];
+                if (((b0 | b1 | b2 | b3 | b4 | b5 | b6 | b7) & 0x77u) == 0u) {
+                    *out_sc = 0u;
+                    out4[0] = 0xAAu;
+                    out4[1] = 0xAAu;
+                    out4[2] = 0xAAu;
+                    out4[3] = 0xAAu;
+                    continue;
+                }
+
+                uint32_t best_err = 0xFFFFFFFFu;
+                int best_d = 2;
+                int best_e = std::clamp(s + 1, 3, 254);
+                for (int d = 0; d < 5; ++d) {
+                    const int cand_e = s + (d - 1);
+                    if (cand_e < 3 || cand_e > 254) continue;
+                    const uint16_t *et = kNf2Quant.byte_err2[d];
+                    const uint32_t err = uint32_t(et[b0]) + uint32_t(et[b1]) + uint32_t(et[b2]) +
+                                         uint32_t(et[b3]) + uint32_t(et[b4]) + uint32_t(et[b5]) +
+                                         uint32_t(et[b6]) + uint32_t(et[b7]);
+                    if (err < best_err) {
+                        best_err = err;
+                        best_d = d;
+                        best_e = cand_e;
+                    }
+                }
+                const uint8_t *ct = kNf2Quant.byte_code4[best_d];
+                *out_sc = static_cast<uint8_t>(best_e);
+                out4[0] = static_cast<uint8_t>(ct[b0] | (ct[b1] << 4u));
+                out4[1] = static_cast<uint8_t>(ct[b2] | (ct[b3] << 4u));
+                out4[2] = static_cast<uint8_t>(ct[b4] | (ct[b5] << 4u));
+                out4[3] = static_cast<uint8_t>(ct[b6] | (ct[b7] << 4u));
+            }
+        }
+    }
+}
+
+bool DsCpuExperts::pin_cold_experts_nf2_in_ram(const std::vector<std::pair<uint16_t, uint16_t>> &cold_order,
+                                               size_t max_experts, uint32_t copy_threads, std::string *err) {
+    if (!impl_ || !impl_->ready) {
+        if (err) *err = "DsCpuExperts::pin_cold_experts_nf2_in_ram: not initialized";
+        return false;
+    }
+
+    std::lock_guard<std::mutex> call_lk(impl_->call_mu);
+
+    std::vector<std::pair<uint16_t, uint16_t>> targets;
+    targets.reserve(std::min(cold_order.size(), max_experts));
+    std::vector<uint8_t> seen(size_t(DS_NUM_LAYERS) * DS_NUM_ROUTED_EXPERTS, 0u);
+    for (const auto &[l, e] : cold_order) {
+        if (targets.size() >= max_experts) break;
+        if (l >= DS_NUM_LAYERS || e >= DS_NUM_ROUTED_EXPERTS) continue;
+        const size_t key = size_t(l) * DS_NUM_ROUTED_EXPERTS + size_t(e);
+        if (seen[key] != 0u) continue;
+        seen[key] = 1u;
+        targets.emplace_back(l, e);
+    }
+    if (targets.empty()) {
+        return true;
+    }
+
+    impl_->release_arena();
+
+    const size_t total_bytes = targets.size() * Impl::kNf2ExpertStride;
+    void *mapped = ::mmap(nullptr, total_bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (mapped == MAP_FAILED) {
+        if (err) {
+            *err = "DsCpuExperts::pin_cold_experts_nf2_in_ram: mmap(" + std::to_string(total_bytes) +
+                   " B) failed: " + std::strerror(errno);
+        }
+        return false;
+    }
+    (void)::madvise(mapped, total_bytes, MADV_HUGEPAGE);
+
+    auto *arena = static_cast<uint8_t *>(mapped);
+    impl_->arena_slot_owner.assign(targets.size(), {uint16_t(0u), uint16_t(0u)});
+    const size_t n_threads = std::min<size_t>(std::max<uint32_t>(1u, copy_threads), targets.size());
+    std::atomic<size_t> next_idx{0u};
+
+    auto worker = [&]() {
+        std::vector<uint8_t> tmp_w(DS_EXPERT_WEIGHT_BYTES);
+        std::vector<uint8_t> tmp_s(DS_EXPERT_SCALE_BYTES);
+        for (;;) {
+            const size_t idx = next_idx.fetch_add(1u, std::memory_order_relaxed);
+            if (idx >= targets.size()) break;
+            const auto [l, e] = targets[idx];
+            const ExpertPtrs &src = impl_->orig_experts[l][e];
+            const Impl::OrigFileLoc &loc = impl_->orig_locs[l][e];
+            ExpertPtrs &ep = impl_->experts[l][e];
+            uint8_t *base = arena + idx * Impl::kNf2ExpertStride;
+
+            uint8_t *d_w1_q2 = base + Impl::kOffNf2W1Q2;
+            uint8_t *d_w1_sc = base + Impl::kOffNf2W1Sc;
+            uint8_t *d_w3_q2 = base + Impl::kOffNf2W3Q2;
+            uint8_t *d_w3_sc = base + Impl::kOffNf2W3Sc;
+            uint8_t *d_w2_q2 = base + Impl::kOffNf2W2Q2;
+            uint8_t *d_w2_sc = base + Impl::kOffNf2W2Sc;
+
+            auto read_and_quant = [&](int w_idx, int s_idx, const uint8_t *w_fb, const uint8_t *s_fb,
+                                      uint32_t rows, uint32_t cols, uint8_t *dst_q2, uint8_t *dst_sc) {
+                const uint8_t *w_ptr = tmp_w.data();
+                const uint8_t *s_ptr = tmp_s.data();
+                if (Impl::pread_full(loc.fd[w_idx], loc.off[w_idx], tmp_w.data(), DS_EXPERT_WEIGHT_BYTES)) {
+                    (void)::posix_fadvise(loc.fd[w_idx], static_cast<off_t>(loc.off[w_idx]),
+                                          static_cast<off_t>(DS_EXPERT_WEIGHT_BYTES), POSIX_FADV_DONTNEED);
+                } else {
+                    w_ptr = w_fb;
+                }
+                if (!Impl::pread_full(loc.fd[s_idx], loc.off[s_idx], tmp_s.data(), DS_EXPERT_SCALE_BYTES)) {
+                    s_ptr = s_fb;
+                }
+                ds_quantize_mxfp4_matrix_to_nf2(w_ptr, s_ptr, rows, cols, dst_q2, dst_sc);
+                if (w_ptr == w_fb) {
+                    Impl::drop_interior_4k(w_fb, DS_EXPERT_WEIGHT_BYTES);
+                }
+            };
+
+            read_and_quant(0, 1, src.w1_nib, src.w1_sc, kInner, kWidth, d_w1_q2, d_w1_sc);
+            read_and_quant(2, 3, src.w3_nib, src.w3_sc, kInner, kWidth, d_w3_q2, d_w3_sc);
+            read_and_quant(4, 5, src.w2_nib, src.w2_sc, kWidth, kInner, d_w2_q2, d_w2_sc);
+
+            ep.w1_nib = d_w1_q2;
+            ep.w1_sc = d_w1_sc;
+            ep.w3_nib = d_w3_q2;
+            ep.w3_sc = d_w3_sc;
+            ep.w2_nib = d_w2_q2;
+            ep.w2_sc = d_w2_sc;
+            ep.is_nf2 = true;
+            impl_->arena_slot_of[l][e] = static_cast<int32_t>(idx);
+            impl_->arena_slot_owner[idx] = {l, e};
+        }
+    };
+
+    std::vector<std::thread> copiers;
+    copiers.reserve(n_threads > 1u ? (n_threads - 1u) : 0u);
+    for (size_t t = 1u; t < n_threads; ++t) {
+        copiers.emplace_back(worker);
+    }
+    worker();
+    for (auto &th : copiers) {
+        if (th.joinable()) th.join();
+    }
+
+    impl_->pinned_arena = arena;
+    impl_->pinned_arena_bytes = total_bytes;
+    impl_->pinned_count = targets.size();
+    impl_->nf2_mode = true;
     impl_->recycle_cursor = 0u;
     impl_->dynamic_repin_count = 0u;
     return true;
@@ -1131,6 +1483,10 @@ void DsCpuExperts::shutdown() noexcept {
 
 bool DsCpuExperts::is_ready() const noexcept {
     return impl_ && impl_->ready;
+}
+
+bool DsCpuExperts::is_nf2_mode() const noexcept {
+    return impl_ && impl_->nf2_mode;
 }
 
 uint32_t DsCpuExperts::num_threads() const noexcept {
@@ -1189,43 +1545,89 @@ bool DsCpuExperts::ensure_expert_pinned(uint16_t layer, uint16_t expert_id,
             const ExpertPtrs &src = impl_->orig_experts[layer][expert_id];
             const Impl::OrigFileLoc &loc = impl_->orig_locs[layer][expert_id];
             ExpertPtrs &dst = impl_->experts[layer][expert_id];
-            uint8_t *base = impl_->pinned_arena + s * Impl::kExpertStride;
 
-            uint8_t *d_w1_nib = base + Impl::kOffW1Nib;
-            uint8_t *d_w1_sc = base + Impl::kOffW1Sc;
-            uint8_t *d_w3_nib = base + Impl::kOffW3Nib;
-            uint8_t *d_w3_sc = base + Impl::kOffW3Sc;
-            uint8_t *d_w2_nib = base + Impl::kOffW2Nib;
-            uint8_t *d_w2_sc = base + Impl::kOffW2Sc;
+            if (impl_->nf2_mode) {
+                uint8_t *base = impl_->pinned_arena + s * Impl::kNf2ExpertStride;
+                uint8_t *d_w1_q2 = base + Impl::kOffNf2W1Q2;
+                uint8_t *d_w1_sc = base + Impl::kOffNf2W1Sc;
+                uint8_t *d_w3_q2 = base + Impl::kOffNf2W3Q2;
+                uint8_t *d_w3_sc = base + Impl::kOffNf2W3Sc;
+                uint8_t *d_w2_q2 = base + Impl::kOffNf2W2Q2;
+                uint8_t *d_w2_sc = base + Impl::kOffNf2W2Sc;
 
-            // Stage-24: 3-way parallel ::pread directly from safetensors shard fds (zero mmap_lock stalls!)
-            // with automatic mmap fallback and immediate POSIX_FADV_DONTNEED page-cache drop.
-            auto read_pair = [&](int w_idx, int s_idx, const uint8_t *w_fb, const uint8_t *s_fb,
-                                 uint8_t *w_dst, uint8_t *s_dst) {
-                if (Impl::pread_full(loc.fd[w_idx], loc.off[w_idx], w_dst, DS_EXPERT_WEIGHT_BYTES)) {
-                    (void)::posix_fadvise(loc.fd[w_idx], static_cast<off_t>(loc.off[w_idx]),
-                                          static_cast<off_t>(DS_EXPERT_WEIGHT_BYTES), POSIX_FADV_DONTNEED);
-                } else {
-                    std::memcpy(w_dst, w_fb, DS_EXPERT_WEIGHT_BYTES);
-                    Impl::drop_interior_4k(w_fb, DS_EXPERT_WEIGHT_BYTES);
-                }
-                if (!Impl::pread_full(loc.fd[s_idx], loc.off[s_idx], s_dst, DS_EXPERT_SCALE_BYTES)) {
-                    std::memcpy(s_dst, s_fb, DS_EXPERT_SCALE_BYTES);
-                }
-            };
+                auto read_quant = [&](int w_idx, int s_idx, const uint8_t *w_fb, const uint8_t *s_fb,
+                                      uint32_t rows, uint32_t cols, uint8_t *dst_q2, uint8_t *dst_sc) {
+                    std::vector<uint8_t> tmp_w(DS_EXPERT_WEIGHT_BYTES);
+                    std::vector<uint8_t> tmp_s(DS_EXPERT_SCALE_BYTES);
+                    const uint8_t *w_ptr = tmp_w.data();
+                    const uint8_t *s_ptr = tmp_s.data();
+                    if (Impl::pread_full(loc.fd[w_idx], loc.off[w_idx], tmp_w.data(), DS_EXPERT_WEIGHT_BYTES)) {
+                        (void)::posix_fadvise(loc.fd[w_idx], static_cast<off_t>(loc.off[w_idx]),
+                                              static_cast<off_t>(DS_EXPERT_WEIGHT_BYTES), POSIX_FADV_DONTNEED);
+                    } else {
+                        w_ptr = w_fb;
+                    }
+                    if (!Impl::pread_full(loc.fd[s_idx], loc.off[s_idx], tmp_s.data(), DS_EXPERT_SCALE_BYTES)) {
+                        s_ptr = s_fb;
+                    }
+                    ds_quantize_mxfp4_matrix_to_nf2(w_ptr, s_ptr, rows, cols, dst_q2, dst_sc);
+                    if (w_ptr == w_fb) {
+                        Impl::drop_interior_4k(w_fb, DS_EXPERT_WEIGHT_BYTES);
+                    }
+                };
+                std::thread t_w1([&]() { read_quant(0, 1, src.w1_nib, src.w1_sc, kInner, kWidth, d_w1_q2, d_w1_sc); });
+                std::thread t_w3([&]() { read_quant(2, 3, src.w3_nib, src.w3_sc, kInner, kWidth, d_w3_q2, d_w3_sc); });
+                read_quant(4, 5, src.w2_nib, src.w2_sc, kWidth, kInner, d_w2_q2, d_w2_sc);
+                t_w1.join();
+                t_w3.join();
 
-            std::thread t_w1([&]() { read_pair(0, 1, src.w1_nib, src.w1_sc, d_w1_nib, d_w1_sc); });
-            std::thread t_w3([&]() { read_pair(2, 3, src.w3_nib, src.w3_sc, d_w3_nib, d_w3_sc); });
-            read_pair(4, 5, src.w2_nib, src.w2_sc, d_w2_nib, d_w2_sc);
-            t_w1.join();
-            t_w3.join();
+                dst.w1_nib = d_w1_q2;
+                dst.w1_sc = d_w1_sc;
+                dst.w3_nib = d_w3_q2;
+                dst.w3_sc = d_w3_sc;
+                dst.w2_nib = d_w2_q2;
+                dst.w2_sc = d_w2_sc;
+                dst.is_nf2 = true;
+            } else {
+                uint8_t *base = impl_->pinned_arena + s * Impl::kExpertStride;
 
-            dst.w1_nib = d_w1_nib;
-            dst.w1_sc = d_w1_sc;
-            dst.w3_nib = d_w3_nib;
-            dst.w3_sc = d_w3_sc;
-            dst.w2_nib = d_w2_nib;
-            dst.w2_sc = d_w2_sc;
+                uint8_t *d_w1_nib = base + Impl::kOffW1Nib;
+                uint8_t *d_w1_sc = base + Impl::kOffW1Sc;
+                uint8_t *d_w3_nib = base + Impl::kOffW3Nib;
+                uint8_t *d_w3_sc = base + Impl::kOffW3Sc;
+                uint8_t *d_w2_nib = base + Impl::kOffW2Nib;
+                uint8_t *d_w2_sc = base + Impl::kOffW2Sc;
+
+                // Stage-24: 3-way parallel ::pread directly from safetensors shard fds (zero mmap_lock stalls!)
+                // with automatic mmap fallback and immediate POSIX_FADV_DONTNEED page-cache drop.
+                auto read_pair = [&](int w_idx, int s_idx, const uint8_t *w_fb, const uint8_t *s_fb,
+                                     uint8_t *w_dst, uint8_t *s_dst) {
+                    if (Impl::pread_full(loc.fd[w_idx], loc.off[w_idx], w_dst, DS_EXPERT_WEIGHT_BYTES)) {
+                        (void)::posix_fadvise(loc.fd[w_idx], static_cast<off_t>(loc.off[w_idx]),
+                                              static_cast<off_t>(DS_EXPERT_WEIGHT_BYTES), POSIX_FADV_DONTNEED);
+                    } else {
+                        std::memcpy(w_dst, w_fb, DS_EXPERT_WEIGHT_BYTES);
+                        Impl::drop_interior_4k(w_fb, DS_EXPERT_WEIGHT_BYTES);
+                    }
+                    if (!Impl::pread_full(loc.fd[s_idx], loc.off[s_idx], s_dst, DS_EXPERT_SCALE_BYTES)) {
+                        std::memcpy(s_dst, s_fb, DS_EXPERT_SCALE_BYTES);
+                    }
+                };
+
+                std::thread t_w1([&]() { read_pair(0, 1, src.w1_nib, src.w1_sc, d_w1_nib, d_w1_sc); });
+                std::thread t_w3([&]() { read_pair(2, 3, src.w3_nib, src.w3_sc, d_w3_nib, d_w3_sc); });
+                read_pair(4, 5, src.w2_nib, src.w2_sc, d_w2_nib, d_w2_sc);
+                t_w1.join();
+                t_w3.join();
+
+                dst.w1_nib = d_w1_nib;
+                dst.w1_sc = d_w1_sc;
+                dst.w3_nib = d_w3_nib;
+                dst.w3_sc = d_w3_sc;
+                dst.w2_nib = d_w2_nib;
+                dst.w2_sc = d_w2_sc;
+                dst.is_nf2 = false;
+            }
 
             impl_->arena_slot_of[layer][expert_id] = static_cast<int32_t>(s);
             impl_->arena_slot_owner[s] = {layer, expert_id};
@@ -1253,6 +1655,7 @@ bool DsCpuExperts::get_expert_raw_ptrs(uint32_t layer, uint32_t expert_id, DsCpu
     out.w3_sc = ep.w3_sc;
     out.w2_nib = ep.w2_nib;
     out.w2_sc = ep.w2_sc;
+    out.is_nf2 = ep.is_nf2;
     return true;
 }
 
@@ -1289,6 +1692,55 @@ bool DsCpuExperts::compute_expert_ref_fp32(uint32_t layer, uint32_t expert_id, c
     }
 
     std::vector<float> h_f32(kInner);
+    if (ep.is_nf2) {
+        static constexpr float kNf2Lvl[4] = {-4.0f, -1.0f, 1.0f, 4.0f};
+        for (uint32_t o = 0u; o < kInner; ++o) {
+            double g_acc = 0.0;
+            double u_acc = 0.0;
+            const uint8_t *w1r = ep.w1_nib + size_t(o) * kWidthNf2Q2;
+            const uint8_t *s1r = ep.w1_sc + size_t(o) * kWidthNf2Sc;
+            const uint8_t *w3r = ep.w3_nib + size_t(o) * kWidthNf2Q2;
+            const uint8_t *s3r = ep.w3_sc + size_t(o) * kWidthNf2Sc;
+            for (uint32_t b = 0u; b < kWidthNf2Sc; ++b) {
+                const float sc1 = (s1r[b] == 0u) ? 0.0f : std::ldexp(1.0f, int(s1r[b]) - 129);
+                const float sc3 = (s3r[b] == 0u) ? 0.0f : std::ldexp(1.0f, int(s3r[b]) - 129);
+                for (uint32_t j = 0u; j < 4u; ++j) {
+                    const uint8_t b1 = w1r[b * 4u + j];
+                    const uint8_t b3 = w3r[b * 4u + j];
+                    for (uint32_t c = 0u; c < 4u; ++c) {
+                        const double x = double(x_f32[b * 16u + j * 4u + c]);
+                        g_acc += double(kNf2Lvl[(b1 >> (2u * c)) & 3u] * sc1) * x;
+                        u_acc += double(kNf2Lvl[(b3 >> (2u * c)) & 3u] * sc3) * x;
+                    }
+                }
+            }
+            const float gv = std::min(static_cast<float>(g_acc), DS_SWIGLU_LIMIT);
+            const float uv = std::clamp(static_cast<float>(u_acc), -DS_SWIGLU_LIMIT, DS_SWIGLU_LIMIT);
+            const float hv = f32_silu(gv) * uv * weight;
+            uint32_t u = 0u;
+            std::memcpy(&u, &hv, sizeof(u));
+            u += 0x7FFFu + ((u >> 16u) & 1u);
+            h_f32[o] = DsSafetensors::bf16_to_f32(static_cast<uint16_t>(u >> 16u));
+        }
+        for (uint32_t o = 0u; o < kWidth; ++o) {
+            double y_acc = 0.0;
+            const uint8_t *w2r = ep.w2_nib + size_t(o) * kInnerNf2Q2;
+            const uint8_t *s2r = ep.w2_sc + size_t(o) * kInnerNf2Sc;
+            for (uint32_t b = 0u; b < kInnerNf2Sc; ++b) {
+                const float sc2 = (s2r[b] == 0u) ? 0.0f : std::ldexp(1.0f, int(s2r[b]) - 129);
+                for (uint32_t j = 0u; j < 4u; ++j) {
+                    const uint8_t b2 = w2r[b * 4u + j];
+                    for (uint32_t c = 0u; c < 4u; ++c) {
+                        const double h = double(h_f32[b * 16u + j * 4u + c]);
+                        y_acc += double(kNf2Lvl[(b2 >> (2u * c)) & 3u] * sc2) * h;
+                    }
+                }
+            }
+            out_f32[o] = static_cast<float>(y_acc);
+        }
+        return true;
+    }
+
     for (uint32_t o = 0u; o < kInner; ++o) {
         double g_acc = 0.0;
         double u_acc = 0.0;

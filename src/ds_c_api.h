@@ -31,6 +31,12 @@ typedef enum ds_prefill_mode {
 } ds_prefill_mode_t;
 typedef ds_prefill_mode_t DsPrefillMode;
 
+typedef enum ds_expert_mode {
+    DS_EXPERT_MODE_LOSSLESS = 0,   // Default: 100% lossless MXFP4 (bit-exact baseline)
+    DS_EXPERT_MODE_LOSSY_NF2 = 1,  // Opt-in Stage-25: Hybrid MXFP4 hot core + 2.5-bit K-NF2 dynamic/DDR5
+} ds_expert_mode_t;
+typedef ds_expert_mode_t DsExpertMode;
+
 typedef struct ds_step_stats {
     double wall_ms;
     double tokens_per_sec;
@@ -54,7 +60,7 @@ typedef struct ds_engine_config {
     uint8_t use_sim;                 // 0 = silicon, 1 = ttsim
     uint8_t enable_engram;           // 1 = enable Engram layers 1 & 14
     uint8_t enable_dspark;           // 1 = enable DSpark 3-layer MTP drafter
-    uint8_t reserved;
+    uint8_t expert_mode;             // DsExpertMode (0 = LOSSLESS default, 1 = LOSSY_NF2 hybrid)
     const char *weight_cache_dir;    // NULL = default NVMe cache (disabled in sim or DS_WEIGHT_CACHE=0); "" = disable
     int prefill_mode;                // DsPrefillMode (0 = EXACT, 1 = FAST_TOPK4 for n_tokens >= 256)
     int max_kv_slots;                // Host-RAM KV prefix cache slots (0 = default 8)

@@ -1134,6 +1134,245 @@ void test_weight_cache_roundtrip() {
                 total_records, double(reader.total_bytes()) / double(1ull << 20));
 }
 
+void test_nf2_stage25(const ds::DsSafetensors &st) {
+    std::string err;
+
+    // 1. Pin 20 real experts in 2.5-bit K-NF2 DDR5 arena and verify AVX-512 EP/CP parity vs FP32 ref!
+    ds::DsCpuExperts cpu_mx;
+    ds::DsCpuExperts cpu_nf2;
+    if (!cpu_mx.init(st, 8u, &err) || !cpu_nf2.init(st, 8u, &err)) {
+        fail("Stage-25 DsCpuExperts::init failed: " + err);
+    }
+
+    std::vector<std::pair<uint16_t, uint16_t>> pin20;
+    pin20.reserve(20u);
+    pin20.emplace_back(0u, 102u);
+    for (uint16_t e = 0u; pin20.size() < 20u; ++e) {
+        if (e == 102u) continue;
+        pin20.emplace_back(0u, e);
+    }
+    if (!cpu_mx.pin_cold_experts_in_ram(pin20, 20u, 8u, &err)) {
+        fail("Stage-25 cpu_mx.pin_cold_experts_in_ram failed: " + err);
+    }
+    const auto t_q0 = std::chrono::steady_clock::now();
+    if (!cpu_nf2.pin_cold_experts_nf2_in_ram(pin20, 20u, 8u, &err)) {
+        fail("Stage-25 cpu_nf2.pin_cold_experts_nf2_in_ram failed: " + err);
+    }
+    const double q_ms =
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_q0).count();
+    if (!cpu_nf2.is_nf2_mode() || cpu_nf2.pinned_expert_count() != 20u) {
+        fail("Stage-25 cpu_nf2 mode or pinned count mismatch");
+    }
+    ds::DsCpuExpertRawPtrs raw102{};
+    if (!cpu_nf2.get_expert_raw_ptrs(0u, 102u, raw102) || !raw102.is_nf2) {
+        fail("Stage-25 get_expert_raw_ptrs(0, 102) expected is_nf2=true");
+    }
+
+    // Build deterministic BF16 inputs [4, 5120]
+    constexpr uint32_t kRows = 4u;
+    std::vector<uint16_t> x_bf16(size_t(kRows) * ds::DS_WIDTH);
+    for (uint32_t r = 0u; r < kRows; ++r) {
+        for (uint32_t d = 0u; d < ds::DS_WIDTH; ++d) {
+            const float v = 0.25f * std::sin(float((r + 1u) * 37u + (d + 1u) * 13u) * 0.017f);
+            uint32_t u = 0u;
+            std::memcpy(&u, &v, sizeof(u));
+            u += 0x7FFFu + ((u >> 16u) & 1u);
+            x_bf16[size_t(r) * ds::DS_WIDTH + d] = static_cast<uint16_t>(u >> 16u);
+        }
+    }
+
+    // 2. Compare AVX-512 K-NF2 (EP & CP) vs scalar FP32 K-NF2 ref, and check real expert SwiGLU cos vs MXFP4!
+    std::vector<float> ref_nf2(ds::DS_WIDTH), ref_mx(ds::DS_WIDTH);
+    if (!cpu_nf2.compute_expert_ref_fp32(0u, 102u, x_bf16.data(), 1.5f, ref_nf2.data()) ||
+        !cpu_mx.compute_expert_ref_fp32(0u, 102u, x_bf16.data(), 1.5f, ref_mx.data())) {
+        fail("Stage-25 compute_expert_ref_fp32(0, 102) failed");
+    }
+
+    ds::DsCpuExpertTask t_single{};
+    t_single.expert_id = 102u;
+    t_single.weights[0] = 1.5f;
+    std::vector<float> out_cp(ds::DS_WIDTH);
+    cpu_nf2.compute_layer_chunk_parallel(0u, x_bf16.data(), 1u, &t_single, 1u, out_cp.data());
+
+    double max_diff_cp = 0.0;
+    double dot = 0.0, na = 0.0, nb = 0.0;
+    for (uint32_t d = 0u; d < ds::DS_WIDTH; ++d) {
+        max_diff_cp = std::max(max_diff_cp, std::abs(double(out_cp[d]) - double(ref_nf2[d])));
+        dot += double(ref_nf2[d]) * double(ref_mx[d]);
+        na += double(ref_nf2[d]) * double(ref_nf2[d]);
+        nb += double(ref_mx[d]) * double(ref_mx[d]);
+    }
+    const double swiglu_cos = dot / (std::sqrt(na) * std::sqrt(nb) + 1e-12);
+    if (max_diff_cp > 5e-4) {
+        fail("Stage-25 K-NF2 AVX-512 CP vs FP32 ref mismatch: max_diff=" + std::to_string(max_diff_cp));
+    }
+    if (swiglu_cos < 0.80) {
+        fail("Stage-25 real expert (0,102) K-NF2 vs MXFP4 SwiGLU cos too low: " + std::to_string(swiglu_cos));
+    }
+
+    // 3. Compare EP vs CP parity across 8 K-NF2 experts (m_rows = 4) and benchmark 20-expert DDR5 ms/exp!
+    std::vector<ds::DsCpuExpertTask> tasks20(20u);
+    for (uint32_t i = 0u; i < 20u; ++i) {
+        tasks20[i].expert_id = pin20[i].second;
+        for (uint32_t r = 0u; r < kRows; ++r) {
+            tasks20[i].weights[r] = 0.25f * float((i + r) % 4u + 1u);
+        }
+    }
+    std::vector<float> out_ep_nf2(size_t(kRows) * ds::DS_WIDTH);
+    std::vector<float> out_cp_nf2(size_t(kRows) * ds::DS_WIDTH);
+    cpu_nf2.compute_layer(0u, x_bf16.data(), kRows, tasks20.data(), 8u, out_ep_nf2.data());
+    cpu_nf2.compute_layer_chunk_parallel(0u, x_bf16.data(), kRows, tasks20.data(), 8u, out_cp_nf2.data());
+    double max_ep_cp = 0.0;
+    for (size_t i = 0u; i < out_ep_nf2.size(); ++i) {
+        max_ep_cp = std::max(max_ep_cp, std::abs(double(out_ep_nf2[i]) - double(out_cp_nf2[i])));
+    }
+    if (max_ep_cp > 5e-4) {
+        fail("Stage-25 K-NF2 EP vs CP mismatch: max_diff=" + std::to_string(max_ep_cp));
+    }
+
+    // Warm up + time 20-expert DDR5 MXFP4 vs K-NF2 (m_rows=4, 8 threads)
+    std::vector<float> out_mx(size_t(kRows) * ds::DS_WIDTH);
+    cpu_mx.compute_layer(0u, x_bf16.data(), kRows, tasks20.data(), 20u, out_mx.data());
+    cpu_nf2.compute_layer(0u, x_bf16.data(), kRows, tasks20.data(), 20u, out_ep_nf2.data());
+    constexpr int kBenchIters = 5;
+    const auto t_mx0 = std::chrono::steady_clock::now();
+    for (int it = 0; it < kBenchIters; ++it) {
+        cpu_mx.compute_layer(0u, x_bf16.data(), kRows, tasks20.data(), 20u, out_mx.data());
+    }
+    const double mx_ms_exp =
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_mx0).count() /
+        double(kBenchIters * 20);
+    const auto t_nf0 = std::chrono::steady_clock::now();
+    for (int it = 0; it < kBenchIters; ++it) {
+        cpu_nf2.compute_layer(0u, x_bf16.data(), kRows, tasks20.data(), 20u, out_ep_nf2.data());
+    }
+    const double nf2_ms_exp =
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_nf0).count() /
+        double(kBenchIters * 20);
+    std::printf("[PASS] Stage-25 K-NF2 Zen-5 AVX-512: quant(20)=%.1f ms, EP/CP max_diff=%.2e, "
+                "real (0,102) SwiGLU cos=%.4f | DDR5 ms/exp: MXFP4=%.3f vs K-NF2=%.3f (%.2fx speedup)\n",
+                q_ms, std::max(max_diff_cp, max_ep_cp), swiglu_cos, mx_ms_exp, nf2_ms_exp,
+                (nf2_ms_exp > 0.0) ? (mx_ms_exp / nf2_ms_exp) : 0.0);
+
+    // 4. Verify DsExpertStore::init_hybrid_nf2 dual-pool geometry + DsAdaptivePromoter K-NF2 flush!
+    ds::DsDramPlanConfig pcfg{};
+    pcfg.include_dspark = true;
+    const ds::DsDramPlan plan = ds::compute_dram_plan(pcfg);
+    const uint64_t total_pool_bytes =
+        uint64_t(plan.expert_pool_num_slots) * uint64_t(plan.expert_slot_stride);
+
+    ds::DsExpertStore hstore;
+    if (!hstore.init_hybrid_nf2(ds::DS_DEFAULT_LOSSY_HOT_MXFP4_SLOTS, plan.expert_pool_dram_addr,
+                                total_pool_bytes, &err)) {
+        fail("Stage-25 init_hybrid_nf2 failed: " + err);
+    }
+    if (!hstore.is_hybrid_nf2() || hstore.hybrid_mxfp4_slots() != 2048u || hstore.card_slots() != 8114u) {
+        fail("Stage-25 hybrid store slot geometry unexpected: card_slots=" + std::to_string(hstore.card_slots()));
+    }
+    if ((hstore.slot_dram_address(0u) & 1ull) != 0ull || (hstore.slot_dram_address(2047u) & 1ull) != 0ull ||
+        (hstore.slot_dram_address(2048u) & 1ull) != 1ull || (hstore.slot_dram_address(8113u) & 1ull) != 1ull) {
+        fail("Stage-25 hybrid slot_dram_address bit-0 tagging mismatch");
+    }
+    const uint32_t scratch_base = hstore.reserve_stream_scratch_slots(DS_PF256_PCIE_MAX_STREAM);
+    if (scratch_base != 8084u) {
+        fail("Stage-25 hybrid reserve_stream_scratch_slots expected 8084, got " + std::to_string(scratch_base));
+    }
+
+    // Verify DsAdaptivePromoter with K-NF2 cpu_nf2 flushes bit-exact K-NF2 banks into a small hybrid store
+    ds::DsExpertStore small_hstore;
+    const uint64_t small_bytes = 2ull * ds::DS_EXPERT_BANK_STRIDE + 4ull * ds::DS_NF2_BANK_STRIDE;
+    if (!small_hstore.init_hybrid_nf2(2u, plan.expert_pool_dram_addr, small_bytes, &err)) {
+        fail("Stage-25 small_hstore.init_hybrid_nf2 failed: " + err);
+    }
+    uint32_t hcounts[DS_NUM_LAYERS][ds::DS_NUM_ROUTED_EXPERTS]{};
+    hcounts[1][0] = 1000u; hcounts[1][1] = 900u; // fixed MXFP4 slots 0..1
+    hcounts[1][2] = 800u; hcounts[1][3] = 700u; hcounts[1][4] = 600u; hcounts[1][5] = 500u; // dynamic K-NF2 slots 2..5
+    if (small_hstore.preload_hot_experts(hcounts, 2u, false, &err, 6u) != 6u) {
+        fail("Stage-25 small_hstore.preload_hot_experts failed");
+    }
+
+    std::vector<uint8_t> ref_nf2_banks(size_t(ds::DS_NUM_CHIPS) * ds::DS_NF2_CHIP_STAGING_BYTES);
+    if (!ds::ds_prepack_nf2_expert_all_chips_banks(raw102.w1_nib, raw102.w1_sc, raw102.w3_nib, raw102.w3_sc,
+                                                   raw102.w2_nib, raw102.w2_sc, ref_nf2_banks.data())) {
+        fail("Stage-25 ds_prepack_nf2_expert_all_chips_banks(0, 102) failed");
+    }
+    size_t nf2_uploads = 0u;
+    small_hstore.set_upload_banks_callback([&](uint32_t slot, uint64_t dram_addr, const uint8_t *banks) {
+        if (slot < 2u || (dram_addr & 1ull) == 0ull) {
+            fail("Stage-25 K-NF2 upload did not target a tagged K-NF2 slot");
+        }
+        if (std::memcmp(banks, ref_nf2_banks.data(), ref_nf2_banks.size()) != 0) {
+            fail("Stage-25 DsAdaptivePromoter K-NF2 packed banks mismatch");
+        }
+        ++nf2_uploads;
+    });
+    ds::DsAdaptivePromoter hprom;
+    if (!hprom.init(&cpu_nf2, 8u, 4u, &err)) {
+        fail("Stage-25 hprom.init failed: " + err);
+    }
+    hprom.record_miss(0u, 102u, 2u);
+    ds::DsAdaptivePromoteStats hps{};
+    const uint32_t hpacked = hprom.pack_top_candidates_until(small_hstore, 1u, 1u, nullptr, &hps);
+    if (hpacked != 1u || !hprom.flush_ready_to_store(small_hstore, 1u, &hps, &err) || nf2_uploads != 1u) {
+        fail("Stage-25 DsAdaptivePromoter K-NF2 pack/flush failed: " + err);
+    }
+    if ((small_hstore.slot_table()[0][102] & 1u) == 0u) {
+        fail("Stage-25 promoted K-NF2 expert missing bit-0 tag in slot_table");
+    }
+
+    // 5. Verify DsWeightCache hybrid key isolation + hybrid MXFP4/K-NF2 completeness validation!
+    const std::string hcache_root = "/tmp/ds_wcache_hybrid_test";
+    std::error_code ec;
+    std::filesystem::remove_all(hcache_root, ec);
+
+    ds::DsWeightCacheKey key_lossless{};
+    key_lossless.checkpoint_dir = "/synthetic/checkpoint";
+    key_lossless.experts_bin_path = "/synthetic/experts.bin";
+    key_lossless.expert_use_path = "/synthetic/expert_use.npy";
+    key_lossless.num_chips = ds::DS_NUM_CHIPS;
+    key_lossless.expert_pool_num_slots = 6u;
+    key_lossless.fixed_count = 2u;
+    key_lossless.dynamic_slots = 4u;
+    key_lossless.hybrid_nf2 = false;
+
+    ds::DsWeightCacheKey key_hybrid = key_lossless;
+    key_hybrid.hybrid_nf2 = true;
+    if (key_hybrid.hash() == key_lossless.hash()) {
+        fail("Stage-25 hybrid_nf2 cache key hash collided with lossless hash");
+    }
+
+    const auto hexp = small_hstore.export_resident_slots();
+    ds::DsWeightCacheWriter hw;
+    if (!hw.open(hcache_root, key_hybrid, &err)) {
+        fail("Stage-25 hybrid cache writer.open failed: " + err);
+    }
+    std::vector<uint8_t> dummy_mx(ds::DS_EXPERT_BANK_STRIDE, 0x11u);
+    std::vector<uint8_t> dummy_nf2(ds::DS_NF2_BANK_STRIDE, 0x22u);
+    for (uint32_t c = 0u; c < ds::DS_NUM_CHIPS; ++c) {
+        for (const auto &entry : hexp) {
+            const uint64_t tagged = small_hstore.slot_dram_address(entry.slot_idx);
+            const bool is_nf2 = (tagged & 1ull) != 0ull;
+            const uint64_t raw_off = tagged & ~3ull;
+            const size_t pbytes = is_nf2 ? ds::DS_NF2_DRAM_PAGE : ds::DS_EXPERT_DRAM_PAGE;
+            const uint8_t *src = is_nf2 ? dummy_nf2.data() : dummy_mx.data();
+            for (uint32_t ch = 0u; ch < ds::DS_DRAM_CHANNELS; ++ch) {
+                hw.record(c, ch, raw_off, src, ds::ds_expert_bank_pages(ch) * pbytes);
+            }
+        }
+    }
+    if (!hw.finalize(plan.layers, plan, hexp, &err)) {
+        fail("Stage-25 hybrid cache writer.finalize failed: " + err);
+    }
+    ds::DsWeightCacheReader hr;
+    if (!hr.open_and_validate(hcache_root, key_hybrid, &plan, &err)) {
+        fail("Stage-25 hybrid cache open_and_validate failed: " + err);
+    }
+    std::filesystem::remove_all(hcache_root, ec);
+
+    std::printf("[PASS] Stage-25 Hybrid MXFP4+K-NF2 store (8,114 slots: 2,048 MXFP4 + 6,036 LRU + 30 scratch), "
+                "promoter, and DsWeightCache completeness validation verified\n");
+}
+
 } // namespace
 
 int main() {
@@ -1146,6 +1385,7 @@ int main() {
     test_packed_experts_and_store(st);
     test_cpu_experts_avx512(st);
     test_weight_cache_roundtrip();
+    test_nf2_stage25(st);
     std::printf("ALL DS-STORE TESTS PASSED\n");
     return 0;
 }

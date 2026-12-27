@@ -142,6 +142,14 @@ uint64_t DsWeightCacheKey::hash() const noexcept {
     h = fnv1a_pod(h, total_layers);
     h = fnv1a_pod(h, expert_page);
     h = fnv1a_pod(h, expert_stride);
+    if (hybrid_nf2) {
+        const uint64_t nf2_tag = 0x4E46325631ull; // "NF2V1"
+        const uint64_t nf2_page = uint64_t(DS_NF2_DRAM_PAGE);
+        const uint64_t nf2_stride = uint64_t(DS_NF2_BANK_STRIDE);
+        h = fnv1a_pod(h, nf2_tag);
+        h = fnv1a_pod(h, nf2_page);
+        h = fnv1a_pod(h, nf2_stride);
+    }
     return h;
 }
 
@@ -535,12 +543,18 @@ bool DsWeightCacheReader::open_and_validate(const std::string &cache_root, const
         }
     }
 
-    // Stage-20B: Verify resident hot-expert slot completeness whenever the cache contains expert-pool records.
+    // Stage-20B + Stage-25: Verify resident hot-expert slot completeness whenever the cache contains expert-pool records.
     const uint64_t pool_base = uint64_t(hdr.plan_fields.expert_pool_dram_addr);
     const uint64_t pool_stride = uint64_t(hdr.plan_fields.expert_slot_stride);
-    const uint32_t pool_slots = hdr.plan_fields.expert_pool_num_slots;
+    const uint32_t pool_slots = key.hybrid_nf2 ? key.expert_pool_num_slots : hdr.plan_fields.expert_pool_num_slots;
     if (!hot_experts_.empty() && pool_stride > 0u && pool_slots > 0u) {
-        const uint64_t pool_end = pool_base + uint64_t(pool_slots) * pool_stride;
+        const uint32_t mxfp4_slots = key.hybrid_nf2 ? key.fixed_count : pool_slots;
+        const uint64_t nf2_base = pool_base + uint64_t(mxfp4_slots) * pool_stride;
+        const uint64_t nf2_slots =
+            (key.hybrid_nf2 && pool_slots > mxfp4_slots) ? uint64_t(pool_slots - mxfp4_slots) : 0ull;
+        const uint64_t pool_end =
+            key.hybrid_nf2 ? (nf2_base + nf2_slots * uint64_t(DS_NF2_BANK_STRIDE))
+                           : (pool_base + uint64_t(pool_slots) * pool_stride);
         bool has_pool_records = false;
         for (const auto &rec : records_[0]) {
             if (rec.dram_offset >= pool_base && rec.dram_offset < pool_end) {
@@ -554,12 +568,22 @@ bool DsWeightCacheReader::open_and_validate(const std::string &cache_root, const
                 std::fill(slot_ch_mask.begin(), slot_ch_mask.end(), uint8_t(0u));
                 for (const auto &rec : records_[r]) {
                     if (rec.dram_offset < pool_base || rec.dram_offset >= pool_end) continue;
-                    const uint64_t rel = rec.dram_offset - pool_base;
-                    if ((rel % pool_stride) != 0u) continue;
-                    const uint32_t s = static_cast<uint32_t>(rel / pool_stride);
-                    const size_t want_bytes = ds_expert_bank_pages(rec.ch) * DS_EXPERT_DRAM_PAGE;
-                    if (s < pool_slots && size_t(rec.bytes) == want_bytes) {
-                        slot_ch_mask[s] |= static_cast<uint8_t>(1u << rec.ch);
+                    if (!key.hybrid_nf2 || rec.dram_offset < nf2_base) {
+                        const uint64_t rel = rec.dram_offset - pool_base;
+                        if ((rel % pool_stride) != 0u) continue;
+                        const uint32_t s = static_cast<uint32_t>(rel / pool_stride);
+                        const size_t want_bytes = ds_expert_bank_pages(rec.ch) * DS_EXPERT_DRAM_PAGE;
+                        if (s < mxfp4_slots && size_t(rec.bytes) == want_bytes) {
+                            slot_ch_mask[s] |= static_cast<uint8_t>(1u << rec.ch);
+                        }
+                    } else {
+                        const uint64_t rel = rec.dram_offset - nf2_base;
+                        if ((rel % uint64_t(DS_NF2_BANK_STRIDE)) != 0u) continue;
+                        const uint32_t s = mxfp4_slots + static_cast<uint32_t>(rel / uint64_t(DS_NF2_BANK_STRIDE));
+                        const size_t want_bytes = ds_expert_bank_pages(rec.ch) * DS_NF2_DRAM_PAGE;
+                        if (s < pool_slots && size_t(rec.bytes) == want_bytes) {
+                            slot_ch_mask[s] |= static_cast<uint8_t>(1u << rec.ch);
+                        }
                     }
                 }
                 for (const auto &entry : hot_experts_) {

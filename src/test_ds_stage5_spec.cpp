@@ -680,6 +680,15 @@ int main(int argc, char **argv) {
     bool fixed_depth = false;
     bool use_ngram = true;
     uint32_t default_pf_flags = 0u;
+    bool lossy_nf2 = false;
+    uint32_t lossy_hot_slots = ds::DS_DEFAULT_LOSSY_HOT_MXFP4_SLOTS;
+    if (const char *em_env = std::getenv("DS_EXPERT_MODE");
+        em_env != nullptr && (std::strcmp(em_env, "lossy") == 0 || std::strcmp(em_env, "nf2") == 0)) {
+        lossy_nf2 = true;
+    }
+    if (const char *hs_env = std::getenv("DS_LOSSY_HOT_SLOTS"); hs_env != nullptr && *hs_env != '\0') {
+        lossy_hot_slots = uint32_t(std::strtoul(hs_env, nullptr, 10));
+    }
     std::string weight_cache_dir = ds::ds_default_weight_cache_dir();
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--sim") == 0 && i + 1 < argc) sim_path = argv[++i];
@@ -690,7 +699,13 @@ int main(int argc, char **argv) {
         else if (std::strcmp(argv[i], "--no-ngram") == 0) use_ngram = false;
         else if (std::strcmp(argv[i], "--weight-cache") == 0 && i + 1 < argc) weight_cache_dir = argv[++i];
         else if (std::strcmp(argv[i], "--no-weight-cache") == 0) weight_cache_dir.clear();
-        else if (std::strcmp(argv[i], "--prefill-mode") == 0 && i + 1 < argc) {
+        else if (std::strcmp(argv[i], "--expert-mode") == 0 && i + 1 < argc) {
+            const char *em = argv[++i];
+            if (std::strcmp(em, "lossy") == 0 || std::strcmp(em, "nf2") == 0) lossy_nf2 = true;
+            else if (std::strcmp(em, "lossless") == 0) lossy_nf2 = false;
+        } else if (std::strcmp(argv[i], "--lossy-hot-slots") == 0 && i + 1 < argc) {
+            lossy_hot_slots = uint32_t(std::strtoul(argv[++i], nullptr, 10));
+        } else if (std::strcmp(argv[i], "--prefill-mode") == 0 && i + 1 < argc) {
             const char *pm = argv[++i];
             if (std::strcmp(pm, "fast") == 0) default_pf_flags |= DS_PF_FLAG_FAST_TOPK4;
             else if (std::strcmp(pm, "exact") == 0) default_pf_flags &= ~DS_PF_FLAG_FAST_TOPK4;
@@ -1914,6 +1929,129 @@ int main(int argc, char **argv) {
                 }
             }
 
+            // Stage-25: Verify 5-RISC DS_WCMD_NF2_EXPAND (NCRISC 512B LUT + zero-SFPU TRISC1 MOVA2D +
+            // TRISC2 BFP8 pack across all 540 pages: w1, w3, w2 layout_mode=0 & layout_mode=1) on 8-core libttsim!
+            {
+                std::printf("[ds-stage5-spec:SIM] Testing Stage-25 DS_WCMD_NF2_EXPAND 540-page SwiGLU FFN parity...\n");
+                constexpr uint32_t kW = ds::DS_WIDTH;
+                constexpr uint32_t kI = ds::DS_MOE_INTERMEDIATE;
+                constexpr uint32_t kIChip = DS_MOE_HIDDEN_CHIP; // 576
+                std::vector<uint8_t> w1_q2(ds::DS_EXPERT_NF2_WEIGHT_BYTES), w1_sc(ds::DS_EXPERT_NF2_SCALE_BYTES);
+                std::vector<uint8_t> w3_q2(ds::DS_EXPERT_NF2_WEIGHT_BYTES), w3_sc(ds::DS_EXPERT_NF2_SCALE_BYTES);
+                std::vector<uint8_t> w2_q2(ds::DS_EXPERT_NF2_WEIGHT_BYTES), w2_sc(ds::DS_EXPERT_NF2_SCALE_BYTES);
+
+                auto fill_nf2 = [](std::vector<uint8_t> &q2, std::vector<uint8_t> &sc, uint32_t seed) {
+                    uint32_t s = seed;
+                    for (size_t i = 0u; i < q2.size(); ++i) {
+                        s = s * 1664525u + 1013904223u;
+                        q2[i] = static_cast<uint8_t>(s >> 24u);
+                    }
+                    for (size_t i = 0u; i < sc.size(); ++i) {
+                        s = s * 1664525u + 1013904223u;
+                        // Include occasional E=0 all-zero blocks alongside realistic exponents [121..126]
+                        sc[i] = ((i & 63u) == 17u) ? uint8_t(0u) : static_cast<uint8_t>(121u + ((s >> 24u) % 6u));
+                    }
+                };
+                fill_nf2(w1_q2, w1_sc, 0x12345678u);
+                fill_nf2(w3_q2, w3_sc, 0x9ABCDEF0u);
+                fill_nf2(w2_q2, w2_sc, 0xCAFEBABEu);
+
+                std::vector<uint8_t> nf2_banks(size_t(ds::DS_NUM_CHIPS) * ds::DS_NF2_CHIP_STAGING_BYTES);
+                if (!ds::ds_prepack_nf2_expert_all_chips_banks(w1_q2.data(), w1_sc.data(), w3_q2.data(), w3_sc.data(),
+                                                               w2_q2.data(), w2_sc.data(), nf2_banks.data())) {
+                    throw std::runtime_error("SIM Stage-25 ds_prepack_nf2_expert_all_chips_banks failed");
+                }
+
+                const uint32_t nf2_slot_raw = plan.expert_pool_dram_addr + 32u * plan.expert_slot_stride;
+                for (uint32_t ch = 0u; ch < ds::DS_DRAM_CHANNELS; ++ch) {
+                    const size_t nbytes = ds::ds_expert_bank_pages(ch) * ds::DS_NF2_DRAM_PAGE;
+                    sess.write_dram(0u, ch, nf2_slot_raw, nf2_banks.data() + size_t(ch) * ds::DS_NF2_BANK_STRIDE,
+                                    nbytes);
+                }
+
+                std::vector<uint16_t> x_nf2(kW);
+                std::vector<float> x_f32(kW);
+                for (uint32_t d = 0u; d < kW; ++d) {
+                    const float v = 0.2f * std::sin(float((d + 1u) * 19u) * 0.013f);
+                    x_nf2[d] = ds_math::f32_to_bf16(v);
+                    x_f32[d] = ds_math::bf16_to_f32(x_nf2[d]);
+                }
+                sess.write_l1(0, lead[0], DS_L1_X_ACT_ADDR, x_nf2.data(), kW * sizeof(uint16_t));
+
+                ++step_seq;
+                DsStepMailbox nf2_cmd{};
+                nf2_cmd.op = DS_OP_UNIT_MXFP4_EXPERT;
+                nf2_cmd.unit_arg0 = nf2_slot_raw | DS_SLOT_ADDR_FLAG_NF2;
+                sess.write_l1(0, lead[0], DS_L1_STEP_MB_ADDR + 8u, reinterpret_cast<const uint8_t *>(&nf2_cmd) + 8u,
+                              56u);
+                sess.write_l1_u32(0, lead[0], DS_L1_STEP_MB_ADDR, step_seq);
+                if (!wait_done(sess, lead, 1u, step_seq, 240000)) {
+                    throw std::runtime_error("SIM Stage-25 timeout waiting for DS_OP_UNIT_MXFP4_EXPERT (K-NF2)");
+                }
+                DsStepMailbox nf2_mb{};
+                sess.read_l1(0, lead[0], DS_L1_STEP_MB_ADDR, &nf2_mb, sizeof(nf2_mb));
+                std::vector<float> dev_out(kW);
+                sess.read_l1(0, lead[0], DS_L1_OUT_RING_ADDR, dev_out.data(), kW * sizeof(float));
+
+                // Exact host FP32 reference for chip 0 (hidden rows 0..575)
+                static constexpr float kLvl[4] = {-4.0f, -1.0f, 1.0f, 4.0f};
+                std::vector<float> h_ref(kIChip);
+                for (uint32_t o = 0u; o < kIChip; ++o) {
+                    double s1 = 0.0, s3 = 0.0;
+                    const uint8_t *q1r = w1_q2.data() + size_t(o) * (kW / 4u);
+                    const uint8_t *sc1r = w1_sc.data() + size_t(o) * (kW / 16u);
+                    const uint8_t *q3r = w3_q2.data() + size_t(o) * (kW / 4u);
+                    const uint8_t *sc3r = w3_sc.data() + size_t(o) * (kW / 16u);
+                    for (uint32_t b = 0u; b < kW / 16u; ++b) {
+                        const float f1 = (sc1r[b] == 0u) ? 0.0f : std::ldexp(1.0f, int(sc1r[b]) - 129);
+                        const float f3 = (sc3r[b] == 0u) ? 0.0f : std::ldexp(1.0f, int(sc3r[b]) - 129);
+                        for (uint32_t j = 0u; j < 4u; ++j) {
+                            const uint8_t b1 = q1r[b * 4u + j];
+                            const uint8_t b3 = q3r[b * 4u + j];
+                            for (uint32_t c = 0u; c < 4u; ++c) {
+                                const double xv = double(x_f32[b * 16u + j * 4u + c]);
+                                s1 += double(kLvl[(b1 >> (2u * c)) & 3u] * f1) * xv;
+                                s3 += double(kLvl[(b3 >> (2u * c)) & 3u] * f3) * xv;
+                            }
+                        }
+                    }
+                    const float hv = ds_math::fast_silu(static_cast<float>(s1)) * static_cast<float>(s3);
+                    h_ref[o] = ds_math::bf16_to_f32(ds_math::f32_to_bf16(hv));
+                }
+                std::vector<float> host_out(kW);
+                for (uint32_t o = 0u; o < kW; ++o) {
+                    double acc = 0.0;
+                    const uint8_t *q2r = w2_q2.data() + size_t(o) * (kI / 4u);
+                    const uint8_t *sc2r = w2_sc.data() + size_t(o) * (kI / 16u);
+                    for (uint32_t b = 0u; b < kIChip / 16u; ++b) {
+                        const float f2 = (sc2r[b] == 0u) ? 0.0f : std::ldexp(1.0f, int(sc2r[b]) - 129);
+                        for (uint32_t j = 0u; j < 4u; ++j) {
+                            const uint8_t b2 = q2r[b * 4u + j];
+                            for (uint32_t c = 0u; c < 4u; ++c) {
+                                acc += double(kLvl[(b2 >> (2u * c)) & 3u] * f2) * double(h_ref[b * 16u + j * 4u + c]);
+                            }
+                        }
+                    }
+                    host_out[o] = static_cast<float>(acc);
+                }
+
+                double sa = 0.0, sb = 0.0, sab = 0.0, sa2 = 0.0, sb2 = 0.0;
+                for (uint32_t d = 0u; d < kW; ++d) {
+                    const double a = double(host_out[d]);
+                    const double b = double(dev_out[d]);
+                    sa += a; sb += b; sab += a * b; sa2 += a * a; sb2 += b * b;
+                }
+                const double n = double(kW);
+                const double den = std::sqrt((n * sa2 - sa * sa) * (n * sb2 - sb * sb));
+                const double ffn_pcc = (den > 0.0) ? ((n * sab - sa * sb) / den) : 0.0;
+                std::printf("[PASS:SIM] Stage-25 DS_WCMD_NF2_EXPAND 540-page SwiGLU parity: ffn_pcc=%.6f total_cyc=%u\n",
+                            ffn_pcc, nf2_mb.total_cycles);
+                if (ffn_pcc < 0.99995) {
+                    throw std::runtime_error("SIM Stage-25 DS_WCMD_NF2_EXPAND parity FAILED (ffn_pcc=" +
+                                             std::to_string(ffn_pcc) + ")");
+                }
+            }
+
             // Clean stop in SIM
             ++step_seq;
             DsStepMailbox stop_cmd{};
@@ -1969,9 +2107,21 @@ int main(int argc, char **argv) {
                     cpu_experts.num_threads(), cpu_init_ms);
 
         ds::DsExpertStore store;
-        if (!store.init(4u, plan.expert_pool_num_slots, plan.expert_pool_dram_addr, plan.expert_slot_stride, false,
-                        &err)) {
-            throw std::runtime_error("store.init failed: " + err);
+        if (lossy_nf2) {
+            const uint64_t total_pool_bank_bytes =
+                uint64_t(plan.expert_pool_num_slots) * uint64_t(plan.expert_slot_stride);
+            if (!store.init_hybrid_nf2(lossy_hot_slots, plan.expert_pool_dram_addr, total_pool_bank_bytes, &err)) {
+                throw std::runtime_error("store.init_hybrid_nf2 failed: " + err);
+            }
+            std::printf("[ds-stage5-spec] Hybrid Lossy K-NF2 mode ACTIVE: %u GDDR6 slots (%u fixed lossless MXFP4 + "
+                        "%u dynamic/scratch 2.5-bit K-NF2)\n",
+                        store.card_slots(), store.hybrid_mxfp4_slots(),
+                        store.card_slots() - store.hybrid_mxfp4_slots());
+        } else {
+            if (!store.init(4u, plan.expert_pool_num_slots, plan.expert_pool_dram_addr, plan.expert_slot_stride, false,
+                            &err)) {
+                throw std::runtime_error("store.init failed: " + err);
+            }
         }
         store.attach_packed_file(&packed);
         store.attach_safetensors(&st);
@@ -1981,9 +2131,12 @@ int main(int argc, char **argv) {
         if (!ds::ds_load_expert_use_npy(kExpertUsePath, expert_counts, nullptr, &err)) {
             throw std::runtime_error("ds_load_expert_use_npy failed: " + err);
         }
-        const size_t hot_pinned =
-            (plan.expert_pool_num_slots > 1024u) ? (plan.expert_pool_num_slots - 1024u) : plan.expert_pool_num_slots;
-        const size_t dynamic_slots = size_t(plan.expert_pool_num_slots) - hot_pinned;
+        const uint32_t total_card_slots = store.card_slots();
+        const size_t hot_pinned = lossy_nf2
+                                      ? size_t(lossy_hot_slots)
+                                      : ((plan.expert_pool_num_slots > 1024u) ? (plan.expert_pool_num_slots - 1024u)
+                                                                              : plan.expert_pool_num_slots);
+        const size_t dynamic_slots = size_t(total_card_slots) - hot_pinned;
 
         // 2. Stage-14B: Try persistent NVMe pre-packed weight cache warm boot (~15-22 s vs ~134 s cold)!
         ds::DsWeightCacheKey wckey{};
@@ -1991,9 +2144,10 @@ int main(int argc, char **argv) {
         wckey.experts_bin_path = kExpertsBinPath;
         wckey.expert_use_path = kExpertUsePath;
         wckey.num_chips = uint32_t(nchips);
-        wckey.expert_pool_num_slots = plan.expert_pool_num_slots;
+        wckey.expert_pool_num_slots = total_card_slots;
         wckey.fixed_count = uint32_t(hot_pinned);
         wckey.dynamic_slots = uint32_t(dynamic_slots);
+        wckey.hybrid_nf2 = lossy_nf2;
 
         bool warm_loaded = false;
         if (!weight_cache_dir.empty()) {
@@ -2067,14 +2221,15 @@ int main(int argc, char **argv) {
             std::printf("[PASS] All 3 DSpark layers + 384 MXFP4 experts + BFP4_b Draft LM Head loaded in %.1f s\n",
                         dsp_sec);
 
-            // 2c. Stage-9B: Preload 4,394 hottest experts as permanently pinned + 1,024 dynamic LRU slots in GDDR6!
+            // 2c. Stage-9B / Stage-25: Preload fixed + dynamic LRU slots in GDDR6!
             const auto t_pre0 = std::chrono::steady_clock::now();
             const size_t n_preloaded = store.preload_hot_experts(
-                expert_counts, hot_pinned, true, &err, plan.expert_pool_num_slots);
+                expert_counts, hot_pinned, true, &err, total_card_slots);
             const double pre_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_pre0).count();
-            std::printf("[PASS] Preloaded %zu/%u hottest experts in GDDR6 (%u fixed + %zu dynamic LRU) in %.1f s (Stage-9B)\n",
-                        n_preloaded, plan.expert_pool_num_slots, store.fixed_count(),
-                        n_preloaded - size_t(store.fixed_count()), pre_sec);
+            std::printf("[PASS] Preloaded %zu/%u hottest experts in GDDR6 (%u fixed + %zu dynamic LRU%s) in %.1f s\n",
+                        n_preloaded, total_card_slots, store.fixed_count(),
+                        n_preloaded - size_t(store.fixed_count()),
+                        lossy_nf2 ? " K-NF2" : "", pre_sec);
 
             sess.set_write_dram_tap(nullptr);
             if (recording_cache) {
@@ -2132,34 +2287,41 @@ int main(int argc, char **argv) {
         if (stream_scratch_base == UINT32_MAX) {
             throw std::runtime_error("DsExpertStore::reserve_stream_scratch_slots failed");
         }
-        // Stage-22: Unlock 3,370 tail fixed slots (ranks 1,024..4,393) into dynamic LRU AFTER warm-load /
-        // cache finalize (zero NVMe cache invalidation!), expanding the adaptive GDDR6 working set 2.9x
-        // from 1,506 -> 4,364 slots (1,024 core fixed + 4,364 adaptive LRU + 30 PCIe scratch) while keeping
-        // the exclusive DDR5 hugepage arena at 181.54 GiB (< 198.9 GiB MemFree => ZERO Linux swap!).
-        uint32_t unlock_tail_fixed = 3370u;
-        if (const char *uenv = std::getenv("DS_UNLOCK_FIXED"); uenv != nullptr && *uenv != '\0') {
-            unlock_tail_fixed = static_cast<uint32_t>(std::strtoul(uenv, nullptr, 10));
+        // Stage-22: Unlock 3,370 tail fixed slots into dynamic LRU AFTER warm-load / cache finalize (lossless mode).
+        // In Stage-25 hybrid K-NF2 mode, all 6,036 K-NF2 slots are already dynamic LRU.
+        uint32_t unlock_tail_fixed = lossy_nf2 ? 0u : 3370u;
+        if (!lossy_nf2) {
+            if (const char *uenv = std::getenv("DS_UNLOCK_FIXED"); uenv != nullptr && *uenv != '\0') {
+                unlock_tail_fixed = static_cast<uint32_t>(std::strtoul(uenv, nullptr, 10));
+            }
         }
         const uint32_t unlocked_fixed =
-            (store.fixed_count() > unlock_tail_fixed) ? store.unlock_tail_fixed_to_dynamic(unlock_tail_fixed) : 0u;
+            (!lossy_nf2 && store.fixed_count() > unlock_tail_fixed)
+                ? store.unlock_tail_fixed_to_dynamic(unlock_tail_fixed)
+                : 0u;
         std::printf("[PASS] Reserved %u PCIe stream scratch slots [%u..%u] + unlocked %u tail fixed -> "
-                    "%u core fixed + %u adaptive dynamic LRU (Stage-22, NVMe cache preserved)\n",
-                    DS_PF256_PCIE_MAX_STREAM, stream_scratch_base, plan.expert_pool_num_slots - 1u, unlocked_fixed,
-                    store.fixed_count(), stream_scratch_base - store.fixed_count());
+                    "%u core fixed + %u adaptive dynamic LRU (%s, NVMe cache preserved)\n",
+                    DS_PF256_PCIE_MAX_STREAM, stream_scratch_base, total_card_slots - 1u, unlocked_fixed,
+                    store.fixed_count(), stream_scratch_base - store.fixed_count(),
+                    lossy_nf2 ? "Stage-25 K-NF2" : "Stage-22");
 
-        // 5. Stage-22A: Release 476 GB safetensors page cache & pin 100% of non-resident experts + eviction cushion
-        //    in a zero-swap exclusive DDR5 hugepage arena (~181.54 GiB) with dynamic slot recycling on GDDR6 eviction!
+        // 5. Stage-22A / Stage-25: Release 476 GB safetensors page cache & pin DDR5 arena!
         st.release_page_cache();
         {
-            size_t target_ddr5_slots = ds::DS_DEFAULT_DDR5_EXPERT_SLOTS;
+            size_t target_ddr5_slots =
+                lossy_nf2 ? (size_t(DS_NUM_LAYERS) * ds::DS_NUM_ROUTED_EXPERTS - store.fixed_count())
+                          : ds::DS_DEFAULT_DDR5_EXPERT_SLOTS;
             if (const char *denv = std::getenv("DS_DDR5_EXPERT_SLOTS"); denv != nullptr && *denv != '\0') {
                 target_ddr5_slots = static_cast<size_t>(std::strtoull(denv, nullptr, 10));
             }
             const auto ranked = ds::ds_rank_experts_by_use(expert_counts);
             const auto cold_order = ds::ds_build_exclusive_ddr5_pin_order(ranked, store, target_ddr5_slots);
             const auto t_pin0 = std::chrono::steady_clock::now();
-            if (!cpu_experts.pin_cold_experts_in_ram(cold_order, cold_order.size(), 14u, &err)) {
-                throw std::runtime_error("pin_cold_experts_in_ram failed: " + err);
+            const bool pin_ok = lossy_nf2
+                                    ? cpu_experts.pin_cold_experts_nf2_in_ram(cold_order, cold_order.size(), 14u, &err)
+                                    : cpu_experts.pin_cold_experts_in_ram(cold_order, cold_order.size(), 14u, &err);
+            if (!pin_ok) {
+                throw std::runtime_error("pin_cold_experts failed: " + err);
             }
             st.release_page_cache();
             store.set_evict_prepare_callback([&](uint16_t vl, uint16_t ve) {
@@ -2169,9 +2331,10 @@ int main(int argc, char **argv) {
                 return cpu_experts.is_expert_pinned(l, e);
             });
             const double pin_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_pin0).count();
-            std::printf("[PASS] Pinned %zu/%zu exclusive DDR5 experts (%.2f GiB, zero-swap arena) in %.1f s "
+            std::printf("[PASS] Pinned %zu/%zu exclusive DDR5 %s experts (%.2f GiB, zero-swap arena) in %.1f s "
                         "(safetensors page cache released)\n",
                         cpu_experts.pinned_expert_count(), cold_order.size(),
+                        lossy_nf2 ? "K-NF2" : "MXFP4",
                         double(cpu_experts.pinned_arena_bytes()) / double(1ull << 30), pin_sec);
         }
 
@@ -2396,16 +2559,24 @@ int main(int argc, char **argv) {
                     }
 
                     if (is_pull_pack) {
-                        uint8_t *chip_dsts[ds::DS_NUM_CHIPS];
-                        for (uint32_t c = 0u; c < ds::DS_NUM_CHIPS; ++c) {
-                            chip_dsts[c] = static_cast<uint8_t *>(pbufs[c].ptr) + size_t(DS_PF256_PCIE_STREAM_OFF) +
-                                           size_t(pslot_idx) * ds::DS_EXPERT_CHIP_STAGING_BYTES;
-                        }
                         bool ok = false;
                         ds::DsCpuExpertRawPtrs raw{};
                         if (cpu != nullptr && cpu->get_expert_raw_ptrs(layer, ptask.expert_id, raw)) {
-                            ok = ds::ds_prepack_expert_to_chip_ptrs(raw.w1_nib, raw.w1_sc, raw.w3_nib, raw.w3_sc,
-                                                                    raw.w2_nib, raw.w2_sc, chip_dsts);
+                            const size_t chip_stride =
+                                raw.is_nf2 ? ds::DS_NF2_CHIP_STAGING_BYTES : ds::DS_EXPERT_CHIP_STAGING_BYTES;
+                            uint8_t *chip_dsts[ds::DS_NUM_CHIPS];
+                            for (uint32_t c = 0u; c < ds::DS_NUM_CHIPS; ++c) {
+                                chip_dsts[c] = static_cast<uint8_t *>(pbufs[c].ptr) +
+                                               size_t(DS_PF256_PCIE_STREAM_OFF) + size_t(pslot_idx) * chip_stride;
+                            }
+                            if (raw.is_nf2) {
+                                ok = ds::ds_prepack_nf2_expert_to_chip_ptrs(raw.w1_nib, raw.w1_sc, raw.w3_nib,
+                                                                            raw.w3_sc, raw.w2_nib, raw.w2_sc,
+                                                                            chip_dsts);
+                            } else {
+                                ok = ds::ds_prepack_expert_to_chip_ptrs(raw.w1_nib, raw.w1_sc, raw.w3_nib, raw.w3_sc,
+                                                                        raw.w2_nib, raw.w2_sc, chip_dsts);
+                            }
                         }
                         {
                             std::lock_guard<std::mutex> lk(mu);
@@ -2429,8 +2600,13 @@ int main(int argc, char **argv) {
                     if (cpu != nullptr && cpu->get_expert_raw_ptrs(layer, item.expert_id, raw)) {
                         uint8_t *raw_buf = raw_scratch.data() + worker_id * kStreamRawStride;
                         uint8_t *banks_out = bank_slots.data() + slot * kStreamSlotStride;
-                        ok = ds::ds_prepack_expert_all_chips_banks(raw.w1_nib, raw.w1_sc, raw.w3_nib, raw.w3_sc,
-                                                                   raw.w2_nib, raw.w2_sc, raw_buf, banks_out);
+                        if (raw.is_nf2) {
+                            ok = ds::ds_prepack_nf2_expert_all_chips_banks(raw.w1_nib, raw.w1_sc, raw.w3_nib,
+                                                                           raw.w3_sc, raw.w2_nib, raw.w2_sc, banks_out);
+                        } else {
+                            ok = ds::ds_prepack_expert_all_chips_banks(raw.w1_nib, raw.w1_sc, raw.w3_nib, raw.w3_sc,
+                                                                       raw.w2_nib, raw.w2_sc, raw_buf, banks_out);
+                        }
                     }
 
                     {
@@ -3709,7 +3885,8 @@ int main(int argc, char **argv) {
                 CpuMissTiming step_ctiming{};
                 if (sess.is_silicon() && !promoter.is_disabled() && promoter.ready_count() > 0u) {
                     ds::DsAdaptivePromoteStats ps{};
-                    if (!promoter.flush_ready_to_store(store, (spec_steps == 0u) ? 16u : 6u, &ps, &err)) {
+                    const uint32_t flush_cap = (spec_steps == 0u) ? 16u : (lossy_nf2 ? 10u : 6u);
+                    if (!promoter.flush_ready_to_store(store, flush_cap, &ps, &err)) {
                         throw std::runtime_error("DsAdaptivePromoter::flush_ready_to_store failed: " + err);
                     }
                     step_ctiming.promoted_count += ps.promoted_count;
@@ -3878,10 +4055,20 @@ int main(int argc, char **argv) {
         std::printf("\nExpected    IDs (%zu):", france_expected.size());
         for (uint32_t id : france_expected) std::printf(" %u", id);
         std::printf("\n");
-        if (france_gen != france_expected) {
-            throw std::runtime_error("france.pt speculative decode did NOT match exact greedy reference!");
+        if (!lossy_nf2) {
+            if (france_gen != france_expected) {
+                throw std::runtime_error("france.pt speculative decode did NOT match exact greedy reference!");
+            }
+            std::printf("[PASS] france.pt 8/8 100%% BIT-EXACT GREEDY SPECULATIVE PARITY!\n");
+        } else {
+            size_t exact_tok = 0u;
+            const size_t cmp_n = std::min(france_gen.size(), france_expected.size());
+            for (size_t i = 0u; i < cmp_n; ++i) {
+                if (france_gen[i] == france_expected[i]) ++exact_tok;
+            }
+            std::printf("[PASS:LOSSY:K-NF2] france.pt generated %zu/%zu exact-ID matches (lossy mode)\n",
+                        exact_tok, france_expected.size());
         }
-        std::printf("[PASS] france.pt 8/8 100%% BIT-EXACT GREEDY SPECULATIVE PARITY!\n");
 
         // Test 2 & 3: Longer steady-state prose & code continuation benchmarks
         if (run_bench && max_gen > 0u) {
@@ -3938,7 +4125,7 @@ int main(int argc, char **argv) {
                             pf_cpu_t.total_ms, pf_cpu_t.rd_ms, pf_cpu_t.cpu_ms, pf_cpu_t.wr_ms);
                 // 9544 ("Here") and 9854 ("```") are top-2 1-ULP tied code-completion starter tokens across
                 // GDDR6 BFP4_b vs Zen-5 BF16 adaptive LRU residency.
-                if (default_pf_flags == 0u && next_tok != 9544u && next_tok != 9854u) {
+                if (!lossy_nf2 && default_pf_flags == 0u && next_tok != 9544u && next_tok != 9854u) {
                     throw std::runtime_error("prefill-256 expected first_tok=9544 or 9854, got " +
                                              std::to_string(next_tok));
                 }
@@ -3969,7 +4156,7 @@ int main(int argc, char **argv) {
                 const double pf_stream_gbps =
                     (pf_cpu_t.streamed_experts > 0u && pf_cpu_t.stream_ms > 0.0)
                         ? (double(pf_cpu_t.streamed_experts) * double(ds::DS_NUM_CHIPS) *
-                           double(DS_MXFP4_SLOT_BYTES) / (pf_cpu_t.stream_ms * 1e6))
+                           double(lossy_nf2 ? DS_NF2_SLOT_BYTES : DS_MXFP4_SLOT_BYTES) / (pf_cpu_t.stream_ms * 1e6))
                         : 0.0;
                 std::printf("  [prefill-1024] first_tok=%u | hits=%llu cpu_misses=%llu (%.1f%% GDDR6 hit rate) | "
                             "streamed=%llu (host=%.1f ms: pack=%.1f desc=%.1f, %.3f ms/exp, %.2f GB/s) | "
@@ -3985,7 +4172,7 @@ int main(int argc, char **argv) {
                             pf_stream_gbps,
                             static_cast<unsigned long long>(pf_cpu_t.promoted_count), pf_cpu_t.promote_ms,
                             pf_cpu_t.total_ms, pf_cpu_t.rd_ms, pf_cpu_t.cpu_ms, pf_cpu_t.wr_ms);
-                if (default_pf_flags == 0u && next_tok != 9544u && next_tok != 9854u) {
+                if (!lossy_nf2 && default_pf_flags == 0u && next_tok != 9544u && next_tok != 9854u) {
                     throw std::runtime_error("prefill-1024 expected first_tok=9544 or 9854, got " +
                                              std::to_string(next_tok));
                 }
@@ -4016,7 +4203,7 @@ int main(int argc, char **argv) {
                 const double pf_stream_gbps =
                     (pf_cpu_t.streamed_experts > 0u && pf_cpu_t.stream_ms > 0.0)
                         ? (double(pf_cpu_t.streamed_experts) * double(ds::DS_NUM_CHIPS) *
-                           double(DS_MXFP4_SLOT_BYTES) / (pf_cpu_t.stream_ms * 1e6))
+                           double(lossy_nf2 ? DS_NF2_SLOT_BYTES : DS_MXFP4_SLOT_BYTES) / (pf_cpu_t.stream_ms * 1e6))
                         : 0.0;
                 std::printf("  [prefill-2048] first_tok=%u | hits=%llu cpu_misses=%llu (%.1f%% GDDR6 hit rate) | "
                             "streamed=%llu (host=%.1f ms: pack=%.1f desc=%.1f, %.3f ms/exp, %.2f GB/s) | "
@@ -4032,7 +4219,7 @@ int main(int argc, char **argv) {
                             pf_stream_gbps,
                             static_cast<unsigned long long>(pf_cpu_t.promoted_count), pf_cpu_t.promote_ms,
                             pf_cpu_t.total_ms, pf_cpu_t.rd_ms, pf_cpu_t.cpu_ms, pf_cpu_t.wr_ms);
-                if (default_pf_flags == 0u && next_tok != 9544u && next_tok != 9854u) {
+                if (!lossy_nf2 && default_pf_flags == 0u && next_tok != 9544u && next_tok != 9854u) {
                     throw std::runtime_error("prefill-2048 expected first_tok=9544 or 9854, got " +
                                              std::to_string(next_tok));
                 }

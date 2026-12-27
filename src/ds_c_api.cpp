@@ -659,6 +659,7 @@ struct ds_engine {
     bool sim_synthetic = false;
     bool enable_engram = false;
     bool enable_dspark = false;
+    bool lossy_nf2 = false;
 
     // Request-scoped state (cleared by ds_engine_reset)
     std::vector<uint32_t> history_tokens;
@@ -1802,18 +1803,42 @@ ds_status_t ds_engine_create(const ds_engine_config_t *cfg, ds_engine_t **out_en
             throw DsApiError(DS_ERR_DEVICE, "DsCpuExperts::init failed: " + err);
         }
 
-        const uint32_t card_slots =
-            (cfg->card_expert_slots > 0u && cfg->card_expert_slots <= eng->plan.expert_pool_num_slots)
-                ? cfg->card_expert_slots
-                : eng->plan.expert_pool_num_slots;
-        const uint32_t default_hot = (card_slots > 1024u) ? (card_slots - 1024u) : card_slots;
-        const uint32_t hot_slots =
-            (cfg->hot_expert_slots > 0u && cfg->hot_expert_slots <= card_slots) ? cfg->hot_expert_slots : default_hot;
-        const uint32_t dynamic_slots = card_slots - hot_slots;
+        eng->lossy_nf2 = (cfg->expert_mode == DS_EXPERT_MODE_LOSSY_NF2);
+        if (!eng->lossy_nf2 && cfg->expert_mode == DS_EXPERT_MODE_LOSSLESS) {
+            if (const char *em_env = std::getenv("DS_EXPERT_MODE");
+                em_env != nullptr && (std::strcmp(em_env, "lossy") == 0 || std::strcmp(em_env, "nf2") == 0)) {
+                eng->lossy_nf2 = true;
+            }
+        }
 
-        if (!eng->store.init(uint32_t(nchips), card_slots, eng->plan.expert_pool_dram_addr,
-                             eng->plan.expert_slot_stride, false, &err)) {
-            throw DsApiError(DS_ERR_DEVICE, "DsExpertStore::init failed: " + err);
+        uint32_t card_slots = 0u;
+        uint32_t default_hot = 0u;
+        uint32_t hot_slots = 0u;
+        uint32_t dynamic_slots = 0u;
+        if (eng->lossy_nf2) {
+            const uint64_t total_pool_bank_bytes =
+                uint64_t(eng->plan.expert_pool_num_slots) * uint64_t(eng->plan.expert_slot_stride);
+            hot_slots = (cfg->hot_expert_slots > 0u) ? cfg->hot_expert_slots : ds::DS_DEFAULT_LOSSY_HOT_MXFP4_SLOTS;
+            if (!eng->store.init_hybrid_nf2(hot_slots, eng->plan.expert_pool_dram_addr, total_pool_bank_bytes, &err)) {
+                throw DsApiError(DS_ERR_DEVICE, "DsExpertStore::init_hybrid_nf2 failed: " + err);
+            }
+            card_slots = eng->store.card_slots();
+            default_hot = hot_slots;
+            dynamic_slots = card_slots - hot_slots;
+        } else {
+            card_slots =
+                (cfg->card_expert_slots > 0u && cfg->card_expert_slots <= eng->plan.expert_pool_num_slots)
+                    ? cfg->card_expert_slots
+                    : eng->plan.expert_pool_num_slots;
+            default_hot = (card_slots > 1024u) ? (card_slots - 1024u) : card_slots;
+            hot_slots =
+                (cfg->hot_expert_slots > 0u && cfg->hot_expert_slots <= card_slots) ? cfg->hot_expert_slots : default_hot;
+            dynamic_slots = card_slots - hot_slots;
+
+            if (!eng->store.init(uint32_t(nchips), card_slots, eng->plan.expert_pool_dram_addr,
+                                 eng->plan.expert_slot_stride, false, &err)) {
+                throw DsApiError(DS_ERR_DEVICE, "DsExpertStore::init failed: " + err);
+            }
         }
         if (eng->packed.is_open()) {
             eng->store.attach_packed_file(&eng->packed);
@@ -1858,6 +1883,7 @@ ds_status_t ds_engine_create(const ds_engine_config_t *cfg, ds_engine_t **out_en
         wckey.expert_pool_num_slots = card_slots;
         wckey.fixed_count = hot_slots;
         wckey.dynamic_slots = dynamic_slots;
+        wckey.hybrid_nf2 = eng->lossy_nf2;
 
         bool warm_loaded = false;
         if (!weight_cache_dir.empty()) {
@@ -1958,7 +1984,8 @@ ds_status_t ds_engine_create(const ds_engine_config_t *cfg, ds_engine_t **out_en
 
         // Stage-22: Unlock 3,370 tail fixed slots into dynamic LRU AFTER warm-load / cache finalize
         // (preserving DsWeightCacheKey!), expanding adaptive GDDR6 working set to 4,394 slots!
-        if (card_slots == eng->plan.expert_pool_num_slots && hot_slots == default_hot &&
+        // (Skipped in Stage-25 hybrid K-NF2 mode where all 6,066 K-NF2 slots are already dynamic LRU.)
+        if (!eng->lossy_nf2 && card_slots == eng->plan.expert_pool_num_slots && hot_slots == default_hot &&
             eng->store.fixed_count() > 1024u) {
             uint32_t unlock_tail_fixed = 3370u;
             if (const char *uenv = std::getenv("DS_UNLOCK_FIXED"); uenv != nullptr && *uenv != '\0') {
@@ -1973,7 +2000,10 @@ ds_status_t ds_engine_create(const ds_engine_config_t *cfg, ds_engine_t **out_en
 
         const auto ranked = ds::ds_rank_experts_by_use(expert_counts);
         size_t target_ddr5_slots =
-            (cfg->host_expert_slots > 0u) ? size_t(cfg->host_expert_slots) : ds::DS_DEFAULT_DDR5_EXPERT_SLOTS;
+            (cfg->host_expert_slots > 0u)
+                ? size_t(cfg->host_expert_slots)
+                : (eng->lossy_nf2 ? (size_t(DS_NUM_LAYERS) * ds::DS_NUM_ROUTED_EXPERTS - eng->store.fixed_count())
+                                  : ds::DS_DEFAULT_DDR5_EXPERT_SLOTS);
         if (cfg->host_expert_slots == 0u) {
             if (const char *denv = std::getenv("DS_DDR5_EXPERT_SLOTS"); denv != nullptr && *denv != '\0') {
                 target_ddr5_slots = static_cast<size_t>(std::strtoull(denv, nullptr, 10));
@@ -1981,8 +2011,12 @@ ds_status_t ds_engine_create(const ds_engine_config_t *cfg, ds_engine_t **out_en
         }
         const auto cold_order = ds::ds_build_exclusive_ddr5_pin_order(ranked, eng->store, target_ddr5_slots);
         if (!cold_order.empty()) {
-            if (!eng->cpu_experts.pin_cold_experts_in_ram(cold_order, cold_order.size(), 14u, &err)) {
-                throw DsApiError(DS_ERR_OOM, "pin_cold_experts_in_ram failed: " + err);
+            const bool pin_ok = eng->lossy_nf2
+                                    ? eng->cpu_experts.pin_cold_experts_nf2_in_ram(cold_order, cold_order.size(), 14u,
+                                                                                   &err)
+                                    : eng->cpu_experts.pin_cold_experts_in_ram(cold_order, cold_order.size(), 14u, &err);
+            if (!pin_ok) {
+                throw DsApiError(DS_ERR_OOM, "pin_cold_experts failed: " + err);
             }
             eng->st.release_page_cache();
         }
@@ -2195,8 +2229,8 @@ ds_status_t ds_engine_spec_step(ds_engine_t *engine, int32_t last_token_id, uint
         if (engine->has_weights && engine->sess.is_silicon() && engine->promoter.is_ready() &&
             !engine->promoter.is_disabled() && engine->promoter.ready_count() > 0u) {
             std::string perr;
-            if (!engine->promoter.flush_ready_to_store(engine->store, engine->need_prewarm_step ? 16u : 6u, nullptr,
-                                                       &perr)) {
+            if (!engine->promoter.flush_ready_to_store(
+                    engine->store, engine->need_prewarm_step ? 16u : (engine->lossy_nf2 ? 10u : 6u), nullptr, &perr)) {
                 throw DsApiError(DS_ERR_DEVICE, "DsAdaptivePromoter::flush_ready_to_store failed: " + perr);
             }
         }

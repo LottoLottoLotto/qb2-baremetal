@@ -39,6 +39,7 @@ struct DsWeightCacheKey {
     uint32_t expert_pool_num_slots = 0u;
     uint32_t fixed_count = 0u;
     uint32_t dynamic_slots = 0u;
+    bool hybrid_nf2 = false; // Stage-25: only folded into hash() when true (keeps lossless hash unchanged!)
 
     uint64_t hash() const noexcept;
     std::string hex_key() const;

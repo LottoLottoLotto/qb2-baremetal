@@ -5688,9 +5688,13 @@ static inline void pf32_pack_w2_active_dual(float *dst, const float *out_ring, u
     const uint32_t sub = rank >> 3;
     const uint32_t n_pages = (ch < 4u) ? 68u : 67u;
     const uint32_t dram_noc1 = c.dram_noc1[ch];
+    const bool batch_nf2 = (slot_addrs[0] & DS_SLOT_ADDR_FLAG_NF2) != 0u;
+    const uint32_t exp_stride = batch_nf2 ? DS_NF2_CHIP_STAGING_FW : DS_EXPERT_CHIP_STAGING_FW;
+    const uint32_t bank_stride = batch_nf2 ? DS_NF2_BANK_STRIDE_FW : DS_EXPERT_BANK_STRIDE_FW;
+    const uint32_t page_bytes = batch_nf2 ? DS_NF2_PAGE_BYTES : DS_MXFP4_PAGE_BYTES;
     const uint64_t pcie_base64 =
         (uint64_t(c.pcie_pull_noc_lo) | (uint64_t(c.pcie_pull_noc_hi) << 32)) + uint64_t(DS_PF256_PCIE_STREAM_OFF);
-    const uint64_t ch_base_off = uint64_t(ch) * uint64_t(DS_EXPERT_BANK_STRIDE_FW);
+    const uint64_t ch_base_off = uint64_t(ch) * uint64_t(bank_stride);
     const uint32_t vc_rd = rank & 3u;
     const uint32_t vc_wr = rank & 3u;
 
@@ -5713,10 +5717,10 @@ static inline void pf32_pack_w2_active_dual(float *dst, const float *out_ring, u
             slot_wr_pending[slot] = false;
         }
         const uint64_t host_addr = pcie_base64 +
-                                   uint64_t(buf_base_idx + e_idx) * uint64_t(DS_EXPERT_CHIP_STAGING_FW) +
-                                   ch_base_off + uint64_t(p_idx) * uint64_t(DS_MXFP4_PAGE_BYTES);
+                                   uint64_t(buf_base_idx + e_idx) * uint64_t(exp_stride) +
+                                   ch_base_off + uint64_t(p_idx) * uint64_t(page_bytes);
         const uint32_t dst_l1 = DS_L1_MXFP4_EXP_ADDR + slot * 16384u;
-        noc0_read_64_chunked(pcie_noc0, host_addr, dst_l1, DS_MXFP4_PAGE_BYTES, slot, vc_rd, rd_issued);
+        noc0_read_64_chunked(pcie_noc0, host_addr, dst_l1, page_bytes, slot, vc_rd, rd_issued);
         slot_rd_target[slot] = rd_issued;
     };
 
@@ -5742,11 +5746,11 @@ static inline void pf32_pack_w2_active_dual(float *dst, const float *out_ring, u
         }
         FENCE();
 
-        // Write 9,216 B page from cur_slot -> GDDR6 channel `ch` via NOC1 (full-duplex with NOC0 PCIe read!)
+        // Write page from cur_slot -> GDDR6 channel `ch` via NOC1 (full-duplex with NOC0 PCIe read!)
         const uint32_t src_l1 = DS_L1_MXFP4_EXP_ADDR + cur_slot * 16384u;
-        const uint32_t dram_dst = slot_addrs[cur_e] + cur_p * DS_MXFP4_PAGE_BYTES;
+        const uint32_t dram_dst = (slot_addrs[cur_e] & DS_SLOT_ADDR_MASK) + cur_p * page_bytes;
         const uint32_t wr_id = 9u + cur_slot;
-        noc1_write_async(dram_noc1, dram_dst, src_l1, DS_MXFP4_PAGE_BYTES, wr_id, vc_wr);
+        noc1_write_async(dram_noc1, dram_dst, src_l1, page_bytes, wr_id, vc_wr);
         ++wr_issued;
         slot_wr_target[cur_slot] = wr_issued;
         slot_wr_pending[cur_slot] = true;

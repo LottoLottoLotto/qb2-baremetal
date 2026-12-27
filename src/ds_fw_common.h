@@ -72,6 +72,14 @@
 #define DS_BFP4_STAGE_TILE_BYTES 576u // 64 B exponents (scale+1) + 512 B E2M1 nibbles
 #define DS_BFP8_TILE_BYTES 1088u      // 64 B exponents + 1024 B mantissas
 
+// Stage-25: 2.5-bit K-NF2 ({-4,-1,+1,+4} * 2^(E-129) per 16 inputs) GDDR6 page layout.
+// Every GDDR6 expert slot base address is 4 KiB aligned; bit 0 tags K-NF2 slots with zero ABI changes.
+#define DS_NF2_STAGE_TILE_BYTES 320u  // 64 B BFP4_b exponents + 256 B packed 2-bit codes (4/byte)
+#define DS_NF2_PAGE_BYTES 5120u       // 16 * 320 B (5 KiB/page, 64B aligned)
+#define DS_NF2_SLOT_BYTES (DS_MXFP4_SLOT_PAGES * DS_NF2_PAGE_BYTES) // 2,764,800 B (~2.6367 MiB/chip)
+#define DS_SLOT_ADDR_FLAG_NF2 1u
+#define DS_SLOT_ADDR_MASK (~uint32_t(3u))
+
 // ============================================================================
 // DeepSeek-V4.1-Flash Persistent Decode Overlay L1 Memory Map (1.5 MiB/core)
 //
@@ -194,6 +202,8 @@
 #define DS_PF256_PCIE_MAX_STREAM     30u      // Stage-18A: up to 30 streamed experts/layer (5x6 batches, 143.44 MiB)
 #define DS_EXPERT_BANK_STRIDE_FW     626688u  // 68 * 9,216 B per-channel stride
 #define DS_EXPERT_CHIP_STAGING_FW    5013504u // 8 * 626,688 B per-chip staging bytes
+#define DS_NF2_BANK_STRIDE_FW        348160u  // 68 * 5,120 B per-channel stride (85 * 4 KiB)
+#define DS_NF2_CHIP_STAGING_FW       2785280u // 8 * 348,160 B per-chip K-NF2 staging bytes
 
 // Stage-15C + Stage-16C + Stage-18A: HostDmaBuf non-overlapping layout (224 MiB/chip on silicon):
 //   [0x0000000, 0x1400000) = h_norm (20 MiB, Chip 0)
@@ -247,6 +257,7 @@
 #define DS_WCMD_HC_PACK_SUB8        12u // Stage-19C: Dual-RISC (NCRISC) hc_pack_sub8_o2 parallel with BRISC hc_tile_x_part_o2
 #define DS_WCMD_HC_PRE_HALF         13u // Stage-19C: Dual-RISC (NCRISC) second half of pf256_run_hc_all hc_pre_row_o2
 #define DS_WCMD_HC_NORM_HALF        14u // Stage-19C: Dual-RISC (NCRISC) second half of pf256_run_hc_all RMSNorm
+#define DS_WCMD_NF2_EXPAND          15u // Stage-25: 5-RISC 5,120 B K-NF2 page -> 16 x 1,088 B BFP8 4-face chunks
 
 // Layer flags in DsLayerDesc::flags
 #define DS_LAYER_FLAG_HAS_FAR_SRC   (1u << 0) // Source layer (2, 8, 14, 20)
