@@ -539,6 +539,9 @@ void DsSafetensors::release_page_cache() const noexcept {
         if (sh.base != nullptr && sh.file_size > 0u) {
             (void)::madvise(sh.base, sh.file_size, MADV_DONTNEED);
         }
+        if (sh.fd >= 0) {
+            (void)::posix_fadvise(sh.fd, 0, 0, POSIX_FADV_DONTNEED);
+        }
     }
 }
 

@@ -665,11 +665,46 @@ void test_cpu_experts_avx512(const ds::DsSafetensors &st) {
         promoter.record_miss(0u, e4, 3u); // score = 3
         promoter.record_miss(0u, e5, 7u); // score = 7
 
-        // Poll predicate stops right after 1st micro-batch (2 experts: e5 and e3)!
+        // Stage-24: Verify pin-aware LRU eviction prefers a DDR5-pinned slot ((0,101) behind unpinned (0,2))
+        // with 0 dynamic repins, then falls back cleanly to dynamic pread repinning when no LRU slot is pinned!
+        {
+            ds::DsExpertStore pstore;
+            if (!pstore.init(0u, 4u, 0x10000000ull, ds::DS_EXPERT_BANK_STRIDE, false, &err)) {
+                fail("Stage-24 pstore.init failed: " + err);
+            }
+            const std::vector<ds::DsCachedExpertSlot> pseed = {
+                {0u, pin_list[0].second, 0u, 1u}, // fixed + DDR5-pinned
+                {0u, 2u, 1u, 0u},                 // LRU head (unpinned!)
+                {0u, pin_list[1].second, 2u, 0u}, // LRU #2 (DDR5-pinned!)
+                {0u, 3u, 3u, 0u},                 // MRU (unpinned)
+            };
+            if (!pstore.restore_cached_slots(pseed, &err)) {
+                fail("Stage-24 pstore.restore_cached_slots failed: " + err);
+            }
+            pstore.set_is_ddr5_pinned_callback([&](uint16_t l, uint16_t e) { return cpu.is_expert_pinned(l, e); });
+            pstore.set_evict_prepare_callback([&](uint16_t vl, uint16_t ve) {
+                (void)cpu.ensure_expert_pinned(vl, ve, pstore.slot_table());
+            });
+            uint16_t ul = 0u, ue = 0u;
+            if (!pstore.peek_first_unpinned_lru(ul, ue, 8u) || ul != 0u || ue != 2u) {
+                fail("Stage-24 peek_first_unpinned_lru did not find (0,2)");
+            }
+            std::vector<uint8_t> dummy_banks(kAllBanksBytes, 0u);
+            if (!pstore.upload_prepacked_banks(0u, pin_list[6].second, dummy_banks.data(), &err)) {
+                fail("Stage-24 pin-aware upload failed: " + err);
+            }
+            // Must have evicted pin_list[1] (already DDR5-pinned) and kept (0,2) with 0 dynamic repins!
+            if (pstore.slot_table()[0u][2u] == 0u || pstore.slot_table()[0u][pin_list[1].second] != 0u ||
+                cpu.dynamic_repin_count() != 0u) {
+                fail("Stage-24 pin-aware card_evict_lru did not prefer DDR5-pinned slot with 0 repins");
+            }
+        }
+
+        // Poll predicate stops right after 2 micro-batches (kMaxMicroBatch=1 => 2 experts: e5 and e3)!
         uint32_t poll_calls = 0u;
         ds::DsAdaptivePromoteStats pstats{};
         const uint32_t n_packed = promoter.pack_top_candidates_until(
-            astore, 4u, 2u, [&]() { return (poll_calls++ >= 1u); }, &pstats);
+            astore, 4u, 2u, [&]() { return (poll_calls++ >= 2u); }, &pstats);
         if (n_packed != 2u || promoter.ready_count() != 2u) {
             fail("Stage-22 stop_pred micro-batch count mismatch: packed=" + std::to_string(n_packed));
         }

@@ -276,6 +276,9 @@ class DsExpertStore {
     // Stage-22A: Optional pre-eviction callback invoked BEFORE clearing ds_slot_table_[layer][expert] = 0
     // (e.g. to guarantee the evicted GDDR6 expert is pinned in the exclusive DDR5 hugepage arena).
     using EvictPrepareFn = std::function<void(uint16_t layer, uint16_t expert)>;
+    // Stage-24: Optional predicate reporting whether (layer, expert) already has a DDR5-pinned copy,
+    // allowing card_evict_lru() to prefer zero-cost evictions over NVMe repin stalls!
+    using IsDdr5PinnedFn = std::function<bool(uint16_t layer, uint16_t expert)>;
 
     DsExpertStore();
     ~DsExpertStore() = default;
@@ -294,6 +297,11 @@ class DsExpertStore {
     void set_upload_callback(UploadFn fn) { upload_fn_ = std::move(fn); }
     void set_upload_banks_callback(UploadBanksFn fn) { upload_banks_fn_ = std::move(fn); }
     void set_evict_prepare_callback(EvictPrepareFn fn) { evict_prepare_fn_ = std::move(fn); }
+    void set_is_ddr5_pinned_callback(IsDdr5PinnedFn fn) { is_ddr5_pinned_fn_ = std::move(fn); }
+
+    // Stage-24: Peeks the oldest unpinned dynamic LRU expert within `max_scan` entries of card_lru_head_
+    // so spare DSpark dead-window milliseconds can pre-repin it in DDR5 off the critical path.
+    bool peek_first_unpinned_lru(uint16_t &out_layer, uint16_t &out_expert, uint32_t max_scan = 128u) const noexcept;
 
     // Convenience: bind directly to a TtQb2Session via ds_upload_expert_to_slot + ds_upload_prepacked_banks_to_slot.
     template <typename SessionT>
@@ -428,6 +436,7 @@ class DsExpertStore {
     UploadFn upload_fn_;
     UploadBanksFn upload_banks_fn_;
     EvictPrepareFn evict_prepare_fn_;
+    IsDdr5PinnedFn is_ddr5_pinned_fn_;
 
     uint32_t ds_slot_table_[DS_NUM_LAYERS][DS_NUM_ROUTED_EXPERTS];
     int32_t slot_of_[DS_NUM_LAYERS][DS_NUM_ROUTED_EXPERTS];
@@ -446,9 +455,9 @@ class DsExpertStore {
     DsExpertStoreStats stats_{};
 };
 
-// Stage-22A: Default DDR5 hugepage arena capacity (10,368 experts = 181.54 GiB < 198.9 GiB MemFree => 0 swap!).
-// Covers 100% of the ~9,972 non-resident experts plus a ~396-slot pre-pinned eviction cushion.
-inline constexpr size_t DS_DEFAULT_DDR5_EXPERT_SLOTS = 10368u;
+// Stage-24: Default DDR5 hugepage arena capacity (10,624 experts = 186.02 GiB < 198.9 GiB MemFree => 0 swap!).
+// Covers 100% of the ~9,972 non-resident experts plus a ~652-slot pre-pinned eviction cushion.
+inline constexpr size_t DS_DEFAULT_DDR5_EXPERT_SLOTS = 10624u;
 
 // Builds an exclusive-aware DDR5 pin order:
 //   Pass 1: ALL non-resident experts (store.slot_table()[l][e] == 0) in descending hotness order.

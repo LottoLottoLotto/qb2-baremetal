@@ -81,6 +81,7 @@ class DsSafetensors {
     size_t tensor_count() const noexcept { return tensors_.size(); }
     const std::string &checkpoint_identity() const noexcept { return identity_; }
     const std::string &shard_path(size_t shard_idx) const { return shards_.at(shard_idx).path; }
+    int shard_fd(size_t shard_idx) const { return shards_.at(shard_idx).fd; }
 
     const DsTensorView *find(std::string_view name) const noexcept;
     bool has(std::string_view name) const noexcept { return find(name) != nullptr; }

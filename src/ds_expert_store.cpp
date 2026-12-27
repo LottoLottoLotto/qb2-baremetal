@@ -1239,26 +1239,83 @@ void DsExpertStore::card_lru_push_mru(uint32_t slot) noexcept {
 }
 
 int32_t DsExpertStore::card_evict_lru() noexcept {
+    const uint32_t dyn_est = (card_slots_ > fixed_count_) ? (card_slots_ - fixed_count_) : 0u;
+    const uint32_t pin_prefer_lookahead = (dyn_est > 1024u) ? (dyn_est - 1024u) : dyn_est;
     int32_t cur = card_lru_head_;
+    int32_t first_evictable = -1;
+    int32_t chosen = -1;
+    uint32_t scanned = 0u;
     while (cur >= 0) {
         auto &m = card_meta_[static_cast<size_t>(cur)];
         if (!m.fixed && m.lease_count == 0u) {
-            if (evict_prepare_fn_) {
-                try {
-                    evict_prepare_fn_(m.key.layer, m.key.expert);
-                } catch (...) {
-                }
+            if (first_evictable < 0) {
+                first_evictable = cur;
             }
-            card_lru_remove(static_cast<uint32_t>(cur));
-            slot_of_[m.key.layer][m.key.expert] = -1;
-            ds_slot_table_[m.key.layer][m.key.expert] = 0u;
-            m.occupied = false;
-            stats_.evictions++;
-            return cur;
+            if (!is_ddr5_pinned_fn_) {
+                chosen = cur;
+                break;
+            }
+            bool pinned = false;
+            try {
+                pinned = is_ddr5_pinned_fn_(m.key.layer, m.key.expert);
+            } catch (...) {
+                pinned = false;
+            }
+            if (pinned) {
+                chosen = cur;
+                break;
+            }
+            if (++scanned >= pin_prefer_lookahead) {
+                break;
+            }
         }
         cur = m.lru_next;
     }
-    return -1;
+    if (chosen < 0) {
+        chosen = first_evictable;
+    }
+    if (chosen < 0) {
+        return -1;
+    }
+    auto &m = card_meta_[static_cast<size_t>(chosen)];
+    if (evict_prepare_fn_) {
+        try {
+            evict_prepare_fn_(m.key.layer, m.key.expert);
+        } catch (...) {
+        }
+    }
+    card_lru_remove(static_cast<uint32_t>(chosen));
+    slot_of_[m.key.layer][m.key.expert] = -1;
+    ds_slot_table_[m.key.layer][m.key.expert] = 0u;
+    m.occupied = false;
+    stats_.evictions++;
+    return chosen;
+}
+
+bool DsExpertStore::peek_first_unpinned_lru(uint16_t &out_layer, uint16_t &out_expert,
+                                            uint32_t max_scan) const noexcept {
+    if (!is_ddr5_pinned_fn_) return false;
+    int32_t cur = card_lru_head_;
+    uint32_t scanned = 0u;
+    while (cur >= 0 && scanned < max_scan) {
+        const auto &m = card_meta_[static_cast<size_t>(cur)];
+        if (m.occupied && !m.fixed && m.lease_count == 0u) {
+            bool pinned = true;
+            try {
+                pinned = is_ddr5_pinned_fn_(m.key.layer, m.key.expert);
+            } catch (...) {
+                pinned = true;
+            }
+            if (!pinned) {
+                out_layer = m.key.layer;
+                out_expert = m.key.expert;
+                return true;
+            }
+            ++scanned;
+        }
+        cur = m.lru_next;
+    }
+    return false;
 }
 
 void DsExpertStore::host_lru_remove(uint32_t hslot) noexcept {
@@ -1999,8 +2056,8 @@ std::vector<std::pair<uint16_t, uint16_t>> ds_build_exclusive_ddr5_pin_order(
 struct DsAdaptivePromoter::Impl {
     static constexpr size_t kSlotBytes = size_t(DS_NUM_CHIPS) * DS_EXPERT_CHIP_STAGING_BYTES;
     static constexpr size_t kSlotStride = ((kSlotBytes + 4095u) / 4096u) * 4096u;
-    static constexpr uint32_t kMaxMicroBatch = 2u;
-    static constexpr uint32_t kMaxBatchTasks = kMaxMicroBatch * DS_NUM_CHIPS; // 8 parallel (expert, chip) tasks
+    static constexpr uint32_t kMaxMicroBatch = 1u; // Stage-24: 1 expert x 4 chips = ~1.1 ms/batch (<0.6 ms draft overshoot!)
+    static constexpr uint32_t kMaxBatchTasks = kMaxMicroBatch * DS_NUM_CHIPS;
 
     struct PackTask {
         DsCpuExpertRawPtrs raw{};
@@ -2126,7 +2183,7 @@ bool DsAdaptivePromoter::init(const DsCpuExperts *cpu, uint32_t ready_cap, uint3
         if (err) *err = "DsAdaptivePromoter::init: invalid cpu pointer or ready_cap";
         return false;
     }
-    if (!impl_->ready_buf.allocate(size_t(ready_cap) * Impl::kSlotStride, false, err)) {
+    if (!impl_->ready_buf.allocate(size_t(ready_cap) * Impl::kSlotStride, true, err)) {
         return false;
     }
     impl_->cpu = cpu;

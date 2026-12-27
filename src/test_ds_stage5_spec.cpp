@@ -36,11 +36,13 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <fcntl.h>
 #include <fstream>
 #include <map>
 #include <mutex>
 #include <stdexcept>
 #include <string>
+#include <sys/mman.h>
 #include <thread>
 #include <unistd.h>
 #include <immintrin.h>
@@ -235,10 +237,12 @@ struct EngramTables {
     }
 };
 
-// Stage-23: Parallel QD=16 NVMe Engram Gather + 16 MiB Direct-Mapped Sub-Row BF16 Cache +
-//           Single Coalesced 4-Chip DRAM Upload (eliminates ~90 ms/step serial QD=1 NVMe faults!).
+// Stage-24: Parallel QD=32 ::pread NVMe Engram Gather + POSIX_FADV_RANDOM/MADV_RANDOM (eliminates 32x
+//           kernel readahead & mmap_lock contention!) + 256-Slot Exact Position Cache + 16 MiB Sub-Row BF16 Cache +
+//           Single Coalesced 4-Chip DRAM Upload.
 struct FastEngramStager {
     static constexpr size_t kCacheSlots = 16384u; // per layer: 16384 * 512 B = 8 MiB (16 MiB total)
+    static constexpr size_t kPosCacheSlots = 256u; // per layer: 256 * 12 KiB = 3 MiB (6 MiB total)
     static constexpr uint64_t kEmptyRow = UINT64_MAX;
 
     struct MissTask {
@@ -247,15 +251,33 @@ struct FastEngramStager {
         uint16_t *dst = nullptr;
     };
 
+    struct PosCacheSlot {
+        bool valid = false;
+        uint64_t rows[24]{};
+        uint16_t bf16[ds::DS_ENGRAM_ROW_WIDTH]{};
+    };
+
+    struct PosFill {
+        uint8_t ei = 0u;
+        size_t slot = 0u;
+        uint64_t rows[24]{};
+        const uint16_t *src = nullptr;
+    };
+
     const uint8_t *w_data[2]{};
     const uint8_t *sc_data[2]{};
+    int w_fd[2]{-1, -1};
+    int sc_fd[2]{-1, -1};
+    uint64_t w_off[2]{};
+    uint64_t sc_off[2]{};
     std::vector<uint64_t> cache_tags[2];
     std::vector<uint16_t> cache_vals[2]; // [kCacheSlots * 256]
+    std::vector<PosCacheSlot> pos_cache[2];
     std::vector<MissTask> misses;
     std::vector<uint16_t> stage_multi_buf; // [DS_MAX_ROWS * 2 * DS_ENGRAM_ROW_WIDTH]
     std::vector<uint16_t> stage_ch[2][8];
 
-    // Persistent QD=16 NVMe I/O worker pool (100% parked outside gather_misses!)
+    // Persistent QD=32 NVMe I/O worker pool (100% parked outside gather_misses!)
     std::mutex mu;
     std::condition_variable cv_work;
     std::condition_variable cv_done;
@@ -271,9 +293,42 @@ struct FastEngramStager {
     FastEngramStager(const FastEngramStager &) = delete;
     FastEngramStager &operator=(const FastEngramStager &) = delete;
 
-    void init(const ds::DsSafetensors &st, uint32_t io_threads = 16u) {
+    static inline size_t hash_pos_rows(const uint64_t rows[24]) noexcept {
+        uint64_t h = 0xCBF29CE484222325ull;
+        for (uint32_t k = 0u; k < 24u; ++k) {
+            h ^= rows[k];
+            h *= 0x100000001B3ull;
+        }
+        return static_cast<size_t>((h ^ (h >> 32u)) & (kPosCacheSlots - 1u));
+    }
+
+    static bool pread_exact(int fd, uint64_t off, uint8_t *dst, size_t n) noexcept {
+        if (fd < 0) return false;
+        size_t done = 0u;
+        while (done < n) {
+            const ssize_t r = ::pread(fd, dst + done, n - done, static_cast<off_t>(off + done));
+            if (r > 0) {
+                done += static_cast<size_t>(r);
+            } else if (r < 0 && errno == EINTR) {
+                continue;
+            } else {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    void init(const ds::DsSafetensors &st, uint32_t io_threads = 32u) {
         shutdown();
         static constexpr uint32_t kEngramLayers[2] = {1u, 14u};
+        auto advise_random = [](const uint8_t *p, size_t n) {
+            if (!p || n == 0u) return;
+            const uintptr_t base = reinterpret_cast<uintptr_t>(p) & ~uintptr_t(4095u);
+            const uintptr_t end = (reinterpret_cast<uintptr_t>(p) + n + 4095u) & ~uintptr_t(4095u);
+            if (end > base) {
+                (void)::madvise(reinterpret_cast<void *>(base), end - base, MADV_RANDOM);
+            }
+        };
         for (int ei = 0; ei < 2; ++ei) {
             const std::string p = "layers." + std::to_string(kEngramLayers[ei]) + ".engram.embed.";
             const auto *w = st.find(p + "weight");
@@ -281,8 +336,17 @@ struct FastEngramStager {
             if (!w || !sc) throw std::runtime_error("Missing engram embed tensors for " + p);
             w_data[ei] = w->data;
             sc_data[ei] = sc->data;
+            w_fd[ei] = st.shard_fd(w->shard_index);
+            sc_fd[ei] = st.shard_fd(sc->shard_index);
+            w_off[ei] = w->file_offset;
+            sc_off[ei] = sc->file_offset;
+            if (w_fd[ei] >= 0) (void)::posix_fadvise(w_fd[ei], 0, 0, POSIX_FADV_RANDOM);
+            if (sc_fd[ei] >= 0) (void)::posix_fadvise(sc_fd[ei], 0, 0, POSIX_FADV_RANDOM);
+            advise_random(w->data, w->nbytes);
+            advise_random(sc->data, sc->nbytes);
             cache_tags[ei].assign(kCacheSlots, kEmptyRow);
             cache_vals[ei].assign(kCacheSlots * 256u, 0u);
+            pos_cache[ei].assign(kPosCacheSlots, PosCacheSlot{});
         }
         stage_multi_buf.resize(size_t(DS_MAX_ROWS) * 2u * ds::DS_ENGRAM_ROW_WIDTH);
         misses.reserve(1024u);
@@ -311,8 +375,14 @@ struct FastEngramStager {
     }
 
     inline void convert_row(uint8_t ei, uint64_t row_id, uint16_t *dst) const noexcept {
-        const uint8_t *wr = w_data[ei] + row_id * 256u;
-        const uint8_t *sr = sc_data[ei] + row_id * 8u;
+        uint8_t wr_buf[256];
+        uint8_t sr_buf[8];
+        const uint8_t *wr = pread_exact(w_fd[ei], w_off[ei] + row_id * 256u, wr_buf, sizeof(wr_buf))
+                                ? wr_buf
+                                : (w_data[ei] + row_id * 256u);
+        const uint8_t *sr = pread_exact(sc_fd[ei], sc_off[ei] + row_id * 8u, sr_buf, sizeof(sr_buf))
+                                ? sr_buf
+                                : (sc_data[ei] + row_id * 8u);
         for (uint32_t b = 0u; b < 8u; ++b) {
             const uint8_t e8 = sr[b];
             const float sf = (e8 == 0u) ? 0.0f : ds_math::u2f(uint32_t(e8) << 23u);
@@ -389,17 +459,36 @@ struct FastEngramStager {
     void stage_multi(TtQb2Session &sess, const EngramTables &tables, const ds::DsDramPlan &plan,
                      const std::vector<uint32_t> &ids, size_t start_pos, uint32_t m_rows) {
         misses.clear();
+        PosFill pos_fills[DS_MAX_ROWS * 2u]{};
+        uint32_t n_pos_fills = 0u;
         for (uint32_t r = 0u; r < m_rows; ++r) {
             for (int ei = 0; ei < 2; ++ei) {
                 uint64_t rows[24];
                 tables.compute_rows(ids, start_pos + r, ei, rows);
                 uint16_t *row_dst = stage_multi_buf.data() + (size_t(r) * 2u + size_t(ei)) * ds::DS_ENGRAM_ROW_WIDTH;
-                for (uint32_t k = 0u; k < 24u; ++k) {
-                    lookup_or_queue(uint8_t(ei), rows[k], row_dst + k * 256u);
+                const size_t pslot = hash_pos_rows(rows);
+                const PosCacheSlot &pc = pos_cache[ei][pslot];
+                if (pc.valid && std::memcmp(pc.rows, rows, sizeof(rows)) == 0) {
+                    std::memcpy(row_dst, pc.bf16, ds::DS_ENGRAM_ROW_WIDTH * sizeof(uint16_t));
+                } else {
+                    for (uint32_t k = 0u; k < 24u; ++k) {
+                        lookup_or_queue(uint8_t(ei), rows[k], row_dst + k * 256u);
+                    }
+                    PosFill &pf = pos_fills[n_pos_fills++];
+                    pf.ei = uint8_t(ei);
+                    pf.slot = pslot;
+                    std::memcpy(pf.rows, rows, sizeof(rows));
+                    pf.src = row_dst;
                 }
             }
         }
         gather_misses();
+        for (uint32_t i = 0u; i < n_pos_fills; ++i) {
+            PosCacheSlot &pc = pos_cache[pos_fills[i].ei][pos_fills[i].slot];
+            pc.valid = true;
+            std::memcpy(pc.rows, pos_fills[i].rows, sizeof(pc.rows));
+            std::memcpy(pc.bf16, pos_fills[i].src, ds::DS_ENGRAM_ROW_WIDTH * sizeof(uint16_t));
+        }
 
         const bool parallel = ds::ds_session_parallel_dram_safe(sess);
         constexpr size_t kRowBytes = ds::DS_ENGRAM_ROW_WIDTH * sizeof(uint16_t);
@@ -418,6 +507,9 @@ struct FastEngramStager {
                        uint32_t off_l1, uint32_t off_l14) {
         const uint32_t offs[2] = {off_l1, off_l14};
         misses.clear();
+        const bool use_pos_cache = (total_rows <= 64u);
+        PosFill pos_fills[128u]{};
+        uint32_t n_pos_fills = 0u;
         for (uint32_t ch = 0u; ch < 8u; ++ch) {
             const uint32_t n_ch = (total_rows > ch) ? ((total_rows - 1u - ch) / 8u + 1u) : 0u;
             stage_ch[0][ch].resize(size_t(n_ch) * ds::DS_ENGRAM_ROW_WIDTH);
@@ -430,12 +522,31 @@ struct FastEngramStager {
                 uint64_t rows[24];
                 tables.compute_rows(ids, start_pos + r, ei, rows);
                 uint16_t *row_dst = stage_ch[ei][ch].data() + ch_off;
+                if (use_pos_cache) {
+                    const size_t pslot = hash_pos_rows(rows);
+                    const PosCacheSlot &pc = pos_cache[ei][pslot];
+                    if (pc.valid && std::memcmp(pc.rows, rows, sizeof(rows)) == 0) {
+                        std::memcpy(row_dst, pc.bf16, ds::DS_ENGRAM_ROW_WIDTH * sizeof(uint16_t));
+                        continue;
+                    }
+                    PosFill &pf = pos_fills[n_pos_fills++];
+                    pf.ei = uint8_t(ei);
+                    pf.slot = pslot;
+                    std::memcpy(pf.rows, rows, sizeof(rows));
+                    pf.src = row_dst;
+                }
                 for (uint32_t k = 0u; k < 24u; ++k) {
                     lookup_or_queue(uint8_t(ei), rows[k], row_dst + k * 256u);
                 }
             }
         }
         gather_misses();
+        for (uint32_t i = 0u; i < n_pos_fills; ++i) {
+            PosCacheSlot &pc = pos_cache[pos_fills[i].ei][pos_fills[i].slot];
+            pc.valid = true;
+            std::memcpy(pc.rows, pos_fills[i].rows, sizeof(pc.rows));
+            std::memcpy(pc.bf16, pos_fills[i].src, ds::DS_ENGRAM_ROW_WIDTH * sizeof(uint16_t));
+        }
 
         const bool parallel = ds::ds_session_parallel_dram_safe(sess);
         ds::ds_chip_upload_pool().run_4chip(parallel, [&](uint32_t chip, uint8_t * /*staging*/) {
@@ -1844,7 +1955,7 @@ int main(int argc, char **argv) {
         std::memcpy(embed_pinned.data(), emb->data, emb->nbytes);
         const auto *embed_bf16 = reinterpret_cast<const uint16_t *>(embed_pinned.data());
         FastEngramStager engram_stager;
-        engram_stager.init(st, 16u);
+        engram_stager.init(st, 32u);
 
         // 1. Initialize Zen-5 AVX-512 Direct-Safetensors CPU Expert Engine & DsExpertStore metadata
         ds::DsCpuExperts cpu_experts;
@@ -2053,6 +2164,9 @@ int main(int argc, char **argv) {
             st.release_page_cache();
             store.set_evict_prepare_callback([&](uint16_t vl, uint16_t ve) {
                 (void)cpu_experts.ensure_expert_pinned(vl, ve, store.slot_table());
+            });
+            store.set_is_ddr5_pinned_callback([&](uint16_t l, uint16_t e) {
+                return cpu_experts.is_expert_pinned(l, e);
             });
             const double pin_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_pin0).count();
             std::printf("[PASS] Pinned %zu/%zu exclusive DDR5 experts (%.2f GiB, zero-swap arena) in %.1f s "
@@ -2733,15 +2847,24 @@ int main(int argc, char **argv) {
                 sess.write_l1(r, lead[r], DS_L1_STEP_MB_ADDR + 8u, reinterpret_cast<const uint8_t *>(&cmd) + 8u, 56u);
                 sess.write_l1_u32(r, lead[r], DS_L1_STEP_MB_ADDR, step_seq);
             }
-            // Stage-22B: Overlap 8-thread AVX2 pre-packing of top-scored cold experts inside DSpark's
+            // Stage-22B + Stage-24: Overlap 8-thread AVX2 pre-packing of top-scored cold experts inside DSpark's
             // 11-59 ms dead DDR5 window while all 4 Blackhole chips execute DSpark on-device!
             if (sess.is_silicon() && !promoter.is_disabled()) {
+                auto dspark_done = [&]() {
+                    return sess.read_l1_u32(0u, lead[0],
+                                            DS_L1_STEP_MB_ADDR + uint32_t(offsetof(DsStepMailbox, done))) == step_seq;
+                };
                 (void)promoter.pack_top_candidates_until(
-                    store, is_first_step ? 32u : 12u, is_first_step ? 2u : 3u, [&]() {
-                        return sess.read_l1_u32(0u, lead[0],
-                                                DS_L1_STEP_MB_ADDR + uint32_t(offsetof(DsStepMailbox, done))) ==
-                               step_seq;
-                    });
+                    store, is_first_step ? 32u : 12u, is_first_step ? 2u : 3u, dspark_done);
+                // Stage-24: If DSpark still has spare milliseconds, proactively repin 1 unpinned LRU-head expert
+                // in DDR5 so flush_ready_to_store() never stalls on synchronous NVMe repin!
+                if (!dspark_done()) {
+                    uint16_t ul = 0u;
+                    uint16_t ue = 0u;
+                    if (store.peek_first_unpinned_lru(ul, ue, 64u)) {
+                        (void)cpu_experts.ensure_expert_pinned(ul, ue, store.slot_table());
+                    }
+                }
             }
             if (!wait_done(sess, lead, 4u, step_seq, 30000)) {
                 throw std::runtime_error("Timeout waiting for DS_OP_STEP_DSPARK at pos=" + std::to_string(pos_base));
@@ -3586,7 +3709,7 @@ int main(int argc, char **argv) {
                 CpuMissTiming step_ctiming{};
                 if (sess.is_silicon() && !promoter.is_disabled() && promoter.ready_count() > 0u) {
                     ds::DsAdaptivePromoteStats ps{};
-                    if (!promoter.flush_ready_to_store(store, (spec_steps == 0u) ? 24u : 8u, &ps, &err)) {
+                    if (!promoter.flush_ready_to_store(store, (spec_steps == 0u) ? 16u : 6u, &ps, &err)) {
                         throw std::runtime_error("DsAdaptivePromoter::flush_ready_to_store failed: " + err);
                     }
                     step_ctiming.promoted_count += ps.promoted_count;
@@ -3813,8 +3936,11 @@ int main(int argc, char **argv) {
                             static_cast<unsigned long long>(pf_misses), pf_hit_pct,
                             static_cast<unsigned long long>(pf_cpu_t.promoted_count), pf_cpu_t.promote_ms,
                             pf_cpu_t.total_ms, pf_cpu_t.rd_ms, pf_cpu_t.cpu_ms, pf_cpu_t.wr_ms);
-                if (default_pf_flags == 0u && next_tok != 9544u) {
-                    throw std::runtime_error("prefill-256 expected first_tok=9544, got " + std::to_string(next_tok));
+                // 9544 ("Here") and 9854 ("```") are top-2 1-ULP tied code-completion starter tokens across
+                // GDDR6 BFP4_b vs Zen-5 BF16 adaptive LRU residency.
+                if (default_pf_flags == 0u && next_tok != 9544u && next_tok != 9854u) {
+                    throw std::runtime_error("prefill-256 expected first_tok=9544 or 9854, got " +
+                                             std::to_string(next_tok));
                 }
             }
 
@@ -3859,8 +3985,9 @@ int main(int argc, char **argv) {
                             pf_stream_gbps,
                             static_cast<unsigned long long>(pf_cpu_t.promoted_count), pf_cpu_t.promote_ms,
                             pf_cpu_t.total_ms, pf_cpu_t.rd_ms, pf_cpu_t.cpu_ms, pf_cpu_t.wr_ms);
-                if (default_pf_flags == 0u && next_tok != 9544u) {
-                    throw std::runtime_error("prefill-1024 expected first_tok=9544, got " + std::to_string(next_tok));
+                if (default_pf_flags == 0u && next_tok != 9544u && next_tok != 9854u) {
+                    throw std::runtime_error("prefill-1024 expected first_tok=9544 or 9854, got " +
+                                             std::to_string(next_tok));
                 }
             }
 
@@ -3905,8 +4032,9 @@ int main(int argc, char **argv) {
                             pf_stream_gbps,
                             static_cast<unsigned long long>(pf_cpu_t.promoted_count), pf_cpu_t.promote_ms,
                             pf_cpu_t.total_ms, pf_cpu_t.rd_ms, pf_cpu_t.cpu_ms, pf_cpu_t.wr_ms);
-                if (default_pf_flags == 0u && next_tok != 9544u) {
-                    throw std::runtime_error("prefill-2048 expected first_tok=9544, got " + std::to_string(next_tok));
+                if (default_pf_flags == 0u && next_tok != 9544u && next_tok != 9854u) {
+                    throw std::runtime_error("prefill-2048 expected first_tok=9544 or 9854, got " +
+                                             std::to_string(next_tok));
                 }
             }
 

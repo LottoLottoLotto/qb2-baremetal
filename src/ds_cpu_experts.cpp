@@ -13,9 +13,11 @@
 #include <condition_variable>
 #include <cstdio>
 #include <cstring>
+#include <fcntl.h>
 #include <mutex>
 #include <sys/mman.h>
 #include <thread>
+#include <unistd.h>
 #include <vector>
 
 namespace ds {
@@ -694,8 +696,30 @@ struct DsCpuExperts::Impl {
         }
     }
 
+    struct OrigFileLoc {
+        int fd[6]{-1, -1, -1, -1, -1, -1};
+        uint64_t off[6]{};
+    };
+
+    static bool pread_full(int fd, uint64_t off, uint8_t *dst, size_t nbytes) noexcept {
+        if (fd < 0) return false;
+        size_t done = 0u;
+        while (done < nbytes) {
+            const ssize_t r = ::pread(fd, dst + done, nbytes - done, static_cast<off_t>(off + done));
+            if (r > 0) {
+                done += static_cast<size_t>(r);
+            } else if (r < 0 && errno == EINTR) {
+                continue;
+            } else {
+                return false;
+            }
+        }
+        return true;
+    }
+
     ExpertPtrs experts[DS_NUM_LAYERS][DS_NUM_ROUTED_EXPERTS]{};
     ExpertPtrs orig_experts[DS_NUM_LAYERS][DS_NUM_ROUTED_EXPERTS]{};
+    OrigFileLoc orig_locs[DS_NUM_LAYERS][DS_NUM_ROUTED_EXPERTS]{};
     int32_t arena_slot_of[DS_NUM_LAYERS][DS_NUM_ROUTED_EXPERTS];
     std::vector<std::pair<uint16_t, uint16_t>> arena_slot_owner;
     size_t recycle_cursor = 0u;
@@ -943,19 +967,22 @@ bool DsCpuExperts::init(const DsSafetensors &sf, uint32_t num_threads, std::stri
     char name[96];
     for (uint32_t l = 0u; l < DS_NUM_LAYERS; ++l) {
         for (uint32_t e = 0u; e < DS_NUM_ROUTED_EXPERTS; ++e) {
-            auto find_req = [&](const char *suffix, size_t expected_bytes) -> const uint8_t * {
+            Impl::OrigFileLoc &loc = impl_->orig_locs[l][e];
+            auto find_req = [&](const char *suffix, size_t expected_bytes, int slot_idx) -> const uint8_t * {
                 std::snprintf(name, sizeof(name), "layers.%u.ffn.experts.%u.%s", l, e, suffix);
                 const DsTensorView *tv = sf.find(name);
                 if (!tv || tv->nbytes != expected_bytes) return nullptr;
+                loc.fd[slot_idx] = sf.shard_fd(tv->shard_index);
+                loc.off[slot_idx] = tv->file_offset;
                 return tv->data;
             };
             ExpertPtrs &ep = impl_->experts[l][e];
-            ep.w1_nib = find_req("w1.weight", DS_EXPERT_WEIGHT_BYTES);
-            ep.w1_sc = find_req("w1.scale", DS_EXPERT_SCALE_BYTES);
-            ep.w3_nib = find_req("w3.weight", DS_EXPERT_WEIGHT_BYTES);
-            ep.w3_sc = find_req("w3.scale", DS_EXPERT_SCALE_BYTES);
-            ep.w2_nib = find_req("w2.weight", DS_EXPERT_WEIGHT_BYTES);
-            ep.w2_sc = find_req("w2.scale", DS_EXPERT_SCALE_BYTES);
+            ep.w1_nib = find_req("w1.weight", DS_EXPERT_WEIGHT_BYTES, 0);
+            ep.w1_sc = find_req("w1.scale", DS_EXPERT_SCALE_BYTES, 1);
+            ep.w3_nib = find_req("w3.weight", DS_EXPERT_WEIGHT_BYTES, 2);
+            ep.w3_sc = find_req("w3.scale", DS_EXPERT_SCALE_BYTES, 3);
+            ep.w2_nib = find_req("w2.weight", DS_EXPERT_WEIGHT_BYTES, 4);
+            ep.w2_sc = find_req("w2.scale", DS_EXPERT_SCALE_BYTES, 5);
             if (!ep.w1_nib || !ep.w1_sc || !ep.w3_nib || !ep.w3_sc || !ep.w2_nib || !ep.w2_sc) {
                 if (err) {
                     *err = "DsCpuExperts::init: missing or invalid MXFP4 tensor for expert (" +
@@ -1030,6 +1057,7 @@ bool DsCpuExperts::pin_cold_experts_in_ram(const std::vector<std::pair<uint16_t,
             if (idx >= targets.size()) break;
             const auto [l, e] = targets[idx];
             const ExpertPtrs &src = impl_->orig_experts[l][e];
+            const Impl::OrigFileLoc &loc = impl_->orig_locs[l][e];
             ExpertPtrs &ep = impl_->experts[l][e];
             uint8_t *base = arena + idx * Impl::kExpertStride;
 
@@ -1040,12 +1068,29 @@ bool DsCpuExperts::pin_cold_experts_in_ram(const std::vector<std::pair<uint16_t,
             uint8_t *d_w2_nib = base + Impl::kOffW2Nib;
             uint8_t *d_w2_sc = base + Impl::kOffW2Sc;
 
-            std::memcpy(d_w1_nib, src.w1_nib, DS_EXPERT_WEIGHT_BYTES);
-            std::memcpy(d_w1_sc, src.w1_sc, DS_EXPERT_SCALE_BYTES);
-            std::memcpy(d_w3_nib, src.w3_nib, DS_EXPERT_WEIGHT_BYTES);
-            std::memcpy(d_w3_sc, src.w3_sc, DS_EXPERT_SCALE_BYTES);
-            std::memcpy(d_w2_nib, src.w2_nib, DS_EXPERT_WEIGHT_BYTES);
-            std::memcpy(d_w2_sc, src.w2_sc, DS_EXPERT_SCALE_BYTES);
+            // Stage-24B: Stream directly via ::pread (zero PTEs mapped!) + immediate POSIX_FADV_DONTNEED
+            // so Linux actually evicts the file page cache (<256 MiB transient cache, ZERO swap-outs!).
+            auto read_weight = [&](int w_idx, const uint8_t *w_fb, uint8_t *w_dst) {
+                if (Impl::pread_full(loc.fd[w_idx], loc.off[w_idx], w_dst, DS_EXPERT_WEIGHT_BYTES)) {
+                    (void)::posix_fadvise(loc.fd[w_idx], static_cast<off_t>(loc.off[w_idx]),
+                                          static_cast<off_t>(DS_EXPERT_WEIGHT_BYTES), POSIX_FADV_DONTNEED);
+                } else {
+                    std::memcpy(w_dst, w_fb, DS_EXPERT_WEIGHT_BYTES);
+                    Impl::drop_interior_4k(w_fb, DS_EXPERT_WEIGHT_BYTES);
+                }
+            };
+            auto read_scale = [&](int s_idx, const uint8_t *s_fb, uint8_t *s_dst) {
+                if (!Impl::pread_full(loc.fd[s_idx], loc.off[s_idx], s_dst, DS_EXPERT_SCALE_BYTES)) {
+                    std::memcpy(s_dst, s_fb, DS_EXPERT_SCALE_BYTES);
+                }
+            };
+
+            read_weight(0, src.w1_nib, d_w1_nib);
+            read_scale(1, src.w1_sc, d_w1_sc);
+            read_weight(2, src.w3_nib, d_w3_nib);
+            read_scale(3, src.w3_sc, d_w3_sc);
+            read_weight(4, src.w2_nib, d_w2_nib);
+            read_scale(5, src.w2_sc, d_w2_sc);
 
             ep.w1_nib = d_w1_nib;
             ep.w1_sc = d_w1_sc;
@@ -1055,12 +1100,6 @@ bool DsCpuExperts::pin_cold_experts_in_ram(const std::vector<std::pair<uint16_t,
             ep.w2_sc = d_w2_sc;
             impl_->arena_slot_of[l][e] = static_cast<int32_t>(idx);
             impl_->arena_slot_owner[idx] = {l, e};
-
-            // Stage-20B: Immediately drop interior 4 KiB pages of source safetensors weight tensors
-            // so mmap file page cache never exceeds ~256 MiB during parallel copy (zero swap-outs!).
-            Impl::drop_interior_4k(src.w1_nib, DS_EXPERT_WEIGHT_BYTES);
-            Impl::drop_interior_4k(src.w3_nib, DS_EXPERT_WEIGHT_BYTES);
-            Impl::drop_interior_4k(src.w2_nib, DS_EXPERT_WEIGHT_BYTES);
         }
     };
 
@@ -1148,6 +1187,7 @@ bool DsCpuExperts::ensure_expert_pinned(uint16_t layer, uint16_t expert_id,
             impl_->arena_slot_of[ol][oe] = -1;
 
             const ExpertPtrs &src = impl_->orig_experts[layer][expert_id];
+            const Impl::OrigFileLoc &loc = impl_->orig_locs[layer][expert_id];
             ExpertPtrs &dst = impl_->experts[layer][expert_id];
             uint8_t *base = impl_->pinned_arena + s * Impl::kExpertStride;
 
@@ -1158,12 +1198,27 @@ bool DsCpuExperts::ensure_expert_pinned(uint16_t layer, uint16_t expert_id,
             uint8_t *d_w2_nib = base + Impl::kOffW2Nib;
             uint8_t *d_w2_sc = base + Impl::kOffW2Sc;
 
-            std::memcpy(d_w1_nib, src.w1_nib, DS_EXPERT_WEIGHT_BYTES);
-            std::memcpy(d_w1_sc, src.w1_sc, DS_EXPERT_SCALE_BYTES);
-            std::memcpy(d_w3_nib, src.w3_nib, DS_EXPERT_WEIGHT_BYTES);
-            std::memcpy(d_w3_sc, src.w3_sc, DS_EXPERT_SCALE_BYTES);
-            std::memcpy(d_w2_nib, src.w2_nib, DS_EXPERT_WEIGHT_BYTES);
-            std::memcpy(d_w2_sc, src.w2_sc, DS_EXPERT_SCALE_BYTES);
+            // Stage-24: 3-way parallel ::pread directly from safetensors shard fds (zero mmap_lock stalls!)
+            // with automatic mmap fallback and immediate POSIX_FADV_DONTNEED page-cache drop.
+            auto read_pair = [&](int w_idx, int s_idx, const uint8_t *w_fb, const uint8_t *s_fb,
+                                 uint8_t *w_dst, uint8_t *s_dst) {
+                if (Impl::pread_full(loc.fd[w_idx], loc.off[w_idx], w_dst, DS_EXPERT_WEIGHT_BYTES)) {
+                    (void)::posix_fadvise(loc.fd[w_idx], static_cast<off_t>(loc.off[w_idx]),
+                                          static_cast<off_t>(DS_EXPERT_WEIGHT_BYTES), POSIX_FADV_DONTNEED);
+                } else {
+                    std::memcpy(w_dst, w_fb, DS_EXPERT_WEIGHT_BYTES);
+                    Impl::drop_interior_4k(w_fb, DS_EXPERT_WEIGHT_BYTES);
+                }
+                if (!Impl::pread_full(loc.fd[s_idx], loc.off[s_idx], s_dst, DS_EXPERT_SCALE_BYTES)) {
+                    std::memcpy(s_dst, s_fb, DS_EXPERT_SCALE_BYTES);
+                }
+            };
+
+            std::thread t_w1([&]() { read_pair(0, 1, src.w1_nib, src.w1_sc, d_w1_nib, d_w1_sc); });
+            std::thread t_w3([&]() { read_pair(2, 3, src.w3_nib, src.w3_sc, d_w3_nib, d_w3_sc); });
+            read_pair(4, 5, src.w2_nib, src.w2_sc, d_w2_nib, d_w2_sc);
+            t_w1.join();
+            t_w3.join();
 
             dst.w1_nib = d_w1_nib;
             dst.w1_sc = d_w1_sc;
@@ -1175,10 +1230,6 @@ bool DsCpuExperts::ensure_expert_pinned(uint16_t layer, uint16_t expert_id,
             impl_->arena_slot_of[layer][expert_id] = static_cast<int32_t>(s);
             impl_->arena_slot_owner[s] = {layer, expert_id};
             ++impl_->dynamic_repin_count;
-
-            Impl::drop_interior_4k(src.w1_nib, DS_EXPERT_WEIGHT_BYTES);
-            Impl::drop_interior_4k(src.w3_nib, DS_EXPERT_WEIGHT_BYTES);
-            Impl::drop_interior_4k(src.w2_nib, DS_EXPERT_WEIGHT_BYTES);
             return true;
         }
     }
