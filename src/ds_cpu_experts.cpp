@@ -32,8 +32,10 @@ constexpr uint32_t kMaxRows = DS_CPU_MAX_ROWS;     // 2048
 constexpr uint32_t kMaxTasks = DS_NUM_ROUTED_EXPERTS; // 384
 constexpr uint32_t kP1Chunk = 64u;                 // 2304 / 64 = 36 chunks/expert
 constexpr uint32_t kP1ChunksPerExpert = kInner / kP1Chunk;
-constexpr uint32_t kP2Chunk = 128u;                // 5120 / 128 = 40 chunks (147 KiB contiguous w2 burst)
+constexpr uint32_t kP2Chunk = 80u;                 // 5120 / 80 = 64 chunks (clean multiple of 8C/16T Zen-5 & 16 AVX-512 lanes)
 constexpr uint32_t kP2Chunks = kWidth / kP2Chunk;
+static_assert(kWidth % kP2Chunk == 0u && kP2Chunk >= kP1Chunk && (kP2Chunk % 16u) == 0u,
+              "kP2Chunk must divide kWidth, be >= kP1Chunk, and be a multiple of 16");
 
 // Raw safetensors OCP MXFP4 E2M1 + E8M0 (bias 127) -> BF16 lookup table.
 // Twice repeated (32 entries) so _mm512_permutexvar_epi16 can look up 32 4-bit codes in 1 instruction.

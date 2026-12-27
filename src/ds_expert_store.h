@@ -341,6 +341,12 @@ class DsExpertStore {
     bool allocate_slot_for_device_pull(uint16_t layer, uint16_t expert, uint32_t &slot_dram_addr_out,
                                        bool *already_resident_out = nullptr, std::string *err = nullptr);
 
+    // Stage-19A: Permanently reserves the top `count` dynamic (non-fixed) slots [card_slots_ - count .. card_slots_ - 1]
+    // as a dedicated scratch ring for ColdExpertStreamer, detaching them from card_lru_, card_free_, slot_of_, and
+    // ds_slot_table_ so the remaining resident LRU pool stays 100% warm and un-thrashed.
+    // Returns the base slot index (`card_slots_ - count`), or `UINT32_MAX` on failure.
+    uint32_t reserve_stream_scratch_slots(uint32_t count) noexcept;
+
     // Moves a non-fixed resident expert to the MRU end of the card LRU list (no-op if fixed or absent).
     void touch_lru(uint16_t layer, uint16_t expert) noexcept;
 

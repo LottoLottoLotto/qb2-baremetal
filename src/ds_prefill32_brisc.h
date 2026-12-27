@@ -4066,6 +4066,7 @@ static inline void pf32_pack_w2_active_dual(float *dst, const float *out_ring, u
     //   2. 18-core parallel h_norm read + local tile + staggered L1 all-gather (eliminates 17-to-1 unicast storm!).
     //   3. 8-channel striped DS_PF256_AUX_OFF writes (idx = u*18 + ot -> ch = idx & 7).
     const uint32_t p1_tasks = batch_n * DS_MOE_HIDDEN_TILES_CHIP;
+    bool use_l1_aux = false;
     if (nc >= p1_tasks) {
         uint32_t max_na_batch = 0u;
         for (uint32_t u = 0u; u < batch_n; ++u) {
@@ -4073,6 +4074,9 @@ static inline void pf32_pack_w2_active_dual(float *dst, const float *out_ring, u
                 max_na_batch = uint32_t(bp.n_act[u]);
             }
         }
+        // Stage-19A: When max_na_batch <= 256, kPf256L1HStg (16 KiB) holds the complete SwiGLU output for
+        // core (u, ot) -> skip DS_PF256_AUX_OFF DRAM write and read directly from peer L1 in Phase 1.5!
+        use_l1_aux = (max_na_batch <= 256u);
         const uint32_t u = (rank < p1_tasks) ? (rank / DS_MOE_HIDDEN_TILES_CHIP) : 0u;
         const uint32_t ot = (rank < p1_tasks) ? (rank - u * DS_MOE_HIDDEN_TILES_CHIP) : 0u;
         const uint32_t slot_addr = (rank < p1_tasks) ? bp.slot_addrs[u] : 0u;
@@ -4111,10 +4115,7 @@ static inline void pf32_pack_w2_active_dual(float *dst, const float *out_ring, u
                                                   rg * 128u);
                 }
                 FENCE();
-                if (na > 0u) {
-                    noc1_write_sync(c.dram_noc1[pf256_aux_ch(u, ot)], pf256_aux_off(scr, u, ot, 0u), kPf256L1HStg,
-                                    na * 64u, vc);
-                }
+                // Stage-19A: max_na_batch <= 16 <= 256 -> keep h_stg in kPf256L1HStg (no DRAM AUX write!)
             }
             sync_chip();
         } else {
@@ -4165,8 +4166,10 @@ static inline void pf32_pack_w2_active_dual(float *dst, const float *out_ring, u
                         memset((void *)h_stg, 0, blk_na * 64u);
                     }
                     FENCE();
-                    noc1_write_sync(c.dram_noc1[pf256_aux_ch(u, ot)], pf256_aux_off(scr, u, ot, blk0), kPf256L1HStg,
-                                    blk_na * 64u, vc);
+                    if (!use_l1_aux) {
+                        noc1_write_sync(c.dram_noc1[pf256_aux_ch(u, ot)], pf256_aux_off(scr, u, ot, blk0),
+                                        kPf256L1HStg, blk_na * 64u, vc);
+                    }
                 }
             }
             sync_chip();
@@ -4268,18 +4271,38 @@ static inline void pf32_pack_w2_active_dual(float *dst, const float *out_ring, u
         const uint32_t na = uint32_t(bp.n_act[u]);
         if (na == 1u) {
             if (g_start == 0u) {
-                uint32_t rd_i = PHYS_RD32(kNoc0RdResp);
-                for (uint32_t tile = 0u; tile < DS_MOE_HIDDEN_TILES_CHIP; ++tile) {
-                    noc0_read_chunked(c.dram_noc0[pf256_aux_ch(u, tile)], pf256_aux_off(scr, u, tile, 0u),
-                                      kPf256L1ActWork + tile * 64u, 64u, 0u, vc, rd_i);
-                }
-                while ((int32_t)(PHYS_RD32(kNoc0RdResp) - rd_i) < 0 || !noc_id_idle(kNoc0, 0u)) {
+                if (use_l1_aux) {
+                    const uint32_t u_base = u * DS_MOE_HIDDEN_TILES_CHIP;
+                    uint32_t rd0 = PHYS_RD32(kNoc0RdResp);
+                    uint32_t rd1 = PHYS_RD32(kNoc1RdResp);
+                    memcpy((void *)kPf256L1ActWork, (const void *)kPf256L1HStg, 64u);
+                    for (uint32_t tile = 1u; tile < DS_MOE_HIDDEN_TILES_CHIP; ++tile) {
+                        if ((tile & 1u) == 0u) {
+                            noc0_read_chunked(c.all_coords[u_base + tile], kPf256L1HStg,
+                                              kPf256L1ActWork + tile * 64u, 64u, 0u, vc, rd0);
+                        } else {
+                            noc1_read_chunked(c.all_coords[u_base + tile], kPf256L1HStg,
+                                              kPf256L1ActWork + tile * 64u, 64u, 0u, vc, rd1);
+                        }
+                    }
+                    while ((int32_t)(PHYS_RD32(kNoc0RdResp) - rd0) < 0 || !noc_id_idle(kNoc0, 0u) ||
+                           (int32_t)(PHYS_RD32(kNoc1RdResp) - rd1) < 0 || !noc_id_idle(kNoc1, 0u)) {
+                    }
+                } else {
+                    uint32_t rd_i = PHYS_RD32(kNoc0RdResp);
+                    for (uint32_t tile = 0u; tile < DS_MOE_HIDDEN_TILES_CHIP; ++tile) {
+                        noc0_read_chunked(c.dram_noc0[pf256_aux_ch(u, tile)], pf256_aux_off(scr, u, tile, 0u),
+                                          kPf256L1ActWork + tile * 64u, 64u, 0u, vc, rd_i);
+                    }
+                    while ((int32_t)(PHYS_RD32(kNoc0RdResp) - rd_i) < 0 || !noc_id_idle(kNoc0, 0u)) {
+                    }
                 }
                 FENCE();
                 noc0_write_sync(c.dram_noc0[pf256_hu_ch(u, 0u)], pf256_hu_off(scr, u, 0u), kPf256L1ActWork, 1152u);
             }
         } else if (na > 1u) {
-            // Stage-17B: Dual-NOC double-buffered h_u pack & tile (NOC0 AUX reads overlapped with NOC1 H_U writes!)
+            // Stage-17B + Stage-19A: Dual-NOC double-buffered h_u pack & tile (L1-to-L1 Dual-NOC reads when
+            // use_l1_aux, or NOC0 DRAM AUX reads when max_na_batch > 256, overlapped with NOC1 H_U writes!)
             const uint32_t rg_u = (na + 7u) >> 3;
             uint32_t wr1_i = PHYS_RD32(kNoc1WrAck);
             uint32_t slot_wr_tgt[2] = {0u, 0u};
@@ -4288,12 +4311,35 @@ static inline void pf32_pack_w2_active_dual(float *dst, const float *out_ring, u
             for (uint32_t g = g_start; g < rg_u; g += g_step) {
                 const uint32_t n0 = g << 3;
                 const uint32_t g_rows = ((na - n0) > 8u) ? 8u : (na - n0);
-                uint32_t rd_i = PHYS_RD32(kNoc0RdResp);
-                for (uint32_t tile = 0u; tile < DS_MOE_HIDDEN_TILES_CHIP; ++tile) {
-                    noc0_read_chunked(c.dram_noc0[pf256_aux_ch(u, tile)], pf256_aux_off(scr, u, tile, n0),
-                                      DS_L1_SCRATCH_ADDR + tile * 512u, g_rows * 64u, 0u, vc, rd_i);
-                }
-                while ((int32_t)(PHYS_RD32(kNoc0RdResp) - rd_i) < 0 || !noc_id_idle(kNoc0, 0u)) {
+                if (use_l1_aux) {
+                    const uint32_t u_base = u * DS_MOE_HIDDEN_TILES_CHIP;
+                    const uint32_t src_off = kPf256L1HStg + n0 * 64u;
+                    const uint32_t xfer_bytes = g_rows * 64u;
+                    uint32_t rd0 = PHYS_RD32(kNoc0RdResp);
+                    uint32_t rd1 = PHYS_RD32(kNoc1RdResp);
+                    for (uint32_t s = 0u; s < DS_MOE_HIDDEN_TILES_CHIP; ++s) {
+                        uint32_t tile = g_start + s;
+                        if (tile >= DS_MOE_HIDDEN_TILES_CHIP) tile -= DS_MOE_HIDDEN_TILES_CHIP;
+                        const uint32_t dst_addr = DS_L1_SCRATCH_ADDR + tile * 512u;
+                        if (tile == g_start) {
+                            memcpy((void *)dst_addr, (const void *)src_off, xfer_bytes);
+                        } else if ((tile & 1u) == 0u) {
+                            noc0_read_chunked(c.all_coords[u_base + tile], src_off, dst_addr, xfer_bytes, 0u, vc, rd0);
+                        } else {
+                            noc1_read_chunked(c.all_coords[u_base + tile], src_off, dst_addr, xfer_bytes, 0u, vc, rd1);
+                        }
+                    }
+                    while ((int32_t)(PHYS_RD32(kNoc0RdResp) - rd0) < 0 || !noc_id_idle(kNoc0, 0u) ||
+                           (int32_t)(PHYS_RD32(kNoc1RdResp) - rd1) < 0 || !noc_id_idle(kNoc1, 0u)) {
+                    }
+                } else {
+                    uint32_t rd_i = PHYS_RD32(kNoc0RdResp);
+                    for (uint32_t tile = 0u; tile < DS_MOE_HIDDEN_TILES_CHIP; ++tile) {
+                        noc0_read_chunked(c.dram_noc0[pf256_aux_ch(u, tile)], pf256_aux_off(scr, u, tile, n0),
+                                          DS_L1_SCRATCH_ADDR + tile * 512u, g_rows * 64u, 0u, vc, rd_i);
+                    }
+                    while ((int32_t)(PHYS_RD32(kNoc0RdResp) - rd_i) < 0 || !noc_id_idle(kNoc0, 0u)) {
+                    }
                 }
                 FENCE();
                 const uint32_t rm_base = DS_L1_SCRATCH_ADDR + 0x4000u;
@@ -4937,6 +4983,140 @@ static inline void pf32_pack_w2_active_dual(float *dst, const float *out_ring, u
 }
 
 // ============================================================================
+// ============================================================================
+// Stage-19A: O(total_rows * 6) 2-pass counting-sort CSR builder (compiled -O2!).
+// Replaces quadratic O(n_hit * total_rows * 6) Core-0 loop with bit-exact row ordering.
+// ============================================================================
+[[gnu::noinline, gnu::optimize("O2")]] static uint32_t
+pf256_build_csr_o2(const DsPf256RouterOut *rout, const DsPf256SlotsIn *sin, uint32_t n_uniq_layer,
+                   uint32_t total_rows, uint32_t &total_csr_len_out) {
+    auto *eid_to_hit = (uint16_t *)(DS_L1_SCRATCH_ADDR + 0x14000u);
+    auto *hit_u = (uint16_t *)(DS_L1_SCRATCH_ADDR + 0x14400u);
+    auto *hit_na = (uint16_t *)(DS_L1_SCRATCH_ADDR + 0x14800u);
+    auto *bucket_cnt = (uint16_t *)(DS_L1_SCRATCH_ADDR + 0x14C00u);
+    auto *sorted_h = (uint16_t *)(DS_L1_SCRATCH_ADDR + 0x16000u);
+    auto *write_pos = (uint16_t *)(DS_L1_SCRATCH_ADDR + 0x16400u);
+    auto *metas = (Pf256BatchMeta *)(DS_L1_SCRATCH_ADDR + 0x17000u);
+    auto *all_rows = (uint16_t *)(DS_L1_SCRATCH_ADDR + 0x1A000u);
+    auto *all_w = (float *)(DS_L1_SCRATCH_ADDR + 0x22000u);
+
+    memset((void *)eid_to_hit, 0xFF, DS_NUM_EXPERTS * sizeof(uint16_t));
+    uint32_t n_hit = 0u;
+    for (uint32_t u = 0u; u < n_uniq_layer; ++u) {
+        const bool missing = ((sin->missing_mask[u >> 5] & (1u << (u & 31u))) != 0u);
+        const uint32_t addr = missing ? 0u : sin->slot_addrs[u];
+        if (addr == 0u) continue;
+        const uint16_t eid = rout->unique_experts[u];
+        hit_u[n_hit] = uint16_t(u);
+        hit_na[n_hit] = 0u;
+        if (eid < DS_NUM_EXPERTS && eid_to_hit[eid] == 0xFFFFu) {
+            eid_to_hit[eid] = uint16_t(n_hit);
+        }
+        ++n_hit;
+    }
+    if (n_hit == 0u) {
+        total_csr_len_out = 0u;
+        return 0u;
+    }
+
+    // Pass 1: O(total_rows * 6) count active rows per hit expert
+    for (uint32_t r = 0u; r < total_rows; ++r) {
+        const uint16_t *picks = rout->router_picks[r];
+        const float *weights = rout->router_weights[r];
+        for (uint32_t k = 0u; k < DS_TOP_K; ++k) {
+            const uint16_t eid = picks[k];
+            if (eid >= DS_NUM_EXPERTS) continue;
+            const uint16_t h = eid_to_hit[eid];
+            if (h == 0xFFFFu || weights[k] == 0.0f) continue;
+            bool dup = false;
+            for (uint32_t pk = 0u; pk < k; ++pk) {
+                if (picks[pk] == eid && weights[pk] != 0.0f) {
+                    dup = true;
+                    break;
+                }
+            }
+            if (!dup) ++hit_na[h];
+        }
+    }
+
+    // Counting/bucket sort hit experts by hit_na descending (preserving ascending u tie-break)
+    memset((void *)bucket_cnt, 0, (total_rows + 1u) * sizeof(uint16_t));
+    for (uint32_t h = 0u; h < n_hit; ++h) {
+        ++bucket_cnt[hit_na[h]];
+    }
+    uint16_t pos_sum = 0u;
+    for (int32_t na = int32_t(total_rows); na >= 0; --na) {
+        const uint16_t c_na = bucket_cnt[na];
+        bucket_cnt[na] = pos_sum;
+        pos_sum = uint16_t(pos_sum + c_na);
+    }
+    for (uint32_t h = 0u; h < n_hit; ++h) {
+        sorted_h[bucket_cnt[hit_na[h]]++] = uint16_t(h);
+    }
+
+    // Pack into compact 64B Pf256BatchMeta + compute exact global write_pos[h] for each hit expert
+    Pf256BatchMeta cur_meta{};
+    uint32_t cur_bn = 0u;
+    uint32_t cur_act = 0u;
+    uint32_t b_idx = 0u;
+    uint32_t csr_cursor = 0u;
+    auto flush_meta = [&]() {
+        if (cur_bn == 0u) return;
+        cur_meta.batch_n = uint16_t(cur_bn);
+        cur_meta.batch_act = uint16_t(cur_act);
+        cur_meta.csr_base = csr_cursor;
+        metas[b_idx++] = cur_meta;
+        csr_cursor = (csr_cursor + cur_act + 31u) & ~31u;
+        cur_bn = 0u;
+        cur_act = 0u;
+    };
+    for (uint32_t si = 0u; si < n_hit; ++si) {
+        const uint32_t h = uint32_t(sorted_h[si]);
+        const uint32_t u = uint32_t(hit_u[h]);
+        const uint32_t na = uint32_t(hit_na[h]);
+        if (cur_bn > 0u && (cur_bn == 6u || (cur_act + na) > kPf256MaxBatchAct)) {
+            flush_meta();
+        }
+        if (cur_bn == 0u) {
+            memset((void *)&cur_meta, 0, sizeof(Pf256BatchMeta));
+        }
+        cur_meta.slot_addrs[cur_bn] = sin->slot_addrs[u];
+        cur_meta.csr_off[cur_bn] = uint16_t(cur_act);
+        cur_meta.n_act[cur_bn] = uint16_t(na);
+        write_pos[h] = uint16_t(csr_cursor + cur_act);
+        cur_act += na;
+        ++cur_bn;
+    }
+    flush_meta();
+
+    // Pass 2: O(total_rows * 6) scatter (r, w) directly into final padded CSR arrays in ascending row order!
+    for (uint32_t r = 0u; r < total_rows; ++r) {
+        const uint16_t *picks = rout->router_picks[r];
+        const float *weights = rout->router_weights[r];
+        for (uint32_t k = 0u; k < DS_TOP_K; ++k) {
+            const uint16_t eid = picks[k];
+            if (eid >= DS_NUM_EXPERTS) continue;
+            const uint16_t h = eid_to_hit[eid];
+            if (h == 0xFFFFu || weights[k] == 0.0f) continue;
+            bool dup = false;
+            for (uint32_t pk = 0u; pk < k; ++pk) {
+                if (picks[pk] == eid && weights[pk] != 0.0f) {
+                    dup = true;
+                    break;
+                }
+            }
+            if (!dup) {
+                const uint32_t pos = uint32_t(write_pos[h]++);
+                all_rows[pos] = uint16_t(r);
+                all_w[pos] = weights[k];
+            }
+        }
+    }
+
+    total_csr_len_out = csr_cursor;
+    return b_idx;
+}
+
 // Stage-18A: Build compact CSR batch plans for a DsPf256SlotsIn table and execute all MXFP4 batches
 // (Used for both Phase B2 hot resident experts and Phase B3 streamed cold experts!)
 // ============================================================================
@@ -4954,112 +5134,16 @@ pf256_build_and_run_mxfp4_slots(uint32_t slots_in_off, uint32_t n_uniq_layer, ui
         const auto *rout = (const DsPf256RouterOut *)DS_L1_SCRATCH_ADDR;
         const auto *sin = (const DsPf256SlotsIn *)(DS_L1_SCRATCH_ADDR + 0x13000u);
 
-        // Stage-12D: Counting/bucket sort hit experts by n_act descending in O(total_rows*6 + n_uniq + 2048),
-        // then pack into compact 64B Pf256BatchMeta + 64B-aligned flat CSR arrays (capped at <=2048 pairs/batch)!
-        auto *exp_cnt = (uint16_t *)(DS_L1_SCRATCH_ADDR + 0x14000u);
-        auto *hit_u = (uint16_t *)(DS_L1_SCRATCH_ADDR + 0x14400u);
-        auto *hit_na = (uint16_t *)(DS_L1_SCRATCH_ADDR + 0x14800u);
-        auto *bucket_cnt = (uint16_t *)(DS_L1_SCRATCH_ADDR + 0x14C00u);
-        auto *sorted_u = (uint16_t *)(DS_L1_SCRATCH_ADDR + 0x16000u);
-        auto *metas = (Pf256BatchMeta *)(DS_L1_SCRATCH_ADDR + 0x17000u);
-        auto *b_rows = (uint16_t *)(DS_L1_SCRATCH_ADDR + 0x1A000u);
-        auto *b_w = (float *)(DS_L1_SCRATCH_ADDR + 0x1B000u);
-
-        memset((void *)exp_cnt, 0, DS_NUM_EXPERTS * sizeof(uint16_t));
-        for (uint32_t r = 0u; r < total_rows; ++r) {
-            for (uint32_t k = 0u; k < DS_TOP_K; ++k) {
-                const uint16_t eid = rout->router_picks[r][k];
-                if (eid < DS_NUM_EXPERTS && rout->router_weights[r][k] != 0.0f) {
-                    bool dup = false;
-                    for (uint32_t pk = 0u; pk < k; ++pk) {
-                        if (rout->router_picks[r][pk] == eid && rout->router_weights[r][pk] != 0.0f) {
-                            dup = true;
-                            break;
-                        }
-                    }
-                    if (!dup) ++exp_cnt[eid];
-                }
-            }
-        }
-        memset((void *)bucket_cnt, 0, (DS_PF256_MAX_ROWS + 1u) * sizeof(uint16_t));
-        uint32_t n_hit = 0u;
-        for (uint32_t u = 0u; u < n_uniq_layer; ++u) {
-            const bool missing = ((sin->missing_mask[u >> 5] & (1u << (u & 31u))) != 0u);
-            const uint32_t addr = missing ? 0u : sin->slot_addrs[u];
-            if (addr == 0u) continue;
-            const uint16_t eid = rout->unique_experts[u];
-            const uint16_t na = (eid < DS_NUM_EXPERTS) ? exp_cnt[eid] : 0u;
-            hit_u[n_hit] = uint16_t(u);
-            hit_na[n_hit] = na;
-            ++bucket_cnt[na];
-            ++n_hit;
-        }
-        uint16_t pos_sum = 0u;
-        for (int32_t na = int32_t(DS_PF256_MAX_ROWS); na >= 0; --na) {
-            const uint16_t c_na = bucket_cnt[na];
-            bucket_cnt[na] = pos_sum;
-            pos_sum = uint16_t(pos_sum + c_na);
-        }
-        for (uint32_t i = 0u; i < n_hit; ++i) {
-            sorted_u[bucket_cnt[hit_na[i]]++] = hit_u[i];
-        }
-
-        Pf256BatchMeta cur_meta{};
-        uint32_t cur_bn = 0u;
-        uint32_t cur_act = 0u;
-        uint32_t b_idx = 0u;
-        uint32_t csr_cursor = 0u;
-        auto flush_batch = [&]() {
-            if (cur_bn == 0u) return;
-            cur_meta.batch_n = uint16_t(cur_bn);
-            cur_meta.batch_act = uint16_t(cur_act);
-            cur_meta.csr_base = csr_cursor;
-            metas[b_idx] = cur_meta;
-            const uint32_t r_bytes = (cur_act * 2u + 63u) & ~63u;
-            const uint32_t w_bytes = (cur_act * 4u + 63u) & ~63u;
-            if (r_bytes > 0u) {
-                FENCE();
-                noc0_write_sync(c.dram_noc0[0], scr + kPf256PlansRowsOff + csr_cursor * 2u,
-                                DS_L1_SCRATCH_ADDR + 0x1A000u, r_bytes);
-                noc0_write_sync(c.dram_noc0[0], scr + kPf256PlansWOff + csr_cursor * 4u,
-                                DS_L1_SCRATCH_ADDR + 0x1B000u, w_bytes);
-            }
-            csr_cursor = (csr_cursor + cur_act + 31u) & ~31u;
-            ++b_idx;
-            cur_bn = 0u;
-            cur_act = 0u;
-        };
-
-        for (uint32_t si = 0u; si < n_hit; ++si) {
-            const uint32_t u = uint32_t(sorted_u[si]);
-            const uint16_t eid = rout->unique_experts[u];
-            const uint32_t exp_na = (eid < DS_NUM_EXPERTS) ? uint32_t(exp_cnt[eid]) : 0u;
-            if (cur_bn > 0u && (cur_bn == 6u || (cur_act + exp_na) > kPf256MaxBatchAct)) {
-                flush_batch();
-            }
-            if (cur_bn == 0u) {
-                memset((void *)&cur_meta, 0, sizeof(Pf256BatchMeta));
-            }
-            cur_meta.slot_addrs[cur_bn] = sin->slot_addrs[u];
-            cur_meta.csr_off[cur_bn] = uint16_t(cur_act);
-            uint16_t na = 0u;
-            for (uint32_t r = 0u; r < total_rows; ++r) {
-                for (uint32_t k = 0u; k < DS_TOP_K; ++k) {
-                    if (rout->router_picks[r][k] == eid && rout->router_weights[r][k] != 0.0f) {
-                        b_rows[cur_act + na] = uint16_t(r);
-                        b_w[cur_act + na] = rout->router_weights[r][k];
-                        ++na;
-                        break;
-                    }
-                }
-            }
-            cur_meta.n_act[cur_bn] = na;
-            cur_act += uint32_t(na);
-            ++cur_bn;
-        }
-        flush_batch();
+        uint32_t total_csr_len = 0u;
+        const uint32_t b_idx = pf256_build_csr_o2(rout, sin, n_uniq_layer, total_rows, total_csr_len);
         if (b_idx > 0u) {
             FENCE();
+            if (total_csr_len > 0u) {
+                noc0_write_sync(c.dram_noc0[0], scr + kPf256PlansRowsOff, DS_L1_SCRATCH_ADDR + 0x1A000u,
+                                total_csr_len * 2u);
+                noc0_write_sync(c.dram_noc0[0], scr + kPf256PlansWOff, DS_L1_SCRATCH_ADDR + 0x22000u,
+                                total_csr_len * 4u);
+            }
             noc0_write_sync(c.dram_noc0[0], scr + kPf256PlansMetaOff, DS_L1_SCRATCH_ADDR + 0x17000u,
                             b_idx * sizeof(Pf256BatchMeta));
         }

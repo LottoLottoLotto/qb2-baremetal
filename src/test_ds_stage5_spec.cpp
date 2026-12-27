@@ -1835,6 +1835,17 @@ int main(int argc, char **argv) {
             }
         }
 
+        // Stage-19A: Reserve top DS_PF256_PCIE_MAX_STREAM (30) dynamic slots as a dedicated scratch ring
+        // for ColdExpertStreamer (PCIe pull) AFTER warm-load / cache finalize (preserving DsWeightCacheKey!),
+        // keeping all remaining fixed + dynamic LRU slots 100% warm and un-thrashed!
+        const uint32_t stream_scratch_base = store.reserve_stream_scratch_slots(DS_PF256_PCIE_MAX_STREAM);
+        if (stream_scratch_base == UINT32_MAX) {
+            throw std::runtime_error("DsExpertStore::reserve_stream_scratch_slots failed");
+        }
+        std::printf("[PASS] Reserved %u dedicated PCIe stream scratch slots [%u..%u] (%u fixed + %u dynamic LRU untouched)\n",
+                    DS_PF256_PCIE_MAX_STREAM, stream_scratch_base, plan.expert_pool_num_slots - 1u,
+                    store.fixed_count(), stream_scratch_base - store.fixed_count());
+
         // 5. Stage-5G/7C: Release 476 GB safetensors page cache & pin ALL non-fixed experts (cold + 512 LRU) in DDR5!
         st.release_page_cache();
         {
@@ -2312,9 +2323,11 @@ int main(int argc, char **argv) {
                 }
             }
 
-            // Stage-18A: Non-blocking single-pass AVX2 pack of ALL <=30 streamed experts into the 224 MiB HostDmaBuf
-            // while Blackhole executes Phase B2 (Hot mx) in parallel!
-            bool pack_layer_pcie_pull(uint16_t layer, const std::vector<MissItem> &items, ds::DsExpertStore &store_ref,
+            // Stage-18A + Stage-19A: Non-blocking single-pass AVX2 pack of ALL <=30 streamed experts into the 224 MiB
+            // HostDmaBuf while Blackhole executes Phase B2 (Hot mx) in parallel, targeting dedicated scratch slots
+            // [scratch_base_slot .. scratch_base_slot + items.size() - 1] without mutating ds_slot_table_ or card_lru_!
+            bool pack_layer_pcie_pull(uint16_t layer, const std::vector<MissItem> &items,
+                                      const ds::DsExpertStore &store_ref, uint32_t scratch_base_slot,
                                       const TtQb2Session::HostDmaBuf bufs[4], DsPf256SlotsIn &sin_stream,
                                       DsPf256StreamDesc &sdesc, double &pack_ms_out, std::string *err_out) {
                 pack_ms_out = 0.0;
@@ -2331,29 +2344,19 @@ int main(int argc, char **argv) {
 
                 const auto t0 = std::chrono::steady_clock::now();
 
-                // 1. Allocate/evict dynamic GDDR6 LRU slots for all streamed misses in this layer.
+                // 1. Assign dedicated scratch GDDR6 slots [scratch_base_slot .. scratch_base_slot + items.size() - 1]
+                //    (ZERO LRU eviction, ZERO ds_slot_table_ mutation!).
                 std::vector<PullTask> tasks;
                 tasks.reserve(items.size());
-                for (const auto &it : items) {
-                    uint32_t dram_addr = 0u;
-                    bool already_res = false;
-                    if (!store_ref.allocate_slot_for_device_pull(layer, it.expert_id, dram_addr, &already_res,
-                                                                 err_out)) {
-                        return false;
-                    }
+                for (uint32_t idx = 0u; idx < uint32_t(items.size()); ++idx) {
+                    const auto &it = items[idx];
+                    const uint32_t dram_addr =
+                        static_cast<uint32_t>(store_ref.slot_dram_address(scratch_base_slot + idx));
                     sin_stream.slot_addrs[it.u_idx] = dram_addr;
-                    if (!already_res) {
-                        const uint32_t idx = uint32_t(tasks.size());
-                        sdesc.slot_addrs[idx] = dram_addr;
-                        tasks.push_back(PullTask{it.u_idx, it.expert_id, dram_addr});
-                    }
+                    sdesc.slot_addrs[idx] = dram_addr;
+                    tasks.push_back(PullTask{it.u_idx, it.expert_id, dram_addr});
                 }
                 sdesc.count = uint32_t(tasks.size());
-                if (tasks.empty()) {
-                    pack_ms_out =
-                        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-                    return true;
-                }
 
                 // 2. Pack ALL tasks in ONE parallel pass across all 8 AVX2 threads into slots [0..tasks.size()-1]!
                 {
@@ -3057,7 +3060,8 @@ int main(int argc, char **argv) {
                     double pack_ms = 0.0;
                     prepacker.set_cpu_busy(true);
                     const bool pack_ok = cold_streamer.pack_layer_pcie_pull(
-                        uint16_t(l), stream_misses, store, pcie_pull_buf, sin_stream, sdesc, pack_ms, &err);
+                        uint16_t(l), stream_misses, store, stream_scratch_base, pcie_pull_buf, sin_stream, sdesc,
+                        pack_ms, &err);
                     prepacker.set_cpu_busy(false);
                     if (!pack_ok) {
                         throw std::runtime_error("Stage-18A ColdExpertStreamer::pack_layer_pcie_pull failed at layer=" +

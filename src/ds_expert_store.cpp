@@ -1838,6 +1838,30 @@ bool DsExpertStore::allocate_slot_for_device_pull(uint16_t layer, uint16_t exper
     return true;
 }
 
+uint32_t DsExpertStore::reserve_stream_scratch_slots(uint32_t count) noexcept {
+    if (count == 0u || count >= card_slots_) return UINT32_MAX;
+    const uint32_t base = card_slots_ - count;
+    for (uint32_t s = base; s < card_slots_; ++s) {
+        if (card_meta_[s].fixed || card_meta_[s].lease_count != 0u) {
+            return UINT32_MAX;
+        }
+    }
+    card_free_.erase(
+        std::remove_if(card_free_.begin(), card_free_.end(), [base](uint32_t s) { return s >= base; }),
+        card_free_.end());
+    for (uint32_t s = base; s < card_slots_; ++s) {
+        auto &m = card_meta_[s];
+        if (m.occupied) {
+            card_lru_remove(s);
+            slot_of_[m.key.layer][m.key.expert] = -1;
+            ds_slot_table_[m.key.layer][m.key.expert] = 0u;
+            m.occupied = false;
+            m.key = DsExpertKey{};
+        }
+    }
+    return base;
+}
+
 std::vector<DsCachedExpertSlot> DsExpertStore::export_resident_slots() const {
     std::vector<DsCachedExpertSlot> out;
     out.reserve(card_slots_);
