@@ -1640,6 +1640,61 @@ ds_status_t ds_engine_create(const ds_engine_config_t *cfg, ds_engine_t **out_en
             }
         }
 
+        // Stage-21B: Zero runtime KV rings + PF32/decode scratch across all chips x 8 channels (<30 ms)
+        // so stale GDDR6 bytes from previous workloads never leak into KV/scratch buffers.
+        {
+            constexpr uint32_t kZeroScratchChBytes =
+                10u * 1024u * 1024u; // 0x000000..0xA00000 (decode + half_ring + PF32)
+            constexpr uint32_t kZeroSwaChBytes = (DS_SWA_RING / ds::DS_DRAM_CHANNELS) * DS_HEAD_DIM * 2u; // 20,480 B
+            constexpr uint32_t kZeroFarChBytes = 512u * 1024u; // first 4,096 Far-KV slots across 8 ch
+            constexpr uint32_t kZeroHiddenChBytes =
+                (DS_SWA_RING / ds::DS_DRAM_CHANNELS) * 3u * DS_DIM * 2u; // 614,400 B
+            std::vector<uint8_t> zbuf(kZeroScratchChBytes, 0u);
+            auto zero_chip = [&](uint32_t chip) {
+                for (uint32_t ch = 0u; ch < ds::DS_DRAM_CHANNELS; ++ch) {
+                    eng->sess.write_dram(chip, ch, eng->plan.scratch_dram_addr, zbuf.data(), kZeroScratchChBytes);
+                    eng->sess.write_dram(chip, ch, eng->plan.embed_in_dram_addr, zbuf.data(), 32768u);
+                    if (eng->plan.dspark_hidden_ring_dram_addr != 0u) {
+                        eng->sess.write_dram(chip, ch, eng->plan.dspark_hidden_ring_dram_addr, zbuf.data(),
+                                             kZeroHiddenChBytes);
+                    }
+                    for (uint32_t l = 0u; l < DS_TOTAL_LAYERS; ++l) {
+                        if (eng->plan.layers[l].swa_ring_addr != 0u) {
+                            eng->sess.write_dram(chip, ch, eng->plan.layers[l].swa_ring_addr, zbuf.data(),
+                                                 kZeroSwaChBytes);
+                        }
+                        if (eng->plan.layers[l].far_kv_addr != 0u) {
+                            eng->sess.write_dram(chip, ch, eng->plan.layers[l].far_kv_addr, zbuf.data(),
+                                                 kZeroFarChBytes);
+                        }
+                    }
+                }
+                uint32_t fence_u32 = 0u;
+                eng->sess.read_dram(chip, 0u, eng->plan.scratch_dram_addr, &fence_u32, sizeof(fence_u32));
+            };
+            if (nchips == 4u) {
+                ds::ds_chip_upload_pool().run_4chip(ds::ds_session_parallel_dram_safe(eng->sess),
+                                                    [&](uint32_t chip, uint8_t *) { zero_chip(chip); });
+            } else {
+                for (uint32_t chip = 0u; chip < uint32_t(nchips); ++chip) {
+                    zero_chip(chip);
+                }
+            }
+        }
+
+        // Stage-21B: Unlock 512 least-frequently-used fixed slots into dynamic LRU AFTER warm-load /
+        // cache finalize (preserving DsWeightCacheKey!), matching Stage-20B adaptive LRU pool sizing.
+        if (card_slots == eng->plan.expert_pool_num_slots && hot_slots == default_hot &&
+            eng->store.fixed_count() > 512u) {
+            uint32_t unlock_tail_fixed = 512u;
+            if (const char *uenv = std::getenv("DS_UNLOCK_FIXED"); uenv != nullptr && *uenv != '\0') {
+                unlock_tail_fixed = static_cast<uint32_t>(std::strtoul(uenv, nullptr, 10));
+            }
+            if (unlock_tail_fixed > 0u && eng->store.fixed_count() > unlock_tail_fixed) {
+                (void)eng->store.unlock_tail_fixed_to_dynamic(unlock_tail_fixed);
+            }
+        }
+
         eng->st.release_page_cache();
 
         const auto ranked = ds::ds_rank_experts_by_use(expert_counts);
