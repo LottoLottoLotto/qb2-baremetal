@@ -244,6 +244,9 @@
 #define DS_WCMD_MX_SWIGLU_HALF      9u // Stage-18B: Dual-RISC (NCRISC) second half of pf32_mxfp4_swiglu_active_o2
 #define DS_WCMD_MX_TILE_HALF        10u // Stage-18B: Dual-RISC (NCRISC) second half of B8 K-tile packing
 #define DS_WCMD_MX_PACK_W2_HALF     11u // Stage-18B: Dual-RISC (NCRISC) second half of pf32_pack_w2_active[_add]_o2
+#define DS_WCMD_HC_PACK_SUB8        12u // Stage-19C: Dual-RISC (NCRISC) hc_pack_sub8_o2 parallel with BRISC hc_tile_x_part_o2
+#define DS_WCMD_HC_PRE_HALF         13u // Stage-19C: Dual-RISC (NCRISC) second half of pf256_run_hc_all hc_pre_row_o2
+#define DS_WCMD_HC_NORM_HALF        14u // Stage-19C: Dual-RISC (NCRISC) second half of pf256_run_hc_all RMSNorm
 
 // Layer flags in DsLayerDesc::flags
 #define DS_LAYER_FLAG_HAS_FAR_SRC   (1u << 0) // Source layer (2, 8, 14, 20)

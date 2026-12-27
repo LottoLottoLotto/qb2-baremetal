@@ -678,6 +678,119 @@ static inline void run_mxfp4_expand_ncrisc() {}
     FENCE();
 }
 
+// ============================================================================
+// Primitive 12-14 (NCRISC): Stage-19C Dual-RISC Prefill hc Scalar Helpers
+//   12 = DS_WCMD_HC_PACK_SUB8 (hc_pack_sub8_o2 in parallel with BRISC hc_tile_x_part_o2)
+//   13 = DS_WCMD_HC_PRE_HALF  (bit-exact 64+64 hc_pre_row_o2 + 80B packet pack for [mid, cm))
+//   14 = DS_WCMD_HC_NORM_HALF (bit-exact RMSNorm BF16 pack for [mid, cm))
+// ============================================================================
+[[gnu::noinline, gnu::optimize("O2,no-tree-loop-distribute-patterns")]] static void run_hc_pack_sub8_ncrisc() {
+    const volatile DsMxHalfDesc &d = mx_half_desc();
+    const uint32_t x_raw_addr = d.ptr0;
+    const uint32_t dst_sub_base = d.ptr1;
+    const uint32_t cm = d.arg0;
+    for (uint32_t b = 0u; b < cm; ++b) {
+        const auto *src = (const uint32_t *)(x_raw_addr + b * 2048u);
+        for (uint32_t sub = 0u; sub < 8u; ++sub) {
+            auto *dst = (uint32_t *)(dst_sub_base + sub * 8192u + b * 256u);
+            const uint32_t *s = src + sub * 64u;
+            for (uint32_t i = 0u; i < 64u; i += 4u) {
+                dst[i + 0u] = s[i + 0u];
+                dst[i + 1u] = s[i + 1u];
+                dst[i + 2u] = s[i + 2u];
+                dst[i + 3u] = s[i + 3u];
+            }
+        }
+    }
+    FENCE();
+}
+
+[[gnu::noinline, gnu::optimize("O2")]] static float hc_pre_row_nc_o2(const uint16_t *s0, const uint16_t *s1,
+                                                                     const uint16_t *s2, const uint16_t *s3,
+                                                                     float p0, float p1, float p2, float p3,
+                                                                     float *tmp_f32, uint32_t n,
+                                                                     float &sq_flat_out) {
+    const auto *w0 = (const uint32_t *)s0;
+    const auto *w1 = (const uint32_t *)s1;
+    const auto *w2 = (const uint32_t *)s2;
+    const auto *w3 = (const uint32_t *)s3;
+    constexpr uint32_t kHiMask = 0xFFFF0000u;
+    float sq = 0.0f;
+    float sq_flat = 0.0f;
+    for (uint32_t i = 0u; i < n; i += 2u) {
+        const uint32_t j = i >> 1;
+        const uint32_t q0 = w0[j], q1 = w1[j], q2 = w2[j], q3 = w3[j];
+        const float a0 = ds_math::u2f(q0 << 16), b0 = ds_math::u2f(q0 & kHiMask);
+        const float a1 = ds_math::u2f(q1 << 16), b1 = ds_math::u2f(q1 & kHiMask);
+        const float a2 = ds_math::u2f(q2 << 16), b2 = ds_math::u2f(q2 & kHiMask);
+        const float a3 = ds_math::u2f(q3 << 16), b3 = ds_math::u2f(q3 & kHiMask);
+        sq_flat += ((a0 * a0 + a1 * a1) + (a2 * a2 + a3 * a3)) + ((b0 * b0 + b1 * b1) + (b2 * b2 + b3 * b3));
+        const float va = p0 * a0 + p1 * a1 + p2 * a2 + p3 * a3;
+        const float vb = p0 * b0 + p1 * b1 + p2 * b2 + p3 * b3;
+        const float ra = ds_math::bf16_to_f32(ds_math::f32_to_bf16(va));
+        const float rb = ds_math::bf16_to_f32(ds_math::f32_to_bf16(vb));
+        tmp_f32[i + 0u] = ra;
+        tmp_f32[i + 1u] = rb;
+        sq += ra * ra + rb * rb;
+    }
+    sq_flat_out = sq_flat;
+    return sq;
+}
+
+[[gnu::noinline, gnu::optimize("O2,no-tree-loop-distribute-patterns")]] static void run_hc_pre_half_ncrisc() {
+    const volatile DsMxHalfDesc &d = mx_half_desc();
+    const uint32_t pre_streams_base = d.ptr0;
+    const auto *pre_in_f = (const float *)d.ptr1;
+    const uint32_t tmp_f32_base = d.ptr2;
+    const uint32_t send_base = d.ptr3;
+    const auto *mm_out_u = (const uint32_t *)d.arg0;
+    const uint32_t b_start = d.arg1;
+    const uint32_t b_end = d.arg2;
+    for (uint32_t b = b_start; b < b_end; ++b) {
+        const auto *s0 = (const uint16_t *)(pre_streams_base + 0u * 8192u + b * 256u);
+        const auto *s1 = (const uint16_t *)(pre_streams_base + 1u * 8192u + b * 256u);
+        const auto *s2 = (const uint16_t *)(pre_streams_base + 2u * 8192u + b * 256u);
+        const auto *s3 = (const uint16_t *)(pre_streams_base + 3u * 8192u + b * 256u);
+        auto *tmp_f32 = (float *)(tmp_f32_base + b * 512u);
+        float sq_flat_lo = 0.0f, sq_flat_hi = 0.0f;
+        const float p0 = pre_in_f[b * 4u + 0u], p1 = pre_in_f[b * 4u + 1u];
+        const float p2 = pre_in_f[b * 4u + 2u], p3 = pre_in_f[b * 4u + 3u];
+        const float hc_sq_lo = hc_pre_row_nc_o2(s0, s1, s2, s3, p0, p1, p2, p3, tmp_f32, 64u, sq_flat_lo);
+        const float hc_sq_hi =
+            hc_pre_row_nc_o2(s0 + 64u, s1 + 64u, s2 + 64u, s3 + 64u, p0, p1, p2, p3, tmp_f32 + 64u, 64u, sq_flat_hi);
+        auto *pkt = (uint32_t *)(send_base + b * 80u);
+        for (uint32_t j = 0u; j < 16u; ++j) {
+            pkt[j] = mm_out_u[b * 16u + j];
+        }
+        pkt[16] = ds_math::f2u(hc_sq_lo);
+        pkt[17] = ds_math::f2u(sq_flat_lo);
+        pkt[18] = ds_math::f2u(hc_sq_hi);
+        pkt[19] = ds_math::f2u(sq_flat_hi);
+    }
+    FENCE();
+}
+
+[[gnu::noinline, gnu::optimize("O2,no-tree-loop-distribute-patterns")]] static void run_hc_norm_half_ncrisc() {
+    const volatile DsMxHalfDesc &d = mx_half_desc();
+    const uint32_t tmp_f32_base = d.ptr0;
+    const auto *nw = (const float *)d.ptr1;
+    const auto *inv_ro = (const uint32_t *)d.ptr2;
+    const uint32_t out_stg_base = d.ptr3;
+    const uint32_t b_start = d.arg0;
+    const uint32_t b_end = d.arg1;
+    for (uint32_t b = b_start; b < b_end; ++b) {
+        const float inv_rms = ds_math::u2f(inv_ro[b]);
+        const auto *tmp_f32 = (const float *)(tmp_f32_base + b * 512u);
+        auto *out_32 = (uint32_t *)(out_stg_base + b * 256u);
+        for (uint32_t i = 0u; i < 128u; i += 2u) {
+            const uint32_t a = ds_math::f32_to_bf16(tmp_f32[i + 0u] * inv_rms * nw[i + 0u]);
+            const uint32_t c = ds_math::f32_to_bf16(tmp_f32[i + 1u] * inv_rms * nw[i + 1u]);
+            out_32[i >> 1] = a | (c << 16);
+        }
+    }
+    FENCE();
+}
+
 #elif DS_WORKER_RISC == DS_RISC_TRISC0
 
 // ============================================================================
@@ -1441,6 +1554,18 @@ extern "C" [[gnu::optimize("Os")]] void worker_5r_main() {
         } else if (m.cmd == DS_WCMD_MX_PACK_W2_HALF) {
 #if DS_WORKER_RISC == DS_RISC_NCRISC
             run_mx_pack_w2_half_ncrisc();
+#endif
+        } else if (m.cmd == DS_WCMD_HC_PACK_SUB8) {
+#if DS_WORKER_RISC == DS_RISC_NCRISC
+            run_hc_pack_sub8_ncrisc();
+#endif
+        } else if (m.cmd == DS_WCMD_HC_PRE_HALF) {
+#if DS_WORKER_RISC == DS_RISC_NCRISC
+            run_hc_pre_half_ncrisc();
+#endif
+        } else if (m.cmd == DS_WCMD_HC_NORM_HALF) {
+#if DS_WORKER_RISC == DS_RISC_NCRISC
+            run_hc_norm_half_ncrisc();
 #endif
         }
         FENCE();
