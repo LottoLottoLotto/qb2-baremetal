@@ -478,7 +478,9 @@ static float g_pf32_engram_gates[DS_PF32_MAX_ROWS][4];
     float sum_sq = 0.0f;
     for (uint32_t k = 0u; k < 40u; ++k) {
         sum_sq += ds_math::u2f(in_u32[k * 20u + 16u]);
+        sum_sq += ds_math::u2f(in_u32[k * 20u + 18u]);
         total_sq_flat += ds_math::u2f(in_u32[k * 20u + 17u]);
+        total_sq_flat += ds_math::u2f(in_u32[k * 20u + 19u]);
     }
     const float rsqrt_flat = ds_math::fast_rsqrt(total_sq_flat * (1.0f / 20480.0f) + 1.0e-20f);
 
@@ -1209,17 +1211,20 @@ static float g_pf32_engram_gates[DS_PF32_MAX_ROWS][4];
                 const auto *s2 = (const uint16_t *)(kPreStreamsBase + 2u * 8192u + b * 256u);
                 const auto *s3 = (const uint16_t *)(kPreStreamsBase + 3u * 8192u + b * 256u);
                 auto *tmp_f32 = (float *)(kTmpF32Base + b * 512u);
-                float sq_flat = 0.0f;
-                const float hc_sq = hc_pre_row_o2(s0, s1, s2, s3, pre_in_f[b * 4u + 0u], pre_in_f[b * 4u + 1u],
-                                                  pre_in_f[b * 4u + 2u], pre_in_f[b * 4u + 3u], tmp_f32, 128u, sq_flat);
+                float sq_flat_lo = 0.0f, sq_flat_hi = 0.0f;
+                const float p0 = pre_in_f[b * 4u + 0u], p1 = pre_in_f[b * 4u + 1u];
+                const float p2 = pre_in_f[b * 4u + 2u], p3 = pre_in_f[b * 4u + 3u];
+                const float hc_sq_lo = hc_pre_row_o2(s0, s1, s2, s3, p0, p1, p2, p3, tmp_f32, 64u, sq_flat_lo);
+                const float hc_sq_hi =
+                    hc_pre_row_o2(s0 + 64u, s1 + 64u, s2 + 64u, s3 + 64u, p0, p1, p2, p3, tmp_f32 + 64u, 64u, sq_flat_hi);
                 auto *pkt = (uint32_t *)(kRowPackSendAddr + b * 80u);
                 for (uint32_t j = 0u; j < 16u; ++j) {
                     pkt[j] = mm_out_u[b * 16u + j];
                 }
-                pkt[16] = ds_math::f2u(hc_sq);
-                pkt[17] = ds_math::f2u(sq_flat);
-                pkt[18] = 0u;
-                pkt[19] = 0u;
+                pkt[16] = ds_math::f2u(hc_sq_lo);
+                pkt[17] = ds_math::f2u(sq_flat_lo);
+                pkt[18] = ds_math::f2u(hc_sq_hi);
+                pkt[19] = ds_math::f2u(sq_flat_hi);
                 FENCE();
                 if (b == t) {
                     memcpy((void *)(kSinkInAddr + t * 80u), (const void *)pkt, 80u);
