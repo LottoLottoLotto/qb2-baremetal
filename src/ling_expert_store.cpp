@@ -323,8 +323,12 @@ uint32_t LingExpertStore::lookup_slot(uint32_t moe_idx, uint32_t expert_id) cons
 
 uint32_t LingExpertStore::resolve_and_fetch(TtQb2Session &sess, uint32_t moe_idx, const uint16_t *picks,
                                             uint32_t num_picks, uint32_t *out_slots) {
-    // First pass: mark all hits (touch LRU to prevent evicting any expert in the same top-K batch!)
-    uint32_t miss_indices[LING_FW_TOP_K];
+    constexpr uint32_t kMaxPicks = LING_MAX_BATCH * LING_FW_TOP_K; // 64
+    if (num_picks > kMaxPicks) {
+        throw std::runtime_error("LingExpertStore::resolve_and_fetch: num_picks exceeds 64");
+    }
+    // First pass: mark all hits (touch LRU to prevent evicting any expert in the same batch!)
+    uint32_t miss_indices[kMaxPicks];
     uint32_t n_miss = 0u;
     for (uint32_t k = 0u; k < num_picks; ++k) {
         const uint32_t geid = moe_idx * cfg_.experts_per_layer + uint32_t(picks[k]);
@@ -346,8 +350,8 @@ uint32_t LingExpertStore::resolve_and_fetch(TtQb2Session &sess, uint32_t moe_idx
 
     if (n_miss == 0u) return 0u;
     const auto t0 = std::chrono::steady_clock::now();
-    UploadJob jobs[LING_FW_TOP_K];
-    uint32_t evicted_geids[LING_FW_TOP_K];
+    UploadJob jobs[kMaxPicks];
+    uint32_t evicted_geids[kMaxPicks];
     for (uint32_t m = 0u; m < n_miss; ++m) {
         const uint32_t k = miss_indices[m];
         const uint32_t geid = moe_idx * cfg_.experts_per_layer + uint32_t(picks[k]);

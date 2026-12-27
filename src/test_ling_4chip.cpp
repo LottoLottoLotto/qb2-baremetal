@@ -232,7 +232,7 @@ std::vector<float> cpu_rmsnorm(const std::vector<float> &x, const std::vector<fl
 }
 
 double run_op_4chip(TtQb2Session &sess, const uint32_t lead[4], uint32_t &step_seq, uint32_t op, uint32_t layer_idx,
-                    uint32_t pos, uint32_t *cycles_out = nullptr) {
+                    uint32_t pos, uint32_t *cycles_out = nullptr, uint32_t flags = 0u) {
     ++step_seq;
     LingStepMailbox mb{};
     mb.go = step_seq;
@@ -240,6 +240,7 @@ double run_op_4chip(TtQb2Session &sess, const uint32_t lead[4], uint32_t &step_s
     mb.op = op;
     mb.layer_idx = layer_idx;
     mb.pos = pos;
+    mb.flags = flags;
     mb.ready_magic = LING_BOOT_READY_MAGIC;
     const auto t0 = std::chrono::steady_clock::now();
     for (size_t r = 0u; r < 4u; ++r) {
@@ -299,8 +300,8 @@ int main(int argc, char **argv) {
         dram_cur += align64(ch_bytes);
         return a;
     };
-    const uint32_t x_dram = alloc_dram(LING_FW_DIM * 2u);
-    const uint32_t scr_dram = alloc_dram(1u << 20);
+    const uint32_t x_dram = alloc_dram(LING_MAX_BATCH * LING_FW_DIM * 2u);
+    const uint32_t scr_dram = alloc_dram(2u << 20);
 
     uint32_t lead[4]{};
     std::vector<std::vector<uint32_t>> core_coords(4u);
@@ -438,6 +439,8 @@ int main(int argc, char **argv) {
         ld.kda_conv_w_addr = alloc_dram(3u * P * 4u * 4u);
         ld.kda_conv_st_addr = alloc_dram(3u * 3u * P * 2u);
         ld.kda_state_addr = alloc_dram(2u * 65536u);
+        ld.kda_state_rb_addr = alloc_dram(LING_MAX_RB_SLOTS * 2u * 65536u);
+        ld.kda_conv_rb_addr = alloc_dram(LING_MAX_RB_SLOTS * 3u * 3u * P * 2u);
         ld.shared_w1_addr = alloc_dram(((DH >> 4) + 7u) / 8u * D * 17u);
         ld.shared_w3_addr = alloc_dram(((DH >> 4) + 7u) / 8u * D * 17u);
         ld.shared_w2_addr = alloc_dram(((D >> 4) + 7u) / 8u * DH * 17u);
@@ -516,10 +519,13 @@ int main(int argc, char **argv) {
             return out;
         };
 
+        std::vector<uint16_t> l0_seq_out[4];
+        std::vector<uint16_t> l0_in_batch(4u * D);
         for (uint32_t tok = 0u; tok < 4u; ++tok) {
             const uint32_t tid = 100u + tok;
             std::vector<uint16_t> x_bf(D);
             pread_all(em_fd, uint64_t(tid) * D * 2u, x_bf.data(), D * 2u);
+            std::memcpy(l0_in_batch.data() + size_t(tok) * D, x_bf.data(), D * 2u);
             std::vector<float> x_f(D);
             for (uint32_t i = 0u; i < D; ++i) x_f[i] = bf2f(x_bf[i]);
             for (size_t r = 0u; r < 4u; ++r) sess.write_dram(r, 0u, x_dram, x_bf.data(), D * 2u);
@@ -538,6 +544,7 @@ int main(int argc, char **argv) {
                 if (dev_bf[r] != dev_bf[0]) all_chips_equal = false;
             }
             check(all_chips_equal, "Real Layer 0 4-chip ERISC1 outputs bit-exact across all 4 chips");
+            l0_seq_out[tok] = dev_bf[0];
             std::vector<float> dev_out(D);
             for (uint32_t i = 0u; i < D; ++i) dev_out[i] = bf2f(dev_bf[0][i]);
 
@@ -627,6 +634,50 @@ int main(int argc, char **argv) {
                         tok, tid, pcc, md, us_kda, cyc_kda, us_ffn, cyc_ffn, all_chips_equal ? 1 : 0);
             check(pcc >= 0.9995, "Real Layer 0 4-chip KDA+DenseFFN PCC >= 0.9995");
         }
+
+        // [TEST D1] Real Packed Layer 0 M=4 Batched KDA + Dense FFN + LING_OP_RESTORE_RB Bit-Exactness!
+        for (size_t r = 0u; r < 4u; ++r) {
+            sess.write_dram(r, 0u, ld.kda_conv_st_addr, z_cst.data(), z_cst.size());
+            for (uint32_t ch = 0u; ch < 8u; ++ch) sess.write_dram(r, ch, ld.kda_state_addr, z_st.data(), z_st.size());
+            sess.write_dram(r, 0u, x_dram, l0_in_batch.data(), l0_in_batch.size() * 2u);
+        }
+        uint32_t cyc_bkda = 0u, cyc_bffn = 0u;
+        const double us_bkda = run_op_4chip(sess, lead, step_seq, LING_OP_KDA_LAYER, 0u, 0u, &cyc_bkda,
+                                            4u | LING_MB_FLAG_SAVE_RB);
+        const double us_bffn = run_op_4chip(sess, lead, step_seq, LING_OP_DENSE_FFN, 0u, 0u, &cyc_bffn, 4u);
+        std::vector<uint16_t> bdev_bf[4];
+        for (size_t r = 0u; r < 4u; ++r) {
+            bdev_bf[r].resize(4u * D);
+            sess.read_dram(r, 0u, x_dram, bdev_bf[r].data(), 4u * D * 2u);
+        }
+        const bool beq4 = (bdev_bf[1] == bdev_bf[0] && bdev_bf[2] == bdev_bf[0] && bdev_bf[3] == bdev_bf[0]);
+        float bmax_diff = 0.0f;
+        for (uint32_t tok = 0u; tok < 4u; ++tok) {
+            for (uint32_t i = 0u; i < D; ++i) {
+                const float d = std::fabs(bf2f(bdev_bf[0][size_t(tok) * D + i]) - bf2f(l0_seq_out[tok][i]));
+                if (d > bmax_diff) bmax_diff = d;
+            }
+        }
+        // Verify on-device GDDR6 rollback slot 1 (after tok 1) -> M=1 tok 2 matches l0_seq_out[2] bit-for-bit!
+        uint32_t cyc_rb = 0u;
+        const double us_rb = run_op_4chip(sess, lead, step_seq, LING_OP_RESTORE_RB, 1u, 1u, &cyc_rb, 0u);
+        for (size_t r = 0u; r < 4u; ++r) {
+            sess.write_dram(r, 0u, x_dram, l0_in_batch.data() + 2u * D, D * 2u);
+        }
+        run_op_4chip(sess, lead, step_seq, LING_OP_KDA_LAYER, 0u, 2u);
+        run_op_4chip(sess, lead, step_seq, LING_OP_DENSE_FFN, 0u, 2u);
+        std::vector<uint16_t> rb_out(D);
+        sess.read_dram(0u, 0u, x_dram, rb_out.data(), D * 2u);
+        float rb_diff = 0.0f;
+        for (uint32_t i = 0u; i < D; ++i) {
+            const float d = std::fabs(bf2f(rb_out[i]) - bf2f(l0_seq_out[2][i]));
+            if (d > rb_diff) rb_diff = d;
+        }
+        std::printf("  [TEST D1 Real L0 M=4 Batch] max_diff_vs_M1=%.6f | KDA=%.1f us (%.1f us/tok) | DenseFFN=%.1f us (%.1f us/tok) | RB=%.1f us rb_diff=%.6f | 4chip_eq=%d\n",
+                    bmax_diff, us_bkda, us_bkda / 4.0, us_bffn, us_bffn / 4.0, us_rb, rb_diff, beq4 ? 1 : 0);
+        check(beq4, "Real Layer 0 M=4 Batch 4-chip bit-exact");
+        check(bmax_diff == 0.0f, "Real Layer 0 M=4 Batch bit-exact vs M=1 (max_diff == 0.0)");
+        check(rb_diff == 0.0f, "LING_OP_RESTORE_RB on-device GDDR6 rollback bit-exact (rb_diff == 0.0)");
         ::close(bb_fd);
         ::close(em_fd);
     }
@@ -1029,6 +1080,70 @@ int main(int argc, char **argv) {
         check(exact_picks == 8, "4-Chip BF16 Router 8/8 exact picks");
         check(pcc_hw_q >= 0.9995, "4-Chip MoE K-BFP4 hw_vs_kbfp4_ref >= 0.9995");
         check(pcc_hw_fp >= 0.980, "4-Chip MoE K-BFP4 hw_vs_fp32 >= 0.980");
+
+        // [TEST D2] 4-Chip M=8 Batched Deduplicated 512E Top-8 MoE vs 8 x M=1 (bit-exactness + speedup!)
+        std::vector<uint16_t> moe_in_m8(8u * D);
+        std::vector<uint16_t> moe_seq_out[8];
+        for (uint32_t m = 0u; m < 8u; ++m) {
+            float eps_scale = (m == 0u) ? 0.0f : 0.01f;
+            std::vector<uint16_t> xm(D);
+            for (int tries = 0; tries < 8; ++tries) {
+                std::vector<float> xf(D);
+                for (uint32_t i = 0u; i < D; ++i) {
+                    const float pert = (i < 64u) ? (eps_scale * float(int(m) - 3) * (((i + m) & 1u) ? 1.0f : -1.0f)) : 0.0f;
+                    xm[i] = f2bf(x_f[i] + pert);
+                    xf[i] = bf2f(xm[i]);
+                }
+                auto hnm = cpu_rmsnorm(xf, post_norm);
+                auto rlm = cpu_matvec(w_rtr, hnm, E, D);
+                std::vector<float> rsm(E), rtm(E);
+                for (uint32_t e = 0u; e < E; ++e) { rsm[e] = 1.0f / (1.0f + std::exp(-rlm[e])); rtm[e] = rsm[e] + b_rtr[e]; }
+                std::vector<std::pair<float, uint32_t>> gm(8u);
+                for (uint32_t grp = 0u; grp < 8u; ++grp) {
+                    std::vector<float> tmp(rtm.begin() + grp * 64u, rtm.begin() + (grp + 1u) * 64u);
+                    std::sort(tmp.begin(), tmp.end(), std::greater<float>());
+                    gm[grp] = {tmp[0] + tmp[1], grp};
+                }
+                std::sort(gm.begin(), gm.end(), [](const auto &a, const auto &b) { return a.first > b.first; });
+                std::vector<std::pair<float, uint32_t>> cm;
+                for (uint32_t k = 0u; k < 4u; ++k) {
+                    const uint32_t e0 = gm[k].second * 64u;
+                    for (uint32_t i = 0u; i < 64u; ++i) cm.push_back({rtm[e0 + i], e0 + i});
+                }
+                std::sort(cm.begin(), cm.end(), [](const auto &a, const auto &b) { return a.first > b.first; });
+                bool ok_all = true;
+                for (uint32_t k = 0u; k < 8u; ++k) {
+                    if (exp_tbl[cm[k].second] == 0u) { ok_all = false; break; }
+                }
+                if (ok_all) break;
+                eps_scale *= 0.25f;
+            }
+            std::memcpy(moe_in_m8.data() + size_t(m) * D, xm.data(), D * 2u);
+            for (size_t r = 0u; r < 4u; ++r) sess.write_dram(r, 0u, x_dram, xm.data(), D * 2u);
+            run_op_4chip(sess, lead, step_seq, LING_OP_MOE_LAYER, 64u, 0u);
+            moe_seq_out[m].resize(D);
+            sess.read_dram(0u, 0u, x_dram, moe_seq_out[m].data(), D * 2u);
+        }
+        for (size_t r = 0u; r < 4u; ++r) sess.write_dram(r, 0u, x_dram, moe_in_m8.data(), moe_in_m8.size() * 2u);
+        uint32_t cyc_bmoe = 0u;
+        const double us_bmoe = run_op_4chip(sess, lead, step_seq, LING_OP_MOE_LAYER, 64u, 0u, &cyc_bmoe, 8u);
+        std::vector<uint16_t> bmoe_bf[4];
+        for (size_t r = 0u; r < 4u; ++r) {
+            bmoe_bf[r].resize(8u * D);
+            sess.read_dram(r, 0u, x_dram, bmoe_bf[r].data(), 8u * D * 2u);
+        }
+        const bool bmeq4 = (bmoe_bf[1] == bmoe_bf[0] && bmoe_bf[2] == bmoe_bf[0] && bmoe_bf[3] == bmoe_bf[0]);
+        float bmoe_diff = 0.0f;
+        for (uint32_t m = 0u; m < 8u; ++m) {
+            for (uint32_t i = 0u; i < D; ++i) {
+                const float d = std::fabs(bf2f(bmoe_bf[0][size_t(m) * D + i]) - bf2f(moe_seq_out[m][i]));
+                if (d > bmoe_diff) bmoe_diff = d;
+            }
+        }
+        std::printf("  [TEST D2 4-Chip MoE M=8 Batch] max_diff_vs_M1=%.6f | %.1f us (%.1f us/tok, %.2fx speedup) | 4chip_eq=%d\n",
+                    bmoe_diff, us_bmoe, us_bmoe / 8.0, (us_moe * 8.0) / us_bmoe, bmeq4 ? 1 : 0);
+        check(bmeq4, "4-Chip MoE M=8 Batch bit-exact across all 4 chips");
+        check(bmoe_diff == 0.0f, "4-Chip MoE M=8 Batch bit-exact vs 8 x M=1 (max_diff == 0.0)");
     }
 
     run_op_4chip(sess, lead, step_seq, LING_OP_STOP, 0u, 0u);

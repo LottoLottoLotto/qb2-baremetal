@@ -17,8 +17,8 @@ int main(int argc, char **argv) {
     cfg.sim_path = "/home/ttuser/work/bfp4-quant/kernel/sim/libttsim.so";
     cfg.num_chips = 4u;
     cfg.max_context = 8192u;
-    cfg.pinned_expert_slots = 0u; // auto-fit ~24 GiB/chip
-    cfg.lru_expert_slots = 128u;
+    cfg.pinned_expert_slots = 0u; // auto-fit 50% static-pinned + 50% pre-warmed adaptive LRU (~26 GiB/chip)
+    cfg.lru_expert_slots = 0u;
     cfg.use_sim = 0u;
     cfg.enable_dspark = 1u;
     cfg.max_kv_slots = 8;

@@ -148,7 +148,7 @@ void LingEngine::shutdown() {
     }
 }
 
-void LingEngine::run_op_all(uint32_t op, uint32_t layer_idx, uint32_t pos) {
+void LingEngine::run_op_all(uint32_t op, uint32_t layer_idx, uint32_t pos, uint32_t flags) {
     ++step_seq_;
     LingStepMailbox mb{};
     mb.go = step_seq_;
@@ -156,6 +156,7 @@ void LingEngine::run_op_all(uint32_t op, uint32_t layer_idx, uint32_t pos) {
     mb.op = op;
     mb.layer_idx = layer_idx;
     mb.pos = pos;
+    mb.flags = flags;
     mb.ready_magic = LING_BOOT_READY_MAGIC;
     for (size_t r = 0u; r < num_chips_; ++r) {
         sess_.write_l1(r, lead_[r], LING_L1_STEP_MB_ADDR + 4u, reinterpret_cast<const uint8_t *>(&mb) + 4u,
@@ -338,8 +339,8 @@ bool LingEngine::init(const ling_engine_config_t &cfg, std::string *err) {
             return a;
         };
 
-        x_dram_addr_ = alloc_dram(LING_FW_DIM * 2u);
-        scratch_dram_addr_ = alloc_dram(std::max<uint32_t>(1u << 20, vocab_chip_ * 4u));
+        x_dram_addr_ = alloc_dram(LING_MAX_BATCH * LING_FW_DIM * 2u);
+        scratch_dram_addr_ = alloc_dram(std::max<uint32_t>(2u << 20, LING_MAX_BATCH * vocab_chip_ * 4u));
 
         // Helper: upload BFP8 tensor from packed 4-chip binary file
         auto upload_packed_bfp8 = [&](int fd, const std::unordered_map<std::string, LingIndexEntry> &idx,
@@ -408,6 +409,8 @@ bool LingEngine::init(const ling_engine_config_t &cfg, std::string *err) {
                 ld.kda_conv_w_addr = alloc_dram(3u * P * 4u * 4u);
                 ld.kda_conv_st_addr = alloc_dram(3u * 3u * P * 2u);
                 ld.kda_state_addr = alloc_dram(2u * 65536u);
+                ld.kda_state_rb_addr = alloc_dram(LING_MAX_RB_SLOTS * 2u * 65536u);
+                ld.kda_conv_rb_addr = alloc_dram(LING_MAX_RB_SLOTS * 3u * 3u * P * 2u);
 
                 upload_packed_bfp8(bb_fd, bb_idx, pref + "attention.q_proj.weight", ld.kda_q_addr, P, D);
                 upload_packed_bfp8(bb_fd, bb_idx, pref + "attention.k_proj.weight", ld.kda_k_addr, P, D);
@@ -462,6 +465,7 @@ bool LingEngine::init(const ling_engine_config_t &cfg, std::string *err) {
                 ld.csa_kv_cache_addr = alloc_dram(((max_context_ + 7u) / 8u) * KVD * 2u);
                 ld.csa_idx_blk_addr = alloc_dram(((max_blk + 7u) / 8u) * ID * 2u);
                 ld.csa_idx_ring_addr = alloc_dram(2304u);
+                ld.csa_ring_rb_addr = alloc_dram(LING_MAX_RB_SLOTS * 2304u);
 
                 upload_packed_bfp8(bb_fd, bb_idx, pref + "attention.q_a_proj.weight", ld.csa_qa_addr, QL, D);
                 upload_packed_bfp8(bb_fd, bb_idx, pref + "attention.q_b_proj.weight", ld.csa_qb_addr, H * QKD, QL);
@@ -589,7 +593,10 @@ bool LingEngine::init(const ling_engine_config_t &cfg, std::string *err) {
                     tap_layers_[1] = (num_layers_ >= 2u) ? (num_layers_ - 2u) : 0u;
                     tap_layers_[2] = num_layers_ - 1u;
                 }
-                for (int t = 0; t < 3; ++t) tap_hidden_[t].assign(D, 0.0f);
+                for (int t = 0; t < 3; ++t) {
+                    tap_hidden_[t].assign(D, 0.0f);
+                    for (uint32_t m = 0u; m < LING_MAX_BATCH; ++m) tap_batch_[m][t].assign(D, 0.0f);
+                }
 
                 std::vector<uint32_t> ds_exp_tbls;
                 for (uint32_t dl = 0u; dl < dspark_num_layers_; ++dl) {
@@ -731,6 +738,10 @@ bool LingEngine::init(const ling_engine_config_t &cfg, std::string *err) {
             ec.lru_slots = lru_slots;
             ec.prewarm_lru = prewarm_lru;
             if (!expert_store_.init(sess_, ec, moe_exp_tbl_addrs, err)) return false;
+            max_batch_m_ = std::min<uint32_t>(
+                LING_MAX_BATCH, std::max<uint32_t>(1u, expert_store_.stats().lru_capacity / LING_FW_TOP_K));
+        } else {
+            max_batch_m_ = LING_MAX_BATCH;
         }
 
         // 8. Boot persistent 5-RISC (+ ERISC1 on 4-chip silicon) overlay across all chips!
@@ -873,7 +884,10 @@ int32_t LingEngine::forward_token_internal(int32_t token_id, uint32_t pos, float
             }
         }
     }
-    if (capture_taps && has_dspark_) taps_valid_ = true;
+    if (capture_taps && has_dspark_) {
+        taps_valid_ = true;
+        taps_pos_ = pos;
+    }
 
     // Final RMSNorm + TP4 LM Head
     run_op_all(LING_OP_FINAL_LM_HEAD, lm_head_desc_idx_, pos);
@@ -899,6 +913,100 @@ int32_t LingEngine::forward_token_internal(int32_t token_id, uint32_t pos, float
     return best_tok;
 }
 
+void LingEngine::forward_batch_internal(const int32_t *token_ids, uint32_t m_rows, uint32_t start_pos, bool save_rb,
+                                        bool capture_all_taps, int32_t *out_next_tokens, float *out_last_logits,
+                                        size_t logits_cap) {
+    if (m_rows == 0u || m_rows > LING_MAX_BATCH) {
+        throw std::runtime_error("forward_batch_internal: invalid m_rows");
+    }
+    if (m_rows == 1u) {
+        const int32_t tok = forward_token_internal(token_ids[0], start_pos, out_last_logits, logits_cap,
+                                                   capture_all_taps && has_dspark_);
+        if (out_next_tokens) out_next_tokens[0] = tok;
+        if (capture_all_taps && has_dspark_) {
+            for (int t = 0; t < 3; ++t) tap_batch_[0][t] = tap_hidden_[t];
+        }
+        return;
+    }
+
+    constexpr uint32_t D = LING_FW_DIM;
+    std::vector<uint16_t> batch_x(size_t(m_rows) * D);
+    for (uint32_t m = 0u; m < m_rows; ++m) {
+        const int32_t tid = token_ids[m];
+        if (tid < 0 || uint32_t(tid) >= vocab_size_) throw std::runtime_error("token_id out of range");
+        pread_exact(embed_fd_, uint64_t(tid) * D * 2u, batch_x.data() + size_t(m) * D, D * 2u);
+    }
+    for (size_t r = 0u; r < num_chips_; ++r) {
+        sess_.write_dram(r, 0u, x_dram_addr_, batch_x.data(), batch_x.size() * 2u);
+    }
+
+    const uint32_t attn_flags = m_rows | (save_rb ? LING_MB_FLAG_SAVE_RB : 0u);
+    const uint32_t ffn_flags = m_rows;
+    for (uint32_t l = 0u; l < num_layers_; ++l) {
+        run_op_all(is_csa_[l] ? LING_OP_CSA_LAYER : LING_OP_KDA_LAYER, l, start_pos, attn_flags);
+        if (!is_moe_[l]) {
+            run_op_all(LING_OP_DENSE_FFN, l, start_pos, ffn_flags);
+        } else {
+            run_op_all(LING_OP_MOE_LAYER, l, start_pos, ffn_flags);
+            const uint32_t need_exp =
+                sess_.read_l1_u32(0u, lead_[0], LING_L1_STEP_MB_ADDR + uint32_t(offsetof(LingStepMailbox, aux0)));
+            if (need_exp != 0u) {
+                LingBatchRouterResult br{};
+                sess_.read_l1(0u, lead_[0], LING_L1_SCALAR_ADDR, &br, sizeof(br));
+                expert_store_.resolve_and_fetch(sess_, uint32_t(moe_idx_of_layer_[l]), br.unique_eids, br.num_unique,
+                                                br.unique_slots);
+                br.miss_mask64 = 0ULL;
+                for (size_t r = 0u; r < num_chips_; ++r) {
+                    sess_.write_l1(r, lead_[r], LING_L1_SCALAR_ADDR, &br, sizeof(br));
+                }
+                run_op_all(LING_OP_MOE_EXEC, l, start_pos, ffn_flags);
+            }
+        }
+        if (capture_all_taps && has_dspark_) {
+            for (int t = 0; t < 3; ++t) {
+                if (l == tap_layers_[t]) {
+                    sess_.read_dram(0u, 0u, x_dram_addr_, batch_x.data(), batch_x.size() * 2u);
+                    for (uint32_t m = 0u; m < m_rows; ++m) {
+                        for (uint32_t i = 0u; i < D; ++i) tap_batch_[m][t][i] = bf2f(batch_x[size_t(m) * D + i]);
+                    }
+                }
+            }
+        }
+    }
+    if (capture_all_taps && has_dspark_) {
+        for (int t = 0; t < 3; ++t) tap_hidden_[t] = tap_batch_[m_rows - 1u][t];
+        taps_valid_ = true;
+        taps_pos_ = start_pos + m_rows - 1u;
+    }
+
+    run_op_all(LING_OP_FINAL_LM_HEAD, lm_head_desc_idx_, start_pos, m_rows);
+    int32_t best_tok[LING_MAX_BATCH]{};
+    float best_val[LING_MAX_BATCH];
+    for (uint32_t m = 0u; m < m_rows; ++m) best_val[m] = -1.0e30f;
+
+    for (size_t r = 0u; r < num_chips_; ++r) {
+        LingLmHeadBatchArgmax am{};
+        sess_.read_l1(r, lead_[r], LING_L1_SCALAR_ADDR, &am, sizeof(am));
+        for (uint32_t m = 0u; m < m_rows; ++m) {
+            float fv = -1.0e30f;
+            std::memcpy(&fv, &am.best_v_bits[m], 4u);
+            if (fv > best_val[m]) {
+                best_val[m] = fv;
+                best_tok[m] = int32_t(r * vocab_chip_ + am.best_i[m]);
+            }
+        }
+        if (out_last_logits && logits_cap > r * vocab_chip_) {
+            const size_t n_copy = std::min<size_t>(vocab_chip_, logits_cap - r * vocab_chip_);
+            const uint32_t last_off = (m_rows - 1u) * vocab_chip_ * 4u;
+            sess_.read_dram(r, 0u, scratch_dram_addr_ + last_off, out_last_logits + r * vocab_chip_, n_copy * 4u);
+        }
+    }
+    if (out_next_tokens) {
+        for (uint32_t m = 0u; m < m_rows; ++m) out_next_tokens[m] = best_tok[m];
+    }
+    cur_pos_ = start_pos + m_rows;
+}
+
 int32_t LingEngine::decode_step(int32_t token_id, uint32_t pos, float *out_logits, size_t logits_cap) {
     const auto t0 = std::chrono::steady_clock::now();
     const int32_t tok = forward_token_internal(token_id, pos, out_logits, logits_cap, has_dspark_);
@@ -912,10 +1020,15 @@ int32_t LingEngine::prefill(const int32_t *token_ids, size_t num_tokens, float *
     if (!token_ids || num_tokens == 0u) return -1;
     const auto t0 = std::chrono::steady_clock::now();
     int32_t last_tok = -1;
-    for (size_t i = 0u; i < num_tokens; ++i) {
-        const bool is_last = (i + 1u == num_tokens);
-        last_tok = forward_token_internal(token_ids[i], start_pos + uint32_t(i), is_last ? out_logits : nullptr,
-                                          is_last ? logits_cap : 0u, is_last && has_dspark_);
+    int32_t next_batch[LING_MAX_BATCH]{};
+    size_t i = 0u;
+    while (i < num_tokens) {
+        const uint32_t sub = uint32_t(std::min<size_t>(max_batch_m_, num_tokens - i));
+        const bool is_last = (i + sub == num_tokens);
+        forward_batch_internal(token_ids + i, sub, start_pos + uint32_t(i), false, is_last && has_dspark_, next_batch,
+                               is_last ? out_logits : nullptr, is_last ? logits_cap : 0u);
+        last_tok = next_batch[sub - 1u];
+        i += sub;
     }
     const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     if (sec > 0.0) last_prefill_tps_ = double(num_tokens) / sec;
@@ -1055,33 +1168,61 @@ bool LingEngine::spec_step(int32_t last_token_id, uint32_t pos, float conf_thres
                            size_t max_out_tokens, size_t *out_num_accepted) {
     if (!out_tokens || max_out_tokens == 0u || !out_num_accepted) return false;
     const auto t0 = std::chrono::steady_clock::now();
+    size_t accepted = 0u;
 
-    // 1. Run target model on `last_token_id` at `pos` -> guaranteed exact token #0!
-    const int32_t tok0 = forward_token_internal(last_token_id, pos, nullptr, 0u, has_dspark_);
-    out_tokens[0] = tok0;
-    size_t accepted = 1u;
-
-    // 2. If DSpark is enabled and room remains, draft up to 5 tokens and verify with exact target + DSpark state continuity!
-    if (has_dspark_ && max_out_tokens > 1u) {
+    auto run_parallel_verify = [&](int32_t seed_tok, uint32_t verify_pos, uint32_t draft_pos, size_t max_out_rem) {
         std::vector<int32_t> drafts;
-        run_dspark_draft_block(tok0, pos, conf_thresh, drafts);
-        const size_t n_try = std::min(drafts.size(), max_out_tokens - 1u);
-        int32_t cur_in = tok0;
-        for (size_t i = 0u; i < n_try; ++i) {
-            const uint32_t p_cur = pos + 1u + uint32_t(i);
-            const int32_t tgt_next = forward_token_internal(cur_in, p_cur, nullptr, 0u, true);
-            // Keep DSpark's 3-layer MLA KV cache 100% contiguous at every committed position p_cur!
-            advance_dspark_state(tgt_next, p_cur, nullptr);
-            if (tgt_next == drafts[i]) {
-                out_tokens[accepted++] = tgt_next;
-                cur_in = tgt_next;
+        run_dspark_draft_block(seed_tok, draft_pos, conf_thresh, drafts);
+        const size_t max_k = (max_batch_m_ > 1u) ? size_t(max_batch_m_ - 1u) : 0u;
+        const size_t k_use = std::min({drafts.size(), max_out_rem - 1u, max_k});
+        const uint32_t m_rows = uint32_t(1u + k_use);
+
+        int32_t in_toks[LING_MAX_BATCH]{};
+        int32_t y_toks[LING_MAX_BATCH]{};
+        in_toks[0] = seed_tok;
+        for (size_t j = 0u; j < k_use; ++j) in_toks[1u + j] = drafts[j];
+
+        forward_batch_internal(in_toks, m_rows, verify_pos, /*save_rb=*/m_rows > 1u, /*capture_all_taps=*/true, y_toks);
+
+        size_t local_acc = 1u;
+        out_tokens[accepted++] = y_toks[0];
+        for (size_t j = 0u; j < k_use; ++j) {
+            if (y_toks[j] == drafts[j]) {
+                out_tokens[accepted++] = y_toks[j + 1u];
+                ++local_acc;
             } else {
-                // State after cur_in at p_cur IS already the exact state for bonus token tgt_next!
-                out_tokens[accepted++] = tgt_next;
                 break;
             }
         }
+        if (local_acc < m_rows) {
+            // Sub-millisecond on-device GDDR6 rollback across all KDA & CSA layers!
+            run_op_all(LING_OP_RESTORE_RB, num_layers_, uint32_t(local_acc - 1u));
+        }
+        // Keep DSpark 3-layer MLA KV cache 100% contiguous across intermediate accepted positions
+        for (size_t s = 0u; s + 1u < local_acc; ++s) {
+            for (int t = 0; t < 3; ++t) tap_hidden_[t] = tap_batch_[s][t];
+            taps_valid_ = true;
+            taps_pos_ = verify_pos + uint32_t(s);
+            advance_dspark_state(y_toks[s], verify_pos + uint32_t(s), nullptr);
+        }
+        for (int t = 0; t < 3; ++t) tap_hidden_[t] = tap_batch_[local_acc - 1u][t];
+        taps_valid_ = true;
+        taps_pos_ = verify_pos + uint32_t(local_acc - 1u);
+        cur_pos_ = verify_pos + uint32_t(local_acc);
+    };
+
+    if (has_dspark_ && max_out_tokens > 1u && taps_valid_ && taps_pos_ + 1u == pos && max_batch_m_ >= 2u) {
+        // Steady-state single-pass parallel M<=6 verification (1 target pass for up to 6 tokens!)
+        run_parallel_verify(last_token_id, pos, pos - 1u, max_out_tokens);
+    } else {
+        // Bootstrap path (e.g. pos==0 or immediately after kv_load_slot)
+        const int32_t tok0 = forward_token_internal(last_token_id, pos, nullptr, 0u, has_dspark_);
+        out_tokens[accepted++] = tok0;
+        if (has_dspark_ && max_out_tokens > 1u && max_batch_m_ >= 2u) {
+            run_parallel_verify(tok0, pos + 1u, pos, max_out_tokens - 1u);
+        }
     }
+
     *out_num_accepted = accepted;
     const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     if (sec > 0.0) last_decode_tps_ = double(accepted) / sec;

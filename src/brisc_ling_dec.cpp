@@ -386,6 +386,58 @@ static inline void disable_dcache_and_sg() {
     sync_chip();
 }
 
+// Chunked 4-chip ERISC1 All-Reduce for multi-row FP32 buffers (<= 4096 floats per chunk = <= 64 KiB staging!).
+[[gnu::noinline, gnu::optimize("Os")]] static void ling_erisc_all_reduce_f32_chunked(uint32_t buf_l1,
+                                                                                     uint32_t total_count) {
+    const volatile LingDecodeConfig &c = cfg_ro();
+    if (c.num_chips <= 1u) return;
+    for (uint32_t off = 0u; off < total_count; off += 4096u) {
+        const uint32_t sub = ((total_count - off) > 4096u) ? 4096u : (total_count - off);
+        ling_erisc_all_reduce_f32(buf_l1 + off * 4u, sub);
+    }
+}
+
+// Tile [m_rows, k_in] row-major BF16 into [k_in/16][8][16] BF16 for hardware m_rows>1 Tensix MVMUL.
+[[gnu::noinline, gnu::optimize("O2")]] static void ling_tile_x_local_o2(const uint16_t *src_rm, uint32_t m_rows,
+                                                                        uint32_t k_in, uint32_t dst_tiled_l1) {
+    const uint32_t k_tiles = k_in >> 4u;
+    auto *dst = (uint16_t *)dst_tiled_l1;
+    for (uint32_t kt = 0u; kt < k_tiles; ++kt) {
+        const uint32_t k0 = kt << 4u;
+        for (uint32_t r = 0u; r < 8u; ++r) {
+            auto *row_d = (uint32_t *)(dst + (kt * 8u + r) * 16u);
+            if (r < m_rows) {
+                const auto *sr = (const uint32_t *)(src_rm + r * k_in + k0);
+                for (uint32_t kc = 0u; kc < 8u; ++kc) row_d[kc] = sr[kc];
+            } else {
+                for (uint32_t kc = 0u; kc < 8u; ++kc) row_d[kc] = 0u;
+            }
+        }
+    }
+    FENCE();
+}
+
+// Tile indexed subset act_t[0..cnt-1] of [M, k_in] row-major BF16 into [k_in/16][8][16] BF16.
+[[gnu::noinline, gnu::optimize("O2")]] static void ling_tile_x_indexed_o2(const uint16_t *src_rm,
+                                                                          const uint8_t *act_t, uint32_t cnt,
+                                                                          uint32_t k_in, uint32_t dst_tiled_l1) {
+    const uint32_t k_tiles = k_in >> 4u;
+    auto *dst = (uint16_t *)dst_tiled_l1;
+    for (uint32_t kt = 0u; kt < k_tiles; ++kt) {
+        const uint32_t k0 = kt << 4u;
+        for (uint32_t r = 0u; r < 8u; ++r) {
+            auto *row_d = (uint32_t *)(dst + (kt * 8u + r) * 16u);
+            if (r < cnt) {
+                const auto *sr = (const uint32_t *)(src_rm + uint32_t(act_t[r]) * k_in + k0);
+                for (uint32_t kc = 0u; kc < 8u; ++kc) row_d[kc] = sr[kc];
+            } else {
+                for (uint32_t kc = 0u; kc < 8u; ++kc) row_d[kc] = 0u;
+            }
+        }
+    }
+    FENCE();
+}
+
 // Generic hardware BFP8_b (wfmt=0) / K-BFP4 (wfmt=1) MVMUL across all active cores.
 // Weight strips are 8-channel striped in GDDR6 (strip s -> ch = s & 7, offset = (s >> 3) * strip_b).
 [[gnu::noinline, gnu::optimize("Os")]] static void ling_mvmul_generic(uint32_t w_dram_base, uint32_t n_out,
@@ -484,6 +536,111 @@ static inline void disable_dcache_and_sg() {
     sync_chip();
     if (do_ar && c.num_chips > 1u) {
         ling_erisc_all_reduce_f32(out_lead_l1, n_out);
+    }
+}
+
+// Multi-row (m_rows = 2..8) hardware BFP8_b / K-BFP4 / BF16 MVMUL streaming each weight strip ONCE!
+// Expects x_tiled_l1 to already hold [k_in/16][8][16] BF16 on every core; writes row-major [m_rows, n_out] FP32
+// to out_lead_l1 on Core 0.
+[[gnu::noinline, gnu::optimize("Os")]] static void ling_mvmul_batch(uint32_t w_dram_base, uint32_t n_out,
+                                                                    uint32_t k_in, uint32_t m_rows,
+                                                                    uint32_t x_tiled_l1, uint32_t out_lead_l1,
+                                                                    bool do_ar, uint32_t wfmt) {
+    if (m_rows <= 1u) {
+        ling_mvmul_generic(w_dram_base, n_out, k_in, x_tiled_l1, out_lead_l1, do_ar, false, wfmt);
+        return;
+    }
+    const volatile LingDecodeConfig &c = cfg_ro();
+    const uint32_t rank = c.core_rank;
+    const uint32_t nc = c.num_cores;
+
+    const uint32_t n_strips = n_out >> 4u;
+    const uint32_t k_tiles = k_in >> 4u;
+    const uint32_t tile_b = (wfmt == 1u) ? 144u : ((wfmt >= 2u) ? 512u : 272u);
+    const uint32_t strip_b = k_tiles * tile_b;
+    const uint32_t my_strips = (n_strips > rank) ? ((n_strips - 1u - rank) / nc + 1u) : 0u;
+
+    if (my_strips > 0u) {
+        setup_mvmul_cfg(wfmt, m_rows);
+        const uint32_t w_slots = (wfmt >= 2u) ? 2u : 4u;
+        const uint32_t w_stride = (wfmt >= 2u) ? 163840u : 81920u;
+        const uint32_t w_mask = w_slots - 1u;
+
+        volatile LingMvmulDesc &md = mm_desc();
+        md.num_strips = my_strips;
+        md.k_tiles = k_tiles;
+        md.chunk_tiles = 128u;
+        md.x_l1_addr = x_tiled_l1;
+        md.w_ring_base = LING_L1_W_RING_ADDR;
+        md.w_ring_stride = w_stride;
+        md.w_ring_mask = w_mask;
+        md.out_ring_base = LING_L1_OUT_RING_ADDR;
+        md.out_ring_stride = 4096u;
+        md.preloaded_w = 0u;
+        md.m_rows = m_rows;
+        md.wfmt = wfmt;
+        md.row_groups = 1u;
+        md.x_grp_bytes = 0u;
+        FENCE();
+
+        volatile LingWorkerMailbox &m = wmb();
+        const uint32_t seq = ++g_worker_seq;
+        m.cmd = LING_WCMD_MVMUL;
+        m.w_ready = 0u;
+        m.w_free = 0u;
+        m.out_ready = 0u;
+        m.out_free = 0u;
+        m.sem_init_done = 0u;
+        FENCE();
+        m.go = seq;
+        FENCE();
+
+        const uint32_t vc = rank & 3u;
+        uint32_t w_issued = 0u, w_landed = 0u, out_done = 0u;
+        uint32_t rd_issued = PHYS_RD32(kNoc0RdResp);
+        uint32_t slot_rd_target[4]{};
+
+        while (w_landed < my_strips || out_done < my_strips) {
+            if (w_issued < my_strips && (w_issued - w_landed) < w_slots && (w_issued - m.w_free) < w_slots) {
+                const uint32_t gs = rank + w_issued * nc;
+                const uint32_t slot = w_issued & w_mask;
+                noc0_read_chunked(c.dram_noc0[gs & 7u], w_dram_base + (gs >> 3u) * strip_b,
+                                  LING_L1_W_RING_ADDR + slot * w_stride, strip_b, slot, vc, rd_issued);
+                slot_rd_target[slot] = rd_issued;
+                ++w_issued;
+            }
+            while (w_landed < w_issued) {
+                const uint32_t ls = w_landed & w_mask;
+                if ((int32_t)(PHYS_RD32(kNoc0RdResp) - slot_rd_target[ls]) < 0 || !noc_id_idle(kNoc0, ls)) break;
+                ++w_landed;
+                m.w_ready = w_landed;
+                FENCE();
+            }
+            while (out_done < my_strips && m.out_ready > out_done) {
+                const uint32_t gs = rank + out_done * nc;
+                const uint32_t out_slot = LING_L1_OUT_RING_ADDR + (out_done & (LING_OUT_RING_SLOTS - 1u)) * 4096u;
+                for (uint32_t r = 0u; r < m_rows; ++r) {
+                    const uint32_t src_r = out_slot + r * 64u;
+                    const uint32_t dst_lead = out_lead_l1 + (r * n_out + (gs << 4u)) * 4u;
+                    if (rank == 0u) {
+                        memcpy((void *)dst_lead, (const void *)src_r, 64u);
+                    } else {
+                        noc0_write_sync(c.lead_coord, dst_lead, src_r, 64u);
+                    }
+                }
+                ++out_done;
+                m.out_free = out_done;
+                FENCE();
+            }
+        }
+        for (uint32_t r = 1u; r <= 4u; ++r) {
+            while (m.done[r] != seq) FENCE();
+        }
+        FENCE();
+    }
+    sync_chip();
+    if (do_ar && c.num_chips > 1u) {
+        ling_erisc_all_reduce_f32_chunked(out_lead_l1, m_rows * n_out);
     }
 }
 
@@ -610,6 +767,7 @@ static inline void disable_dcache_and_sg() {
 #include "ling_kda_brisc.h"
 #include "ling_csa_brisc.h"
 #include "ling_moe_brisc.h"
+#include "ling_batch_brisc.h"
 
 extern "C" uint32_t __bss_start[];
 extern "C" uint32_t __bss_end[];
@@ -665,6 +823,9 @@ extern "C" [[gnu::optimize("Os")]] void brisc_main() {
         const uint32_t op = mb.op;
         const uint32_t layer_idx = mb.layer_idx;
         const uint32_t pos = mb.pos;
+        const uint32_t fl = mb.flags;
+        const uint32_t m_rows = LING_MB_M_ROWS(fl);
+        const bool save_rb = (fl & LING_MB_FLAG_SAVE_RB) != 0u;
         const uint32_t t0 = wall_clock();
 
         if (op == LING_OP_STOP) {
@@ -675,18 +836,36 @@ extern "C" [[gnu::optimize("Os")]] void brisc_main() {
                 FENCE();
             }
             for (;;) {}
-        } else if (op == LING_OP_KDA_LAYER) {
-            ling_run_kda_layer(layer_idx);
-        } else if (op == LING_OP_CSA_LAYER) {
-            ling_run_csa_layer(layer_idx, pos);
-        } else if (op == LING_OP_MOE_LAYER) {
-            ling_run_moe_layer(layer_idx);
-        } else if (op == LING_OP_DENSE_FFN) {
-            ling_run_dense_ffn_layer(layer_idx);
-        } else if (op == LING_OP_MOE_EXEC) {
-            ling_run_moe_exec(layer_idx);
-        } else if (op == LING_OP_FINAL_LM_HEAD) {
-            ling_run_final_lm_head(layer_idx);
+        } else if (op == LING_OP_RESTORE_RB) {
+            ling_run_restore_rb(layer_idx, pos);
+        } else if (m_rows <= 1u) {
+            if (op == LING_OP_KDA_LAYER) {
+                ling_run_kda_layer(layer_idx);
+            } else if (op == LING_OP_CSA_LAYER) {
+                ling_run_csa_layer(layer_idx, pos);
+            } else if (op == LING_OP_MOE_LAYER) {
+                ling_run_moe_layer(layer_idx);
+            } else if (op == LING_OP_DENSE_FFN) {
+                ling_run_dense_ffn_layer(layer_idx);
+            } else if (op == LING_OP_MOE_EXEC) {
+                ling_run_moe_exec(layer_idx);
+            } else if (op == LING_OP_FINAL_LM_HEAD) {
+                ling_run_final_lm_head(layer_idx);
+            }
+        } else {
+            if (op == LING_OP_KDA_LAYER) {
+                ling_run_kda_layer_batch(layer_idx, m_rows, save_rb);
+            } else if (op == LING_OP_CSA_LAYER) {
+                ling_run_csa_layer_batch(layer_idx, pos, m_rows, save_rb);
+            } else if (op == LING_OP_MOE_LAYER) {
+                ling_run_moe_layer_batch(layer_idx, m_rows);
+            } else if (op == LING_OP_DENSE_FFN) {
+                ling_run_dense_ffn_layer_batch(layer_idx, m_rows);
+            } else if (op == LING_OP_MOE_EXEC) {
+                ling_run_moe_exec_batch(layer_idx, m_rows);
+            } else if (op == LING_OP_FINAL_LM_HEAD) {
+                ling_run_final_lm_head_batch(layer_idx, m_rows);
+            }
         }
 
         sync_chip();

@@ -157,7 +157,23 @@ constexpr uint32_t kMoeL1ExpTbl    = LING_L1_ACT_ADDR + 0x14000u;
     const auto *rr = (const volatile LingRouterResult *)LING_L1_SCALAR_ADDR;
     const uint32_t n_act = rr->num_active;
 
-    for (uint32_t k = 0u; k < n_act; ++k) {
+    // Execute & accumulate in ascending expert_id order (leaving rr->picks[] untouched in LING_L1_SCALAR_ADDR!)
+    // so M=1 and M=2..8 deduplicated batches have 100% IEEE-754 bit-exact identical accumulation order!
+    uint32_t ord[LING_FW_TOP_K];
+    for (uint32_t i = 0u; i < n_act; ++i) ord[i] = i;
+    for (uint32_t i = 1u; i < n_act; ++i) {
+        const uint32_t key = ord[i];
+        const uint16_t ke = rr->picks[key];
+        uint32_t j = i;
+        while (j > 0u && rr->picks[ord[j - 1u]] > ke) {
+            ord[j] = ord[j - 1u];
+            --j;
+        }
+        ord[j] = key;
+    }
+
+    for (uint32_t idx = 0u; idx < n_act; ++idx) {
+        const uint32_t k = ord[idx];
         const uint32_t slot_addr = rr->exp_slots[k];
         if (slot_addr == 0u) continue;
         const float wk = rr->weights[k];

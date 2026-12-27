@@ -265,8 +265,20 @@ void create_mini_checkpoint(const std::string &dir) {
         dw.add_raw_bf16("dspark.target_proj.weight", rand_bf(size_t(D) * (3u * D), 0.01f), D, 3u * D);
         dw.add_raw_bf16("dspark.target_norm.weight", rand_bf(D, 0.1f, 1.0f), D);
         dw.add_raw_bf16("dspark.final_layernorm.weight", rand_bf(D, 0.1f, 1.0f), D);
-        dw.add_raw_bf16("dspark.markov_head.markov_w1.weight", rand_bf(size_t(V) * 256u, 0.05f), V, 256u);
-        dw.add_raw_bf16("dspark.markov_head.markov_w2.weight", rand_bf(size_t(V) * 256u, 0.05f), V, 256u);
+        // Plant strong Markov transitions 50->573->922->855 so synthetic DSpark tests multi-token parallel acceptance
+        // AND partial rejection + LING_OP_RESTORE_RB on-device GDDR6 rollback in a single run!
+        auto mw1 = rand_bf(size_t(V) * 256u, 0.05f);
+        auto mw2 = rand_bf(size_t(V) * 256u, 0.05f);
+        auto plant_edge = [&](uint32_t src_tok, uint32_t dst_tok, uint32_t slot) {
+            for (uint32_t j = 0u; j < 256u; ++j) {
+                mw1[size_t(src_tok) * 256u + j] = f2bf((j == slot) ? 8.0f : 0.0f);
+                mw2[size_t(dst_tok) * 256u + j] = f2bf((j == slot) ? 8.0f : 0.0f);
+            }
+        };
+        plant_edge(50u, 573u, 0u);
+        plant_edge(573u, 922u, 1u);
+        dw.add_raw_bf16("dspark.markov_head.markov_w1.weight", mw1, V, 256u);
+        dw.add_raw_bf16("dspark.markov_head.markov_w2.weight", mw2, V, 256u);
         dw.add_raw_bf16("dspark.confidence_head.proj.weight", rand_bf(4352u, 0.02f), 1u, 4352u);
         dw.add_raw_bf16("dspark.confidence_head.proj.bias", rand_bf(1u, 0.0f, 1.0f), 1u);
         const std::string dp = "dspark.layers.0.";
@@ -311,7 +323,7 @@ int main(int argc, char **argv) {
     cfg.num_chips = 1u;
     cfg.max_context = 256u;
     cfg.pinned_expert_slots = 12u; // Only 4 experts/MoE layer pinned -> forces cold DDR5 misses on experts 400..511!
-    cfg.lru_expert_slots = 16u;
+    cfg.lru_expert_slots = 64u;    // Enables full M<=8 batched prefill & M<=6 parallel DSpark verify on libttsim.so!
     cfg.use_sim = 1u;
     cfg.enable_dspark = 1u;
     cfg.max_kv_slots = 4;
@@ -402,18 +414,18 @@ int main(int argc, char **argv) {
         cur_tok = nxt;
     }
 
-    bool all_match = (spec_all.size() >= 4u && spec_all.size() == greedy_all.size() &&
+    bool all_match = (n_acc1 >= 3u && n_acc2 >= 1u && spec_all.size() >= 4u && spec_all.size() == greedy_all.size() &&
                       spec_all[0] == greedy_tok0 && spec_all[1] == greedy_tok1);
     for (size_t i = 0u; i < spec_all.size() && i < greedy_all.size(); ++i) {
         if (spec_all[i] != greedy_all[i]) all_match = false;
     }
-    std::printf("  [DSpark Spec 2-Step] step1=%zu step2=%zu total=%zu | tok[0..3]=%d,%d,%d,%d (ref=%d,%d,%d,%d)\n",
+    std::printf("  [DSpark Parallel Verify 2-Step] step1=%zu (multi-accept+RB) step2=%zu total=%zu | tok[0..3]=%d,%d,%d,%d (ref=%d,%d,%d,%d)\n",
                 n_acc1, n_acc2, spec_all.size(),
                 spec_all.size() > 0 ? spec_all[0] : -1, spec_all.size() > 1 ? spec_all[1] : -1,
                 spec_all.size() > 2 ? spec_all[2] : -1, spec_all.size() > 3 ? spec_all[3] : -1,
                 greedy_all.size() > 0 ? greedy_all[0] : -1, greedy_all.size() > 1 ? greedy_all[1] : -1,
                 greedy_all.size() > 2 ? greedy_all[2] : -1, greedy_all.size() > 3 ? greedy_all[3] : -1);
-    check(all_match, "2 consecutive DSpark spec_step calls 100% bit-exact vs greedy target decode");
+    check(all_match, "Parallel M=6 DSpark verify + LING_OP_RESTORE_RB 100% bit-exact vs greedy decode");
 
     ling_engine_destroy(eng);
     const int rm_rc = std::system(("rm -rf " + mini_dir).c_str());

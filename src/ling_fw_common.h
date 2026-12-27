@@ -53,7 +53,13 @@
 #define LING_OP_DENSE_FFN     4u
 #define LING_OP_MOE_EXEC      5u // Execute Shared+Top-K MoE using host-resolved LingRouterResult::exp_slots[]
 #define LING_OP_FINAL_LM_HEAD 6u // RMSNorm(x) -> TP4 BFP8_b lm_head logits to scratch_dram_addr + local argmax
+#define LING_OP_RESTORE_RB    7u // Restore on-device GDDR6 rollback slot `pos` across layers [0..layer_idx)
 #define LING_OP_STOP          0xDEAD0001u
+
+#define LING_MAX_BATCH        8u
+#define LING_MAX_RB_SLOTS     5u
+#define LING_MB_M_ROWS(fl)    (((fl) & 0xFFu) ? ((fl) & 0xFFu) : 1u)
+#define LING_MB_FLAG_SAVE_RB  (1u << 8)
 
 // Worker opcodes (NCRISC/TRISC0/1/2)
 #define LING_WCMD_NOP        0u
@@ -225,7 +231,10 @@ struct alignas(64) LingLayerDesc {
     uint32_t lm_head_rows_chip; // Rows per chip (39296 for full 157184 vocab, multiple of 16)
     uint32_t swa_window;        // Optional sliding-window size when NO_INDEXER is set (e.g. 2048 for DSpark)
     uint32_t router_scale_bits; // Optional IEEE754 float bits for routed_scaling_factor (0 -> default 2.5f)
-    uint32_t _pad[24];
+    uint32_t kda_state_rb_addr; // On-device GDDR6 rollback slots [LING_MAX_RB_SLOTS] x 131,072 B per ch0..7
+    uint32_t kda_conv_rb_addr;  // On-device GDDR6 rollback slots [LING_MAX_RB_SLOTS] x 36,864 B on ch0
+    uint32_t csa_ring_rb_addr;  // On-device GDDR6 rollback slots [LING_MAX_RB_SLOTS] x 2,304 B on ch0
+    uint32_t _pad[21];
 };
 static_assert(sizeof(LingLayerDesc) == 256u, "LingLayerDesc must be 256 B");
 
@@ -238,3 +247,22 @@ struct alignas(64) LingRouterResult {
     uint32_t _pad[10];
 };
 static_assert(sizeof(LingRouterResult) == 128u, "LingRouterResult must be 128 B");
+
+struct alignas(64) LingBatchRouterResult {
+    uint32_t m_rows;
+    uint32_t num_unique;
+    uint64_t miss_mask64;
+    uint16_t unique_eids[64];
+    uint32_t unique_slots[64];
+    uint8_t  tok_mask[64];
+    uint8_t  tok_num_act[LING_MAX_BATCH];
+    uint16_t tok_picks[LING_MAX_BATCH][LING_FW_TOP_K];
+    float    tok_weights[LING_MAX_BATCH][LING_FW_TOP_K];
+};
+static_assert(sizeof(LingBatchRouterResult) <= 1024u, "LingBatchRouterResult must fit in LING_L1_SCALAR_ADDR");
+
+struct alignas(16) LingLmHeadBatchArgmax {
+    uint32_t best_i[LING_MAX_BATCH];
+    uint32_t best_v_bits[LING_MAX_BATCH];
+};
+static_assert(sizeof(LingLmHeadBatchArgmax) == 64u, "LingLmHeadBatchArgmax must be 64 B");
