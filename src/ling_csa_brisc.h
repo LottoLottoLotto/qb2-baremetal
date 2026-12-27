@@ -1,0 +1,453 @@
+// SPDX-FileCopyrightText: 2026 Tenstorrent USA, Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// Bare-metal 4-chip Blackhole Compressed Sparse Attention (CSA / Sparse MLA) kernel
+// for Ling-3.3-flash (9 layers: 7, 15, 23, 31, 39, 47, 55, 63, 71).
+// Exact match to modeling_bailing_moe_v3_3.py::BailingMoeV3MultiLatentAttention + BailingCSAIndexer:
+//   - Interleaved adjacent-pair RoPE (trailing 64 of 192 on main Q/K; leading 64 of 128 on Indexer Q/K)
+//   - 4:1 gated-pooling CSA Indexer (wk, wk_gate + wk_gate_ape softmax, LayerNorm, 32-head ReLU*w top-512 blocks)
+//   - Absorbed w_kc [16,128,512] & w_vc [16,512,128], head-wise sigmoid g_proj, dense [4096,2048]/chip + AR
+#pragma once
+
+namespace {
+
+// L1 layout inside LING_L1_ACT_ADDR (512 KiB) during CSA layer:
+//   0x040000..0x042000 ( 8 KiB): x_bf16[4096]
+//   0x042000..0x044000 ( 8 KiB): h_norm[4096] BF16
+//   0x044000..0x046000 ( 8 KiB): q_lora[1536] FP32 (6 KiB) / BF16 (3 KiB at +0x1800)
+//   0x046000..0x049000 (12 KiB): q_states[16*192] FP32 (12,288 B)
+//   0x049000..0x04A000 ( 4 KiB): kv_a[576] FP32 (2,304 B) + kv_bf16[576] (1,152 B at +0xA00)
+//   0x04A000..0x04C000 ( 8 KiB): csa_meta (q_a_norm[1536]=6K, kv_a_norm[512]=2K -> move to 0x050000)
+//   0x04A000..0x04C000 ( 8 KiB): head_out_bf16[2048] (4 KiB) + head_gates[16] FP32 + cos32/sin32[64] FP32
+//   0x04C000..0x050000 (16 KiB): q_idx[32*128] FP32 (16,384 B)
+//   0x050000..0x054000 (16 KiB): csa_meta (q_a_norm[1536] + kv_a_norm[512] + knorm_w[128] + knorm_b[128] +
+//                                          wk_gate_ape[512] + inv_freq[32] = 2,848 floats = 11,392 B)
+//   0x054000..0x056000 ( 8 KiB): idx_w_proj[32] FP32 + idx_ring (4*256 BF16 + 64 FP32 = 2,304 B)
+//   0x058000..0x078000 (128 KiB): selected token indices uint32_t[2052] (8 KiB) + blk_scores[8192] FP32 (32 KiB)
+constexpr uint32_t kCsaL1X       = LING_L1_ACT_ADDR + 0x00000u; //  8 KiB [0x00000..0x02000)
+constexpr uint32_t kCsaL1HNorm   = LING_L1_ACT_ADDR + 0x02000u; //  8 KiB [0x02000..0x04000)
+constexpr uint32_t kCsaL1QLoraF  = LING_L1_ACT_ADDR + 0x04000u; //  6 KiB [0x04000..0x05800)
+constexpr uint32_t kCsaL1QLoraB  = LING_L1_ACT_ADDR + 0x05800u; //  3 KiB [0x05800..0x06400)
+constexpr uint32_t kCsaL1QStates = LING_L1_ACT_ADDR + 0x06800u; // 12 KiB [0x06800..0x09800)
+constexpr uint32_t kCsaL1KvF     = LING_L1_ACT_ADDR + 0x09800u; // 2.3KiB [0x09800..0x0A100)
+constexpr uint32_t kCsaL1KvB     = LING_L1_ACT_ADDR + 0x0A200u; // 1.2KiB [0x0A200..0x0A680)
+constexpr uint32_t kCsaL1OutBf   = LING_L1_ACT_ADDR + 0x0B000u; //  4 KiB [0x0B000..0x0C000)
+constexpr uint32_t kCsaL1Gates   = LING_L1_ACT_ADDR + 0x0C000u; //  256 B [0x0C000..0x0C100)
+constexpr uint32_t kCsaL1CosSin  = LING_L1_ACT_ADDR + 0x0C100u; //  256 B [0x0C100..0x0C200)
+constexpr uint32_t kCsaL1QIdx    = LING_L1_ACT_ADDR + 0x0D000u; // 16 KiB [0x0D000..0x11000)
+constexpr uint32_t kCsaL1Meta    = LING_L1_ACT_ADDR + 0x11000u; // 16 KiB [0x11000..0x15000)
+constexpr uint32_t kCsaL1IdxWp   = LING_L1_ACT_ADDR + 0x15000u; //  128 B [0x15000..0x15100)
+constexpr uint32_t kCsaL1IdxRing = LING_L1_ACT_ADDR + 0x15100u; //  4 KiB [0x15100..0x16100)
+constexpr uint32_t kCsaL1SelToks = LING_L1_ACT_ADDR + 0x18000u; // 16 KiB [0x18000..0x1C000)
+constexpr uint32_t kCsaL1BlkScr  = LING_L1_ACT_ADDR + 0x1C000u; // 128 KiB [0x1C000..0x3C000)
+
+[[gnu::noinline, gnu::optimize("O2")]] static void csa_compute_rope_32_o2(
+    uint32_t pos, const float *inv_freq32, float *cos32, float *sin32) {
+    const float fp = float(pos);
+    for (uint32_t i = 0u; i < 32u; ++i) {
+        ds_math::fast_sincos(fp * inv_freq32[i], sin32[i], cos32[i]);
+    }
+}
+
+// Adjacent-pair interleaved RoPE matching apply_rotary_pos_emb_interleave (rotates 64 dims in-place).
+[[gnu::noinline, gnu::optimize("O2")]] static void csa_apply_interleave_rope64_o2(
+    float *vec64, const float *cos32, const float *sin32) {
+    for (uint32_t i = 0u; i < 32u; ++i) {
+        const float xe = vec64[2u * i + 0u];
+        const float xo = vec64[2u * i + 1u];
+        const float c = cos32[i];
+        const float s = sin32[i];
+        vec64[2u * i + 0u] = xe * c - xo * s;
+        vec64[2u * i + 1u] = xo * c + xe * s;
+    }
+}
+
+[[gnu::noinline, gnu::optimize("O2")]] static void csa_layernorm_128_o2(
+    float *x, const float *w, const float *b, float eps) {
+    float mean = 0.0f;
+    for (uint32_t i = 0u; i < 128u; ++i) mean += x[i];
+    mean *= (1.0f / 128.0f);
+    float var = 0.0f;
+    for (uint32_t i = 0u; i < 128u; ++i) {
+        const float d = x[i] - mean;
+        var += d * d;
+    }
+    const float inv_std = ds_math::fast_rsqrt(var * (1.0f / 128.0f) + eps);
+    for (uint32_t i = 0u; i < 128u; ++i) {
+        x[i] = (x[i] - mean) * inv_std * w[i] + b[i];
+    }
+}
+
+// Absorbed Q_nope[128] @ w_kc[128, 512] (BF16) -> q_abs[512] FP32
+[[gnu::noinline, gnu::optimize("O2")]] static void csa_absorb_q_o2(
+    const float *q_pass128, const uint16_t *w_kc_bf16, float *q_abs512) {
+    for (uint32_t r = 0u; r < LING_FW_KV_LORA; ++r) q_abs512[r] = 0.0f;
+    for (uint32_t d = 0u; d < LING_FW_QK_NOPE; ++d) {
+        const float qd = q_pass128[d];
+        const uint16_t *wr = w_kc_bf16 + d * LING_FW_KV_LORA;
+        for (uint32_t r = 0u; r < LING_FW_KV_LORA; ++r) {
+            q_abs512[r] += qd * ds_math::bf16_to_f32(wr[r]);
+        }
+    }
+}
+
+// Absorbed context[512] @ w_vc[512, 128] (BF16) * gate -> head_out[128] BF16
+[[gnu::noinline, gnu::optimize("O2")]] static void csa_project_v_gated_o2(
+    const float *ctx512, const uint16_t *w_vc_bf16, float gate_val, uint16_t *out128_bf16) {
+    float acc[LING_FW_QK_NOPE];
+    for (uint32_t d = 0u; d < LING_FW_QK_NOPE; ++d) acc[d] = 0.0f;
+    for (uint32_t r = 0u; r < LING_FW_KV_LORA; ++r) {
+        const float cr = ctx512[r];
+        const uint16_t *wr = w_vc_bf16 + r * LING_FW_QK_NOPE;
+        for (uint32_t d = 0u; d < LING_FW_QK_NOPE; ++d) {
+            acc[d] += cr * ds_math::bf16_to_f32(wr[d]);
+        }
+    }
+    for (uint32_t d = 0u; d < LING_FW_QK_NOPE; ++d) {
+        out128_bf16[d] = ds_math::f32_to_bf16(acc[d] * gate_val);
+    }
+}
+
+[[gnu::noinline, gnu::optimize("O2")]] static float csa_idx_score_blk_o2(
+    const float *q_idx_32x128, const float *w_idx32, const uint16_t *k_blk_128) {
+    float kf[128];
+    for (uint32_t d = 0u; d < 128u; ++d) kf[d] = ds_math::bf16_to_f32(k_blk_128[d]);
+    float total = 0.0f;
+    for (uint32_t h = 0u; h < LING_FW_IDX_HEADS; ++h) {
+        const float *qh = q_idx_32x128 + h * 128u;
+        float dot = 0.0f;
+        for (uint32_t d = 0u; d < 128u; ++d) dot += qh[d] * kf[d];
+        if (dot > 0.0f) total += dot * w_idx32[h];
+    }
+    return total;
+}
+
+[[gnu::noinline, gnu::optimize("Os")]] static void ling_run_csa_layer(uint32_t layer_idx, uint32_t pos) {
+    const volatile LingDecodeConfig &c = cfg_ro();
+    const volatile LingLayerDesc &ld = layer_desc(layer_idx);
+    const uint32_t rank = c.core_rank;
+    const uint32_t nc = c.num_cores;
+
+    // 1. Load residual x[4096], input_norm, csa_meta -> h_norm[4096] BF16 -> mcast
+    if (rank == 0u) {
+        noc0_read_sync(c.dram_noc0[0], c.x_dram_addr, kCsaL1X, LING_FW_DIM * 2u);
+        noc0_read_sync(c.dram_noc0[0], ld.input_norm_addr, LING_L1_SCRATCH_ADDR, LING_FW_DIM * 4u);
+        ling_rmsnorm_bf16_o2((const uint16_t *)kCsaL1X, (const float *)LING_L1_SCRATCH_ADDR,
+                             (uint16_t *)kCsaL1HNorm, LING_FW_DIM, 1.0e-6f);
+        noc0_read_sync(c.dram_noc0[0], ld.csa_meta_addr, kCsaL1Meta, 2848u * 4u);
+        FENCE();
+        noc0_mcast_all(kCsaL1HNorm, kCsaL1HNorm, LING_FW_DIM * 2u, false);
+    }
+    sync_chip();
+
+    // 2. q_a [1536, 4096] & kv_a [576, 4096] BFP8
+    ling_mvmul_generic(ld.csa_qa_addr, LING_FW_Q_LORA, LING_FW_DIM, kCsaL1HNorm, kCsaL1QLoraF, false, false, 0u);
+    ling_mvmul_generic(ld.csa_kva_addr, LING_FW_CSA_KV_DIM, LING_FW_DIM, kCsaL1HNorm, kCsaL1KvF, false, false, 0u);
+
+    // 3. Lead Core 0: q_a_layernorm, kv_a_layernorm, RoPE(pos), write KV cache, update 4:1 CSA indexer cache, head gates
+    const uint32_t total_toks = pos + 1u;
+    const bool run_sparse_idx = (total_toks >= (LING_FW_IDX_BUDGET + 1u) * LING_FW_IDX_RATIO);
+    if (rank == 0u) {
+        const auto *qa_nw = (const float *)kCsaL1Meta;
+        const auto *kva_nw = qa_nw + LING_FW_Q_LORA;
+        const auto *kn_w = kva_nw + LING_FW_KV_LORA;
+        const auto *kn_b = kn_w + LING_FW_IDX_DIM;
+        const auto *ape = kn_b + LING_FW_IDX_DIM;
+        const auto *inv_freq = ape + LING_FW_IDX_RATIO * LING_FW_IDX_DIM;
+
+        auto *cos32 = (float *)kCsaL1CosSin;
+        float *sin32 = cos32 + 32u;
+        csa_compute_rope_32_o2(pos, inv_freq, cos32, sin32);
+
+        // q_a_layernorm -> BF16
+        ling_rmsnorm_f32_to_bf16_o2((const float *)kCsaL1QLoraF, qa_nw, (uint16_t *)kCsaL1QLoraB,
+                                    LING_FW_Q_LORA, 1.0e-6f);
+        // kv_a_layernorm (512) + k_rot (64) interleaved RoPE -> BF16 [576] -> write csa_kv_cache[pos]
+        ling_rmsnorm_f32_to_bf16_o2((const float *)kCsaL1KvF, kva_nw, (uint16_t *)kCsaL1KvB,
+                                    LING_FW_KV_LORA, 1.0e-6f);
+        auto *krot = (float *)kCsaL1KvF + LING_FW_KV_LORA;
+        csa_apply_interleave_rope64_o2(krot, cos32, sin32);
+        auto *kv_dst = (uint16_t *)kCsaL1KvB + LING_FW_KV_LORA;
+        for (uint32_t d = 0u; d < LING_FW_QK_ROPE; ++d) kv_dst[d] = ds_math::f32_to_bf16(krot[d]);
+        FENCE();
+        noc0_write_sync(c.dram_noc0[pos & 7u], ld.csa_kv_cache_addr + (pos >> 3) * (LING_FW_CSA_KV_DIM * 2u),
+                        kCsaL1KvB, LING_FW_CSA_KV_DIM * 2u);
+
+        // Head-wise sigmoid gate: g_proj [16, 4096] BF16
+        noc0_read_sync(c.dram_noc0[0], ld.csa_gproj_addr, LING_L1_SCRATCH_ADDR,
+                       LING_FW_CSA_HEADS_CHIP * LING_FW_DIM * 2u);
+        ling_bf16_matvec_o2((const uint16_t *)LING_L1_SCRATCH_ADDR, (const uint16_t *)kCsaL1HNorm,
+                            (float *)kCsaL1Gates, LING_FW_CSA_HEADS_CHIP, LING_FW_DIM);
+        auto *gp = (float *)kCsaL1Gates;
+        for (uint32_t h = 0u; h < LING_FW_CSA_HEADS_CHIP; ++h) gp[h] = ds_math::fast_sigmoid(gp[h]);
+
+        // 4:1 Gated-Pooling Indexer feature cache (wk [128,4096], wk_gate [128,4096] BF16)
+        // idx_ring layout (2,304 B on ch0): raw_k[4][128] BF16 (1024 B) | raw_g[4][128] BF16 (1024 B) | blk_cs[64] FP32 (256 B)
+        const uint32_t slot = pos & 3u;
+        if (slot > 0u) {
+            noc0_read_sync(c.dram_noc0[0], ld.csa_idx_ring_addr, kCsaL1IdxRing, 2304u);
+        }
+        auto *ring_k = (uint16_t *)kCsaL1IdxRing;
+        auto *ring_g = ring_k + 4u * LING_FW_IDX_DIM;
+        auto *ring_cs = (float *)(ring_g + 4u * LING_FW_IDX_DIM);
+        if (slot == 0u) {
+            memcpy((void *)ring_cs, (const void *)cos32, 256u);
+        }
+        // Compute wk(h_norm) & wk_gate(h_norm) in chunks of 16 rows (16 * 4096 * 2 = 128 KiB <= 220 KiB scratch)
+        float raw_k_f[LING_FW_IDX_DIM];
+        float raw_g_f[LING_FW_IDX_DIM];
+        for (uint32_t r0 = 0u; r0 < LING_FW_IDX_DIM; r0 += 16u) {
+            noc0_read_sync(c.dram_noc0[0], ld.csa_idx_wk_addr + r0 * LING_FW_DIM * 2u, LING_L1_SCRATCH_ADDR,
+                           16u * LING_FW_DIM * 2u);
+            ling_bf16_matvec_o2((const uint16_t *)LING_L1_SCRATCH_ADDR, (const uint16_t *)kCsaL1HNorm,
+                                raw_k_f + r0, 16u, LING_FW_DIM);
+            noc0_read_sync(c.dram_noc0[0], ld.csa_idx_wkg_addr + r0 * LING_FW_DIM * 2u, LING_L1_SCRATCH_ADDR,
+                           16u * LING_FW_DIM * 2u);
+            ling_bf16_matvec_o2((const uint16_t *)LING_L1_SCRATCH_ADDR, (const uint16_t *)kCsaL1HNorm,
+                                raw_g_f + r0, 16u, LING_FW_DIM);
+        }
+        for (uint32_t d = 0u; d < LING_FW_IDX_DIM; ++d) {
+            ring_k[slot * LING_FW_IDX_DIM + d] = ds_math::f32_to_bf16(raw_k_f[d]);
+            ring_g[slot * LING_FW_IDX_DIM + d] = ds_math::f32_to_bf16(raw_g_f[d]);
+        }
+        FENCE();
+        noc0_write_sync(c.dram_noc0[0], ld.csa_idx_ring_addr, kCsaL1IdxRing, 2304u);
+
+        // If this token completes a 4-token block, pool -> LayerNorm -> leading-64 RoPE -> write idx_blk_keys[blk]!
+        if (slot == 3u) {
+            float pooled[LING_FW_IDX_DIM];
+            for (uint32_t d = 0u; d < LING_FW_IDX_DIM; ++d) {
+                float lg[4];
+                float mx = -1.0e30f;
+                for (uint32_t r = 0u; r < 4u; ++r) {
+                    lg[r] = ds_math::bf16_to_f32(ring_g[r * LING_FW_IDX_DIM + d]) + ape[r * LING_FW_IDX_DIM + d];
+                    if (lg[r] > mx) mx = lg[r];
+                }
+                float ex[4];
+                float s_ex = 0.0f;
+                for (uint32_t r = 0u; r < 4u; ++r) {
+                    ex[r] = ds_math::fast_exp(lg[r] - mx);
+                    s_ex += ex[r];
+                }
+                const float inv_s = ds_math::fast_rcp(s_ex);
+                float p_acc = 0.0f;
+                for (uint32_t r = 0u; r < 4u; ++r) {
+                    p_acc += ds_math::bf16_to_f32(ring_k[r * LING_FW_IDX_DIM + d]) * (ex[r] * inv_s);
+                }
+                pooled[d] = ds_math::bf16_to_f32(ds_math::f32_to_bf16(p_acc));
+            }
+            csa_layernorm_128_o2(pooled, kn_w, kn_b, 1.0e-6f);
+            csa_apply_interleave_rope64_o2(pooled, ring_cs, ring_cs + 32u);
+            auto *blk_bf = (uint16_t *)LING_L1_SCRATCH_ADDR;
+            for (uint32_t d = 0u; d < LING_FW_IDX_DIM; ++d) blk_bf[d] = ds_math::f32_to_bf16(pooled[d]);
+            FENCE();
+            const uint32_t blk = pos >> 2;
+            noc0_write_sync(c.dram_noc0[blk & 7u], ld.csa_idx_blk_addr + (blk >> 3) * (LING_FW_IDX_DIM * 2u),
+                            LING_L1_SCRATCH_ADDR, LING_FW_IDX_DIM * 2u);
+        }
+
+        if (run_sparse_idx) {
+            // weights_proj [32, 4096] BF16 -> 2 chunks of 16 rows
+            auto *wp = (float *)kCsaL1IdxWp;
+            for (uint32_t r0 = 0u; r0 < LING_FW_IDX_HEADS; r0 += 16u) {
+                noc0_read_sync(c.dram_noc0[0], ld.csa_idx_wp_addr + r0 * LING_FW_DIM * 2u, LING_L1_SCRATCH_ADDR,
+                               16u * LING_FW_DIM * 2u);
+                ling_bf16_matvec_o2((const uint16_t *)LING_L1_SCRATCH_ADDR, (const uint16_t *)kCsaL1HNorm,
+                                    wp + r0, 16u, LING_FW_DIM);
+            }
+        }
+        FENCE();
+        noc0_mcast_all(kCsaL1QLoraB, kCsaL1QLoraB, LING_FW_Q_LORA * 2u, false);
+    }
+    sync_chip();
+
+    // 4. q_b [3072, 1536]/chip BFP8 -> kCsaL1QStates
+    ling_mvmul_generic(ld.csa_qb_addr, LING_FW_CSA_HEADS_CHIP * LING_FW_QK_HEAD_DIM, LING_FW_Q_LORA,
+                       kCsaL1QLoraB, kCsaL1QStates, false, false, 0u);
+
+    // 5. Optional Sparse Indexer Top-512 Block Selection (active when total_toks >= 2052!)
+    if (run_sparse_idx) {
+        ling_mvmul_generic(ld.csa_idx_wqb_addr, LING_FW_IDX_HEADS * LING_FW_IDX_DIM, LING_FW_Q_LORA,
+                           kCsaL1QLoraB, kCsaL1QIdx, false, false, 0u);
+        if (rank == 0u) {
+            const auto *cos32 = (const float *)kCsaL1CosSin;
+            const float *sin32 = cos32 + 32u;
+            auto *qi = (float *)kCsaL1QIdx;
+            for (uint32_t h = 0u; h < LING_FW_IDX_HEADS; ++h) {
+                csa_apply_interleave_rope64_o2(qi + h * LING_FW_IDX_DIM, cos32, sin32);
+            }
+            FENCE();
+            noc0_mcast_all(kCsaL1QIdx, kCsaL1QIdx, LING_FW_IDX_HEADS * LING_FW_IDX_DIM * 4u, false);
+            noc0_mcast_all(kCsaL1IdxWp, kCsaL1IdxWp, LING_FW_IDX_HEADS * 4u, false);
+        }
+        sync_chip();
+
+        const uint32_t n_blks = total_toks >> 2;
+        const auto *qi = (const float *)kCsaL1QIdx;
+        const auto *wp = (const float *)kCsaL1IdxWp;
+        auto *scores = (float *)kCsaL1BlkScr;
+        for (uint32_t blk = rank; blk < n_blks; blk += nc) {
+            noc0_read_sync(c.dram_noc0[blk & 7u], ld.csa_idx_blk_addr + (blk >> 3) * (LING_FW_IDX_DIM * 2u),
+                           LING_L1_SCRATCH_ADDR, LING_FW_IDX_DIM * 2u);
+            const float sc = csa_idx_score_blk_o2(qi, wp, (const uint16_t *)LING_L1_SCRATCH_ADDR);
+            scores[blk] = sc;
+            if (rank > 0u) {
+                FENCE();
+                noc0_write_sync(c.lead_coord, kCsaL1BlkScr + blk * 4u, kCsaL1BlkScr + blk * 4u, 4u);
+            }
+        }
+        sync_chip();
+
+        if (rank == 0u) {
+            // Select top-512 blocks via simple O(n_blks) min-heap of size 512 in L1 scratch (0 stack!)
+            auto *heap_idx = (uint32_t *)(LING_L1_SCRATCH_ADDR + 0x28000u);
+            auto *heap_val = (float *)(LING_L1_SCRATCH_ADDR + 0x28800u);
+            for (uint32_t i = 0u; i < LING_FW_IDX_BUDGET; ++i) {
+                heap_idx[i] = i;
+                heap_val[i] = scores[i];
+            }
+            auto sift_down = [&](uint32_t i) {
+                for (;;) {
+                    uint32_t l = (i << 1) + 1u;
+                    if (l >= LING_FW_IDX_BUDGET) break;
+                    uint32_t sm = l;
+                    if (l + 1u < LING_FW_IDX_BUDGET && heap_val[l + 1u] < heap_val[l]) sm = l + 1u;
+                    if (heap_val[i] <= heap_val[sm]) break;
+                    const float tv = heap_val[i]; heap_val[i] = heap_val[sm]; heap_val[sm] = tv;
+                    const uint32_t ti = heap_idx[i]; heap_idx[i] = heap_idx[sm]; heap_idx[sm] = ti;
+                    i = sm;
+                }
+            };
+            for (int32_t i = int32_t(LING_FW_IDX_BUDGET / 2u) - 1; i >= 0; --i) sift_down(uint32_t(i));
+            for (uint32_t b = LING_FW_IDX_BUDGET; b < n_blks; ++b) {
+                if (scores[b] > heap_val[0]) {
+                    heap_val[0] = scores[b];
+                    heap_idx[0] = b;
+                    sift_down(0u);
+                }
+            }
+            auto *sel = (uint32_t *)kCsaL1SelToks;
+            uint32_t n_sel = 0u;
+            for (uint32_t i = 0u; i < LING_FW_IDX_BUDGET; ++i) {
+                const uint32_t b0 = heap_idx[i] << 2;
+                sel[1u + n_sel++] = b0 + 0u;
+                sel[1u + n_sel++] = b0 + 1u;
+                sel[1u + n_sel++] = b0 + 2u;
+                sel[1u + n_sel++] = b0 + 3u;
+            }
+            for (uint32_t t = n_blks << 2; t < total_toks; ++t) {
+                sel[1u + n_sel++] = t;
+            }
+            sel[0] = n_sel;
+            FENCE();
+            noc0_mcast_all(kCsaL1SelToks, kCsaL1SelToks, (1u + n_sel) * 4u, false);
+        }
+        sync_chip();
+    } else if (rank == 0u) {
+        auto *sel = (uint32_t *)kCsaL1SelToks;
+        sel[0] = total_toks;
+        for (uint32_t t = 0u; t < total_toks; ++t) sel[1u + t] = t;
+        FENCE();
+        noc0_mcast_all(kCsaL1SelToks, kCsaL1SelToks, (1u + total_toks) * 4u, false);
+    }
+    sync_chip();
+
+    // Broadcast q_states, cos32/sin32, and head gates to all cores
+    if (rank == 0u) {
+        noc0_mcast_all(kCsaL1QStates, kCsaL1QStates, LING_FW_CSA_HEADS_CHIP * LING_FW_QK_HEAD_DIM * 4u, false);
+        noc0_mcast_all(kCsaL1Gates, kCsaL1Gates, 512u, false);
+    }
+    sync_chip();
+
+    // 6. Parallel Per-Head Absorbed Sparse Latent MQA across active cores (16 heads/chip)
+    const auto *sel_buf = (const uint32_t *)kCsaL1SelToks;
+    const uint32_t n_sel = sel_buf[0];
+    const uint32_t *sel_toks = sel_buf + 1u;
+    const auto *cos32 = (const float *)kCsaL1CosSin;
+    const float *sin32 = cos32 + 32u;
+    const auto *gates = (const float *)kCsaL1Gates;
+    constexpr float kAttnScale = 0.07216878364870323f; // 1 / sqrt(192)
+
+    for (uint32_t h = rank; h < LING_FW_CSA_HEADS_CHIP; h += nc) {
+        const auto *qh_in = (const float *)kCsaL1QStates + h * LING_FW_QK_HEAD_DIM;
+        float q_rot[LING_FW_QK_ROPE];
+        for (uint32_t d = 0u; d < LING_FW_QK_ROPE; ++d) q_rot[d] = qh_in[LING_FW_QK_NOPE + d];
+        csa_apply_interleave_rope64_o2(q_rot, cos32, sin32);
+
+        // Load w_kc[h] [128, 512] BF16 (128 KiB) -> LING_L1_SCRATCH_ADDR & absorb q_pass (in L1 scratch +160 KiB)
+        const uint32_t h_ch = h & 7u;
+        const uint32_t h_off = (h >> 3) * 131072u;
+        noc0_read_sync(c.dram_noc0[h_ch], ld.csa_wkc_addr + h_off, LING_L1_SCRATCH_ADDR, 131072u);
+        auto *q_abs = (float *)(LING_L1_SCRATCH_ADDR + 0x28000u);
+        csa_absorb_q_o2(qh_in, (const uint16_t *)LING_L1_SCRATCH_ADDR, q_abs);
+
+        // Online softmax over selected tokens
+        float m_max = -1.0e30f;
+        float l_sum = 0.0f;
+        auto *ctx = (float *)(LING_L1_SCRATCH_ADDR + 0x28800u);
+        for (uint32_t r = 0u; r < LING_FW_KV_LORA; ++r) ctx[r] = 0.0f;
+
+        // Read KV rows in mini-batches of 16 tokens (16 * 1,152 B = 18,432 B) into LING_L1_SCRATCH_ADDR
+        for (uint32_t i0 = 0u; i0 < n_sel; i0 += 16u) {
+            const uint32_t sub = ((n_sel - i0) > 16u) ? 16u : (n_sel - i0);
+            uint32_t rd_i = PHYS_RD32(kNoc0RdResp);
+            for (uint32_t j = 0u; j < sub; ++j) {
+                const uint32_t t = sel_toks[i0 + j];
+                noc0_read_chunked(c.dram_noc0[t & 7u], ld.csa_kv_cache_addr + (t >> 3) * (LING_FW_CSA_KV_DIM * 2u),
+                                  LING_L1_SCRATCH_ADDR + j * (LING_FW_CSA_KV_DIM * 2u),
+                                  LING_FW_CSA_KV_DIM * 2u, 0u, rank & 3u, rd_i);
+            }
+            while ((int32_t)(PHYS_RD32(kNoc0RdResp) - rd_i) < 0 || !noc_id_idle(kNoc0, 0u)) {}
+            FENCE();
+
+            for (uint32_t j = 0u; j < sub; ++j) {
+                const auto *kv_j = (const uint16_t *)(LING_L1_SCRATCH_ADDR + j * (LING_FW_CSA_KV_DIM * 2u));
+                float dot = 0.0f;
+                for (uint32_t r = 0u; r < LING_FW_KV_LORA; ++r) dot += q_abs[r] * ds_math::bf16_to_f32(kv_j[r]);
+                for (uint32_t r = 0u; r < LING_FW_QK_ROPE; ++r) {
+                    dot += q_rot[r] * ds_math::bf16_to_f32(kv_j[LING_FW_KV_LORA + r]);
+                }
+                const float logit = dot * kAttnScale;
+                if (logit > m_max) {
+                    const float corr = (l_sum > 0.0f) ? ds_math::fast_exp(m_max - logit) : 0.0f;
+                    m_max = logit;
+                    l_sum = l_sum * corr + 1.0f;
+                    for (uint32_t r = 0u; r < LING_FW_KV_LORA; ++r) {
+                        ctx[r] = ctx[r] * corr + ds_math::bf16_to_f32(kv_j[r]);
+                    }
+                } else {
+                    const float p = ds_math::fast_exp(logit - m_max);
+                    l_sum += p;
+                    for (uint32_t r = 0u; r < LING_FW_KV_LORA; ++r) {
+                        ctx[r] += p * ds_math::bf16_to_f32(kv_j[r]);
+                    }
+                }
+            }
+        }
+        const float inv_l = (l_sum > 0.0f) ? ds_math::fast_rcp(l_sum) : 0.0f;
+        for (uint32_t r = 0u; r < LING_FW_KV_LORA; ++r) ctx[r] *= inv_l;
+
+        // Load w_vc[h] [512, 128] BF16 (128 KiB) -> LING_L1_SCRATCH_ADDR & project + head-wise sigmoid gate
+        noc0_read_sync(c.dram_noc0[h_ch], ld.csa_wvc_addr + h_off, LING_L1_SCRATCH_ADDR, 131072u);
+        auto *out_h = (uint16_t *)(kCsaL1OutBf + h * LING_FW_QK_NOPE * 2u);
+        csa_project_v_gated_o2(ctx, (const uint16_t *)LING_L1_SCRATCH_ADDR, gates[h], out_h);
+        FENCE();
+        if (rank > 0u) {
+            noc0_write_sync(c.lead_coord, kCsaL1OutBf + h * LING_FW_QK_NOPE * 2u,
+                            kCsaL1OutBf + h * LING_FW_QK_NOPE * 2u, LING_FW_QK_NOPE * 2u);
+        }
+    }
+    sync_chip();
+
+    // 7. dense [4096, 2048]/chip BFP8 -> optional ERISC1 AR -> residual add into x_dram_addr!
+    ling_mvmul_generic(ld.csa_dense_addr, LING_FW_DIM, LING_FW_KDA_PROJ_CHIP, kCsaL1OutBf, LING_L1_SCRATCH_ADDR,
+                       c.num_chips > 1u, true, 0u);
+    if (rank == 0u) {
+        ling_add_residual_bf16_o2((uint16_t *)kCsaL1X, (const float *)LING_L1_SCRATCH_ADDR, LING_FW_DIM);
+        FENCE();
+        noc0_write_sync(c.dram_noc0[0], c.x_dram_addr, kCsaL1X, LING_FW_DIM * 2u);
+    }
+    sync_chip();
+}
+
+} // namespace

@@ -476,3 +476,59 @@ def rules(ctx):
              cmd=['g++', *compile_opts, '_out/test_ds_c_api.o', '-L_out', '-lds_regen',
                   '-Wl,-rpath,$ORIGIN', '-o', '_out/test-ds-c-api'])
     # --- /DEEPSEEK_V41_STORE ---
+
+    # --- LING_33_FLASH ---
+    for lg_file in ('ling_pack.cpp', 'ling_pack_cli.cpp', 'test_ling_pack.cpp'):
+        lg_obj = f'_out/{lg_file.replace(".cpp", ".o")}'
+        ctx.rule(lg_obj, f'src/{lg_file}',
+                 cmd=['g++', *compile_opts, '-march=native', '-Wno-psabi', '-MMD', '-c', f'src/{lg_file}', '-o', lg_obj],
+                 depfile=lg_obj.replace('.o', '.d'))
+    ling_pack_common = ['_out/ling_pack.o', '_out/ds_safetensors.o', '_out/requant.o', '_out/yyjson.o']
+    ctx.rule('_out/ling-pack-stream', ['_out/ling_pack_cli.o', *ling_pack_common],
+             cmd=['g++', *compile_opts, '_out/ling_pack_cli.o', *ling_pack_common, '-o', '_out/ling-pack-stream', '-lpthread'])
+    ctx.rule('_out/test-ling-pack', ['_out/test_ling_pack.o', *ling_pack_common],
+             cmd=['g++', *compile_opts, '_out/test_ling_pack.o', *ling_pack_common, '-o', '_out/test-ling-pack', '-lpthread'])
+
+    add_fw_bin_inc(
+        'brisc_ling_dec',
+        ['src/brisc_entry.S', 'src/brisc_ling_dec.cpp', 'src/brisc_nc_dec.ld'],
+        [sfpi_gxx, *sfpi_opts, '-Isrc', '-MMD', '-MF', '_out/brisc_ling_dec.d', '-nostdlib',
+         '-Wl,-T,src/brisc_nc_dec.ld', '-Wl,--no-warn-rwx-segments',
+         '-o', '_out/brisc_ling_dec.elf', 'src/brisc_entry.S', 'src/brisc_ling_dec.cpp'],
+    )
+    ling_fw_incs = ['_out/brisc_ling_dec.inc']
+    for role, risc_id, base_addr, limit_addr, stack_top in (
+        ('ncrisc', 1, '0x157000', '0x15C000', '0xFFB02000'),
+        ('trisc0', 2, '0x15C000', '0x163000', '0xFFB01000'),
+        ('trisc1', 3, '0x163000', '0x170000', '0xFFB01000'),
+        ('trisc2', 4, '0x170000', '0x177000', '0xFFB01000'),
+    ):
+        w_name = f'worker_ling_dec_{role}'
+        ling_fw_incs.append(f'_out/{w_name}.inc')
+        add_fw_bin_inc(
+            w_name,
+            ['src/worker_5r_entry.S', 'src/worker_ling_dec.cpp', 'src/worker_5r_dec.ld'],
+            [sfpi_gxx, *sfpi_opts, '-Isrc', f'-DLING_WORKER_RISC={risc_id}',
+             f'-DWORKER_5R_STACK_TOP={stack_top}', '-MMD', '-MF', f'_out/{w_name}.d',
+             '-nostdlib', '-Wl,-T,src/worker_5r_dec.ld', f'-Wl,--defsym=WORKER_5R_BASE={base_addr}',
+             f'-Wl,--defsym=WORKER_5R_LIMIT={limit_addr}',
+             '-Wl,--no-warn-rwx-segments', '-o', f'_out/{w_name}.elf',
+             'src/worker_5r_entry.S', 'src/worker_ling_dec.cpp'],
+        )
+    ctx.rule('_out/test_ling_sim.o', ['src/test_ling_sim.cpp', *ling_fw_incs],
+             cmd=['g++', *compile_opts, '-MMD', '-c', 'src/test_ling_sim.cpp', '-o', '_out/test_ling_sim.o'],
+             depfile='_out/test_ling_sim.d')
+    ling_sim_objs = ['_out/test_ling_sim.o', '_out/ling_pack.o', '_out/tt_backend.o', '_out/tensor.o',
+                     '_out/requant.o', '_out/unicode.o', '_out/tt_matvec_v3.o', '_out/tt_matvec_v4.o',
+                     '_out/ds_safetensors.o', '_out/yyjson.o', '_out/json.o']
+    ctx.rule('_out/test-ling-sim', ling_sim_objs,
+             cmd=['g++', *compile_opts, *ling_sim_objs, '-o', '_out/test-ling-sim', '-ldl', '-lpthread'])
+    ctx.rule('_out/test_ling_4chip.o', ['src/test_ling_4chip.cpp', *ling_fw_incs],
+             cmd=['g++', *compile_opts, '-MMD', '-c', 'src/test_ling_4chip.cpp', '-o', '_out/test_ling_4chip.o'],
+             depfile='_out/test_ling_4chip.d')
+    ling_4chip_objs = ['_out/test_ling_4chip.o', '_out/ling_pack.o', '_out/tt_backend.o', '_out/tensor.o',
+                       '_out/requant.o', '_out/unicode.o', '_out/tt_matvec_v3.o', '_out/tt_matvec_v4.o',
+                       '_out/ds_safetensors.o', '_out/yyjson.o', '_out/json.o']
+    ctx.rule('_out/test-ling-4chip', ling_4chip_objs,
+             cmd=['g++', *compile_opts, *ling_4chip_objs, '-o', '_out/test-ling-4chip', '-ldl', '-lpthread'])
+    # --- /LING_33_FLASH ---

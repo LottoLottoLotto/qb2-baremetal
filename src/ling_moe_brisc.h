@@ -1,0 +1,287 @@
+// SPDX-FileCopyrightText: 2026 Tenstorrent USA, Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// Bare-metal 4-chip Blackhole 512-Expert Top-8 MoE (with Hardware K-BFP4 + row_alpha OR BFP8_b)
+// + Shared Expert + Dense FFN kernel for Ling-3.3-flash.
+// Exact match to modeling_bailing_moe_v3_3.py::BailingMoeV3Gate (sigmoid + expert_bias +
+// group_limited_topk(n_group=8, topk_group=4, top_k=8) * 2.5) & BailingMoeV3SparseMoeBlock
+// (including optional swiglu_limit=10 on layers 64..71 via LING_LAYER_FLAG_SWIGLU_CLAMP10).
+#pragma once
+
+namespace {
+
+// L1 layout inside LING_L1_ACT_ADDR (512 KiB) during MoE layer:
+//   0x040000..0x042000 ( 8 KiB): x_bf16[4096] residual
+//   0x042000..0x044000 ( 8 KiB): h_norm[4096] BF16
+//   0x044000..0x048000 (16 KiB): ffn_acc[4096] FP32
+//   0x048000..0x049000 ( 4 KiB): router_logits[512] FP32 (2 KiB) + router_bias[512] FP32 (2 KiB)
+//   0x049000..0x04A000 ( 4 KiB): w1_out[320] FP32 (1280 B) + w3_out[320] FP32 (1280 B) + h_mid[320] BF16 (640 B)
+//   0x04A000..0x04F000 (20 KiB): exp_scales (alpha_gate[320] + alpha_up[320] + alpha_down[4096] = 18,944 B)
+//   0x050000..0x054000 (16 KiB): y_tmp[4096] FP32
+//   0x054000..0x055000 ( 4 KiB): exp_slot_table[512] uint32_t (2,048 B)
+constexpr uint32_t kMoeL1X         = LING_L1_ACT_ADDR + 0x00000u;
+constexpr uint32_t kMoeL1HNorm     = LING_L1_ACT_ADDR + 0x02000u;
+constexpr uint32_t kMoeL1Acc       = LING_L1_ACT_ADDR + 0x04000u;
+constexpr uint32_t kMoeL1RtrLogits = LING_L1_ACT_ADDR + 0x08000u;
+constexpr uint32_t kMoeL1RtrBias   = LING_L1_ACT_ADDR + 0x08800u;
+constexpr uint32_t kMoeL1W1Out     = LING_L1_ACT_ADDR + 0x09000u;
+constexpr uint32_t kMoeL1W3Out     = LING_L1_ACT_ADDR + 0x09600u;
+constexpr uint32_t kMoeL1HMid      = LING_L1_ACT_ADDR + 0x09C00u;
+constexpr uint32_t kMoeL1Scales    = LING_L1_ACT_ADDR + 0x0A000u;
+constexpr uint32_t kMoeL1YTmp      = LING_L1_ACT_ADDR + 0x10000u;
+constexpr uint32_t kMoeL1ExpTbl    = LING_L1_ACT_ADDR + 0x14000u;
+
+// Exact BailingMoeV3Gate::forward: sigmoid + bias + group_limited_topk(8, 4, 8) + norm * 2.5
+[[gnu::noinline, gnu::optimize("O2")]] static void ling_router_group_topk_o2(
+    const float *logits, const float *bias, uint16_t picks[LING_FW_TOP_K], float weights[LING_FW_TOP_K]) {
+    auto *scores = (float *)LING_L1_SCRATCH_ADDR;
+    auto *routing = (float *)(LING_L1_SCRATCH_ADDR + 2048u);
+    for (uint32_t e = 0u; e < LING_FW_NUM_EXPERTS; ++e) {
+        const float sc = ds_math::fast_sigmoid(logits[e]);
+        scores[e] = sc;
+        routing[e] = sc + bias[e];
+    }
+
+    // 1. Group scores = sum of top-2 routing scores within each of the 8 groups of 64 experts
+    float g_scores[LING_FW_N_GROUP];
+    constexpr uint32_t kPerGrp = LING_FW_NUM_EXPERTS / LING_FW_N_GROUP; // 64
+    for (uint32_t g = 0u; g < LING_FW_N_GROUP; ++g) {
+        float m1 = -1.0e30f, m2 = -1.0e30f;
+        const uint32_t e0 = g * kPerGrp;
+        for (uint32_t i = 0u; i < kPerGrp; ++i) {
+            const float v = routing[e0 + i];
+            if (v > m1) {
+                m2 = m1;
+                m1 = v;
+            } else if (v > m2) {
+                m2 = v;
+            }
+        }
+        g_scores[g] = m1 + m2;
+    }
+
+    // 2. Select top-4 groups
+    uint8_t grp_ok[LING_FW_N_GROUP]{};
+    for (uint32_t k = 0u; k < LING_FW_TOPK_GROUP; ++k) {
+        uint32_t bg = 0u;
+        float bv = -1.0e30f;
+        for (uint32_t g = 0u; g < LING_FW_N_GROUP; ++g) {
+            if (!grp_ok[g] && g_scores[g] > bv) {
+                bv = g_scores[g];
+                bg = g;
+            }
+        }
+        grp_ok[bg] = 1u;
+    }
+
+    // 3. Select top-8 experts from the 4 winning groups
+    float w_sum = 1.0e-20f;
+    for (uint32_t k = 0u; k < LING_FW_TOP_K; ++k) {
+        uint32_t be = 0u;
+        float bv = -1.0e30f;
+        for (uint32_t g = 0u; g < LING_FW_N_GROUP; ++g) {
+            if (!grp_ok[g]) continue;
+            const uint32_t e0 = g * kPerGrp;
+            for (uint32_t i = 0u; i < kPerGrp; ++i) {
+                const uint32_t e = e0 + i;
+                if (routing[e] > bv) {
+                    bv = routing[e];
+                    be = e;
+                }
+            }
+        }
+        picks[k] = uint16_t(be);
+        weights[k] = scores[be];
+        w_sum += scores[be];
+        routing[be] = -1.0e30f;
+    }
+
+    // 4. Normalize and multiply by routed_scaling_factor = 2.5f
+    const float scale = 2.5f * ds_math::fast_rcp(w_sum);
+    for (uint32_t k = 0u; k < LING_FW_TOP_K; ++k) {
+        weights[k] *= scale;
+    }
+}
+
+// SwiGLU with optional row-calibration scales (alpha_g, alpha_u) and optional clamp10 (L64..L71).
+// Matches modeling_bailing_moe_v3_3.py::BailingMoeV3MLP::forward exactly:
+//   gate = silu(gate * alpha_g); if clamp10: gate = min(gate, 10), up = clamp(up, -10, 10); out = bf16(gate * up)
+[[gnu::noinline, gnu::optimize("O2")]] static void ling_swiglu_scaled_o2(
+    const float *g_in, const float *u_in, const float *alpha_g, const float *alpha_u,
+    uint16_t *out_bf16, uint32_t n, bool clamp10) {
+    for (uint32_t i = 0u; i < n; ++i) {
+        const float ag = alpha_g ? alpha_g[i] : 1.0f;
+        const float au = alpha_u ? alpha_u[i] : 1.0f;
+        float gv = ds_math::fast_silu(g_in[i] * ag);
+        float uv = u_in[i] * au;
+        if (clamp10) {
+            if (gv > 10.0f) gv = 10.0f;
+            if (uv > 10.0f) uv = 10.0f;
+            else if (uv < -10.0f) uv = -10.0f;
+        }
+        out_bf16[i] = ds_math::f32_to_bf16(gv * uv);
+    }
+}
+
+[[gnu::noinline, gnu::optimize("Os")]] static void ling_run_moe_layer(uint32_t layer_idx) {
+    const volatile LingDecodeConfig &c = cfg_ro();
+    const volatile LingLayerDesc &ld = layer_desc(layer_idx);
+    const uint32_t rank = c.core_rank;
+    const bool clamp10 = (ld.flags & LING_LAYER_FLAG_SWIGLU_CLAMP10) != 0u;
+    const bool exp_bfp8 = (ld.flags & LING_LAYER_FLAG_EXP_BFP8) != 0u;
+    const uint32_t exp_wfmt = exp_bfp8 ? 0u : 1u;
+
+    // 1. Load residual x[4096] & post_attention_layernorm -> h_norm[4096] BF16 -> mcast
+    if (rank == 0u) {
+        noc0_read_sync(c.dram_noc0[0], c.x_dram_addr, kMoeL1X, LING_FW_DIM * 2u);
+        noc0_read_sync(c.dram_noc0[0], ld.post_norm_addr, LING_L1_SCRATCH_ADDR, LING_FW_DIM * 4u);
+        ling_rmsnorm_bf16_o2((const uint16_t *)kMoeL1X, (const float *)LING_L1_SCRATCH_ADDR,
+                             (uint16_t *)kMoeL1HNorm, LING_FW_DIM, 1.0e-6f);
+        noc0_read_sync(c.dram_noc0[0], ld.router_bias_addr, kMoeL1RtrBias, LING_FW_NUM_EXPERTS * 4u);
+        noc0_read_sync(c.dram_noc0[0], ld.exp_table_addr, kMoeL1ExpTbl, LING_FW_NUM_EXPERTS * 4u);
+        FENCE();
+        noc0_mcast_all(kMoeL1HNorm, kMoeL1HNorm, LING_FW_DIM * 2u, false);
+    }
+    sync_chip();
+
+    // 2. Router [512, 4096] (Lossless BF16 wfmt=3 when RTR_BF16 set, else BFP8_b wfmt=0) -> group_limited_topk(8,4,8)
+    const uint32_t rtr_wfmt = (ld.flags & LING_LAYER_FLAG_RTR_BF16) ? 3u : 0u;
+    ling_mvmul_generic(ld.router_w_addr, LING_FW_NUM_EXPERTS, LING_FW_DIM, kMoeL1HNorm, kMoeL1RtrLogits,
+                       false, false, rtr_wfmt);
+    if (rank == 0u) {
+        auto *rr = (LingRouterResult *)LING_L1_SCALAR_ADDR;
+        ling_router_group_topk_o2((const float *)kMoeL1RtrLogits, (const float *)kMoeL1RtrBias,
+                                  rr->picks, rr->weights);
+        FENCE();
+        noc0_mcast_all(LING_L1_SCALAR_ADDR, LING_L1_SCALAR_ADDR, sizeof(LingRouterResult), false);
+    }
+    sync_chip();
+
+    // 3. Shared Expert (w1/w3/SwiGLU/w2, BFP8_b) -> initialize kMoeL1Acc[4096] FP32
+    ling_mvmul_generic(ld.shared_w1_addr, LING_FW_MOE_HIDDEN_CHIP, LING_FW_DIM, kMoeL1HNorm, kMoeL1W1Out,
+                       false, false, 0u);
+    ling_mvmul_generic(ld.shared_w3_addr, LING_FW_MOE_HIDDEN_CHIP, LING_FW_DIM, kMoeL1HNorm, kMoeL1W3Out,
+                       false, false, 0u);
+    if (rank == 0u) {
+        ling_swiglu_scaled_o2((const float *)kMoeL1W1Out, (const float *)kMoeL1W3Out, nullptr, nullptr,
+                              (uint16_t *)kMoeL1HMid, LING_FW_MOE_HIDDEN_CHIP, clamp10);
+        FENCE();
+    }
+    sync_chip();
+    ling_mvmul_generic(ld.shared_w2_addr, LING_FW_DIM, LING_FW_MOE_HIDDEN_CHIP, kMoeL1HMid, kMoeL1Acc,
+                       false, true, 0u);
+
+    // 4. Top-8 Routed Experts (Hardware K-BFP4 wfmt=1 + row_alpha, OR BFP8_b wfmt=0 — ZERO software weight unpack!)
+    //    Per-channel DRAM layout inside each expert slot:
+    //      w1_off = 0, w3_off = w13_ch_b, w2_off = 2 * w13_ch_b, scales_off (ch0) = 2 * w13_ch_b + w2_ch_b
+    const uint32_t tile_b = exp_bfp8 ? 272u : 144u;
+    const uint32_t w13_ch_b = 3u * LING_FW_DIM_TILES * tile_b;       // 110,592 B (BFP4) or 208,896 B (BFP8)
+    const uint32_t w2_ch_b = 32u * LING_FW_MOE_TILES_CHIP * tile_b;  //  92,160 B (BFP4) or 174,080 B (BFP8)
+
+    for (uint32_t k = 0u; k < LING_FW_TOP_K; ++k) {
+        uint32_t slot_addr = 0u;
+        float wk = 0.0f;
+        if (rank == 0u) {
+            const auto *rr = (const LingRouterResult *)LING_L1_SCALAR_ADDR;
+            const uint16_t eid = rr->picks[k];
+            wk = rr->weights[k];
+            slot_addr = ((const uint32_t *)kMoeL1ExpTbl)[eid];
+            ((volatile uint32_t *)LING_L1_SCALAR_ADDR)[16] = slot_addr;
+            FENCE();
+            noc0_mcast_all(LING_L1_SCALAR_ADDR + 64u, LING_L1_SCALAR_ADDR + 64u, 16u, false);
+        }
+        sync_chip();
+        slot_addr = ((const volatile uint32_t *)LING_L1_SCALAR_ADDR)[16];
+        if (slot_addr == 0u) continue;
+
+        const uint32_t w1_addr = slot_addr;
+        const uint32_t w3_addr = slot_addr + w13_ch_b;
+        const uint32_t w2_addr = slot_addr + 2u * w13_ch_b;
+        const uint32_t sc_addr = w2_addr + w2_ch_b;
+
+        ling_mvmul_generic(w1_addr, LING_FW_MOE_HIDDEN_CHIP, LING_FW_DIM, kMoeL1HNorm, kMoeL1W1Out,
+                           false, false, exp_wfmt);
+        ling_mvmul_generic(w3_addr, LING_FW_MOE_HIDDEN_CHIP, LING_FW_DIM, kMoeL1HNorm, kMoeL1W3Out,
+                           false, false, exp_wfmt);
+        if (rank == 0u) {
+            const float *ag = nullptr;
+            const float *au = nullptr;
+            if (!exp_bfp8) {
+                noc0_read_sync(c.dram_noc0[0], sc_addr, kMoeL1Scales,
+                               (LING_FW_MOE_HIDDEN_CHIP * 2u + LING_FW_DIM) * 4u);
+                ag = (const float *)kMoeL1Scales;
+                au = ag + LING_FW_MOE_HIDDEN_CHIP;
+            }
+            ling_swiglu_scaled_o2((const float *)kMoeL1W1Out, (const float *)kMoeL1W3Out, ag, au,
+                                  (uint16_t *)kMoeL1HMid, LING_FW_MOE_HIDDEN_CHIP, clamp10);
+            FENCE();
+        }
+        sync_chip();
+        ling_mvmul_generic(w2_addr, LING_FW_DIM, LING_FW_MOE_HIDDEN_CHIP, kMoeL1HMid, kMoeL1YTmp,
+                           false, true, exp_wfmt);
+        if (rank == 0u) {
+            auto *acc = (float *)kMoeL1Acc;
+            const auto *yt = (const float *)kMoeL1YTmp;
+            const float *ad = exp_bfp8 ? nullptr : ((const float *)kMoeL1Scales + LING_FW_MOE_HIDDEN_CHIP * 2u);
+            for (uint32_t d = 0u; d < LING_FW_DIM; ++d) {
+                acc[d] += yt[d] * (ad ? ad[d] : 1.0f) * wk;
+            }
+            FENCE();
+        }
+        sync_chip();
+    }
+
+    // 5. Optional 4-chip ERISC1 All-Reduce on ffn_acc[4096] -> residual add into x_dram_addr!
+    if (c.num_chips > 1u) {
+        ling_erisc_all_reduce_f32(kMoeL1Acc, LING_FW_DIM);
+    }
+    if (rank == 0u) {
+        ling_add_residual_bf16_o2((uint16_t *)kMoeL1X, (const float *)kMoeL1Acc, LING_FW_DIM);
+        FENCE();
+        noc0_write_sync(c.dram_noc0[0], c.x_dram_addr, kMoeL1X, LING_FW_DIM * 2u);
+    }
+    sync_chip();
+}
+
+// Dense FFN (L0..L3): [2560, 4096]/chip BFP8_b gate/up -> SwiGLU -> [4096, 2560]/chip BFP8_b down -> AR + residual.
+[[gnu::noinline, gnu::optimize("Os")]] static void ling_run_dense_ffn_layer(uint32_t layer_idx) {
+    const volatile LingDecodeConfig &c = cfg_ro();
+    const volatile LingLayerDesc &ld = layer_desc(layer_idx);
+    const uint32_t rank = c.core_rank;
+    const bool clamp10 = (ld.flags & LING_LAYER_FLAG_SWIGLU_CLAMP10) != 0u;
+    constexpr uint32_t kDenseW1Out = LING_L1_ACT_ADDR + 0x09000u; // 10,240 B
+    constexpr uint32_t kDenseW3Out = LING_L1_ACT_ADDR + 0x0C000u; // 10,240 B
+    constexpr uint32_t kDenseHMid  = LING_L1_ACT_ADDR + 0x0F000u; //  5,120 B
+
+    if (rank == 0u) {
+        noc0_read_sync(c.dram_noc0[0], c.x_dram_addr, kMoeL1X, LING_FW_DIM * 2u);
+        noc0_read_sync(c.dram_noc0[0], ld.post_norm_addr, LING_L1_SCRATCH_ADDR, LING_FW_DIM * 4u);
+        ling_rmsnorm_bf16_o2((const uint16_t *)kMoeL1X, (const float *)LING_L1_SCRATCH_ADDR,
+                             (uint16_t *)kMoeL1HNorm, LING_FW_DIM, 1.0e-6f);
+        FENCE();
+        noc0_mcast_all(kMoeL1HNorm, kMoeL1HNorm, LING_FW_DIM * 2u, false);
+    }
+    sync_chip();
+
+    ling_mvmul_generic(ld.shared_w1_addr, LING_FW_DENSE_HIDDEN_CHIP, LING_FW_DIM, kMoeL1HNorm, kDenseW1Out,
+                       false, false, 0u);
+    ling_mvmul_generic(ld.shared_w3_addr, LING_FW_DENSE_HIDDEN_CHIP, LING_FW_DIM, kMoeL1HNorm, kDenseW3Out,
+                       false, false, 0u);
+    if (rank == 0u) {
+        ling_swiglu_scaled_o2((const float *)kDenseW1Out, (const float *)kDenseW3Out, nullptr, nullptr,
+                              (uint16_t *)kDenseHMid, LING_FW_DENSE_HIDDEN_CHIP, clamp10);
+        FENCE();
+    }
+    sync_chip();
+
+    ling_mvmul_generic(ld.shared_w2_addr, LING_FW_DIM, LING_FW_DENSE_HIDDEN_CHIP, kDenseHMid, kMoeL1Acc,
+                       c.num_chips > 1u, true, 0u);
+    if (rank == 0u) {
+        ling_add_residual_bf16_o2((uint16_t *)kMoeL1X, (const float *)kMoeL1Acc, LING_FW_DIM);
+        FENCE();
+        noc0_write_sync(c.dram_noc0[0], c.x_dram_addr, kMoeL1X, LING_FW_DIM * 2u);
+    }
+    sync_chip();
+}
+
+} // namespace

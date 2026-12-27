@@ -458,6 +458,119 @@ const DsTensorView *DsSafetensors::find(std::string_view name) const noexcept {
     return it == tensors_.end() ? nullptr : &it->second;
 }
 
+std::vector<std::string> DsSafetensors::tensor_names() const {
+    std::vector<std::string> out;
+    out.reserve(tensors_.size());
+    for (const auto &kv : tensors_) {
+        out.push_back(kv.first);
+    }
+    std::sort(out.begin(), out.end());
+    return out;
+}
+
+bool DsSafetensors::open_file(const std::string &file_path, std::string *err) {
+    close();
+    const int fd = ::open(file_path.c_str(), O_RDONLY);
+    if (fd < 0) {
+        if (err) *err = "open(" + file_path + ") failed: " + std::strerror(errno);
+        return false;
+    }
+    struct stat st{};
+    if (::fstat(fd, &st) != 0 || st.st_size < 8) {
+        if (err) *err = "fstat(" + file_path + ") failed or file too small";
+        ::close(fd);
+        return false;
+    }
+    const size_t file_size = static_cast<size_t>(st.st_size);
+    void *mapped = ::mmap(nullptr, file_size, PROT_READ, MAP_PRIVATE, fd, 0);
+    if (mapped == MAP_FAILED) {
+        if (err) *err = "mmap(" + file_path + ") failed: " + std::strerror(errno);
+        ::close(fd);
+        return false;
+    }
+
+    Shard sh;
+    sh.path = file_path;
+    sh.fd = fd;
+    sh.base = static_cast<uint8_t *>(mapped);
+    sh.file_size = file_size;
+    shards_.push_back(sh);
+
+    const uint64_t hdr_len = load_le64(sh.base);
+    if (hdr_len > file_size - 8u) {
+        if (err) *err = "invalid safetensors header length in " + file_path;
+        close();
+        return false;
+    }
+
+    DsSha256 id_hash;
+    id_hash.update(sh.base + 8u, static_cast<size_t>(hdr_len));
+    yyjson_doc *doc = yyjson_read(reinterpret_cast<const char *>(sh.base + 8u), static_cast<size_t>(hdr_len), 0);
+    if (doc == nullptr) {
+        if (err) *err = "yyjson_read failed on safetensors header of " + file_path;
+        close();
+        return false;
+    }
+    yyjson_val *root = yyjson_doc_get_root(doc);
+    if (!yyjson_is_obj(root)) {
+        yyjson_doc_free(doc);
+        if (err) *err = "safetensors header root is not a JSON object in " + file_path;
+        close();
+        return false;
+    }
+
+    const uint64_t data_base = 8u + hdr_len;
+    yyjson_obj_iter it = yyjson_obj_iter_with(root);
+    yyjson_val *key = nullptr;
+    while ((key = yyjson_obj_iter_next(&it)) != nullptr) {
+        const char *kstr = yyjson_get_str(key);
+        if (kstr == nullptr || std::strcmp(kstr, "__metadata__") == 0) continue;
+        yyjson_val *val = yyjson_obj_iter_get_val(key);
+        yyjson_val *vdtype = yyjson_obj_get(val, "dtype");
+        yyjson_val *vshape = yyjson_obj_get(val, "shape");
+        yyjson_val *voffs = yyjson_obj_get(val, "data_offsets");
+        if (!yyjson_is_str(vdtype) || !yyjson_is_arr(vshape) || !yyjson_is_arr(voffs) ||
+            yyjson_arr_size(voffs) != 2u) {
+            yyjson_doc_free(doc);
+            if (err) *err = "malformed tensor metadata for '" + std::string(kstr) + "' in " + file_path;
+            close();
+            return false;
+        }
+        const uint64_t off0 = yyjson_get_uint(yyjson_arr_get(voffs, 0u));
+        const uint64_t off1 = yyjson_get_uint(yyjson_arr_get(voffs, 1u));
+        if (off1 < off0 || data_base + off1 > file_size) {
+            yyjson_doc_free(doc);
+            if (err) *err = "out-of-bounds data_offsets for '" + std::string(kstr) + "' in " + file_path;
+            close();
+            return false;
+        }
+        DsTensorView tv;
+        tv.data = sh.base + data_base + off0;
+        tv.nbytes = static_cast<size_t>(off1 - off0);
+        tv.file_offset = data_base + off0;
+        tv.shard_index = 0u;
+        tv.dtype = ds_dtype_from_str(yyjson_get_str(vdtype));
+        const size_t shape_len = yyjson_arr_size(vshape);
+        if (shape_len > DsTensorView::kMaxDims) {
+            yyjson_doc_free(doc);
+            if (err) *err = "tensor rank exceeds kMaxDims for '" + std::string(kstr) + "'";
+            close();
+            return false;
+        }
+        tv.ndim = static_cast<uint32_t>(shape_len);
+        yyjson_arr_iter sit = yyjson_arr_iter_with(vshape);
+        yyjson_val *sv = nullptr;
+        uint32_t d = 0u;
+        while ((sv = yyjson_arr_iter_next(&sit)) != nullptr) {
+            tv.shape[d++] = yyjson_get_uint(sv);
+        }
+        tensors_.emplace(kstr, tv);
+    }
+    yyjson_doc_free(doc);
+    identity_ = id_hash.finish_hex();
+    return true;
+}
+
 bool DsSafetensors::check_tensor(std::string_view name, DsDtype expected_dtype,
                                  std::initializer_list<uint64_t> expected_shape,
                                  std::string *err) const {

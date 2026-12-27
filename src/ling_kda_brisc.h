@@ -1,0 +1,236 @@
+// SPDX-FileCopyrightText: 2026 Tenstorrent USA, Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// Bare-metal 4-chip Blackhole Kimi Delta Attention (KDA) kernel for Ling-3.3-flash (63 layers).
+// Included by brisc_ling_dec.cpp.
+// Exact match to modeling_bailing_moe_v3_3.py::BailingMoeV3KimiDeltaAttention + fla::naive_recurrent_kda
+// + fla::naive_kda_lowerbound_gate (lower_bound = -5.0, safe_gate = true, short_conv k = 4 silu,
+// Q/K L2-norm, FP32 [128,128] state per head, FusedRMSNormGated sigmoid).
+#pragma once
+
+namespace {
+
+// L1 layout inside LING_L1_ACT_ADDR (512 KiB) during KDA layer:
+//   0x040000..0x042000 ( 8 KiB): x_bf16[4096] residual
+//   0x042000..0x044000 ( 8 KiB): h_norm[4096] BF16
+//   0x044000..0x046000 ( 8 KiB): q_raw[2048] FP32
+//   0x046000..0x048000 ( 8 KiB): k_raw[2048] FP32
+//   0x048000..0x04A000 ( 8 KiB): v_raw[2048] FP32
+//   0x04A000..0x04C000 ( 8 KiB): f_raw[2048] FP32
+//   0x04C000..0x04E000 ( 8 KiB): g_raw[2048] FP32
+//   0x04E000..0x050000 ( 8 KiB): o_gated[2048] BF16 (4 KiB) + b_raw[16] FP32
+//   0x050000..0x054000 (16 KiB): kda_meta (exp_A[16], dt_bias[2048], o_norm[128] FP32 = 8,768 B)
+//   0x054000..0x06C000 (96 KiB): conv_w (3*2048*4 FP32 = 98,304 B)
+//   0x06C000..0x078000 (48 KiB): conv_st (3*3*2048 BF16 = 36,864 B)
+constexpr uint32_t kKdaL1X      = LING_L1_ACT_ADDR + 0x00000u;
+constexpr uint32_t kKdaL1HNorm  = LING_L1_ACT_ADDR + 0x02000u;
+constexpr uint32_t kKdaL1Q      = LING_L1_ACT_ADDR + 0x04000u;
+constexpr uint32_t kKdaL1K      = LING_L1_ACT_ADDR + 0x06000u;
+constexpr uint32_t kKdaL1V      = LING_L1_ACT_ADDR + 0x08000u;
+constexpr uint32_t kKdaL1F      = LING_L1_ACT_ADDR + 0x0A000u;
+constexpr uint32_t kKdaL1G      = LING_L1_ACT_ADDR + 0x0C000u;
+constexpr uint32_t kKdaL1OutBf  = LING_L1_ACT_ADDR + 0x0E000u;
+constexpr uint32_t kKdaL1B      = LING_L1_ACT_ADDR + 0x0F000u;
+constexpr uint32_t kKdaL1Meta   = LING_L1_ACT_ADDR + 0x10000u;
+constexpr uint32_t kKdaL1ConvW  = LING_L1_ACT_ADDR + 0x14000u;
+constexpr uint32_t kKdaL1ConvSt = LING_L1_ACT_ADDR + 0x2C000u;
+
+[[gnu::noinline, gnu::optimize("O2")]] static void kda_short_conv_silu_head_o2(
+    const float *raw_h, const float *conv_w_h, uint16_t *st0, uint16_t *st1, uint16_t *st2, float *out_h) {
+    for (uint32_t d = 0u; d < LING_FW_KDA_HEAD_DIM; ++d) {
+        const float s0 = ds_math::bf16_to_f32(st0[d]);
+        const float s1 = ds_math::bf16_to_f32(st1[d]);
+        const float s2 = ds_math::bf16_to_f32(st2[d]);
+        const float cur = raw_h[d];
+        const float *w = conv_w_h + d * 4u;
+        const float acc = w[0] * s0 + w[1] * s1 + w[2] * s2 + w[3] * cur;
+        out_h[d] = ds_math::fast_silu(acc);
+        st0[d] = st1[d];
+        st1[d] = st2[d];
+        st2[d] = ds_math::f32_to_bf16(cur);
+    }
+}
+
+[[gnu::noinline, gnu::optimize("O2")]] static void kda_head_recurrence_o2(
+    float *S, float *q_h, float *k_h, const float *v_h, const float *f_h, const float *g_out_h,
+    float b_logit, float exp_A, const float *dt_bias_h, const float *o_norm_w, uint16_t *out_bf16) {
+    constexpr uint32_t D = LING_FW_KDA_HEAD_DIM;
+    constexpr float kInvSqrtD = 0.08838834764831845f; // 1 / sqrt(128)
+
+    // 1. Per-head L2-norm on q and k (+ scale 1/sqrt(128) on q)
+    float q_sq = 0.0f, k_sq = 0.0f;
+    for (uint32_t i = 0u; i < D; ++i) {
+        q_sq += q_h[i] * q_h[i];
+        k_sq += k_h[i] * k_h[i];
+    }
+    const float q_inv = ds_math::fast_rsqrt(q_sq + 1.0e-6f) * kInvSqrtD;
+    const float k_inv = ds_math::fast_rsqrt(k_sq + 1.0e-6f);
+    for (uint32_t i = 0u; i < D; ++i) {
+        q_h[i] *= q_inv;
+        k_h[i] *= k_inv;
+    }
+
+    // 2. Lower-bounded safe gate: alpha[k] = exp(-5.0 * sigmoid(exp_A * (f[k] + dt_bias[k]))), beta = sigmoid(b)
+    float alpha[D];
+    for (uint32_t i = 0u; i < D; ++i) {
+        const float lg = -5.0f * ds_math::fast_sigmoid(exp_A * (f_h[i] + dt_bias_h[i]));
+        alpha[i] = ds_math::fast_exp(lg);
+    }
+    const float beta = ds_math::fast_sigmoid(b_logit);
+
+    // 3. Pass 1: S[k, v] *= alpha[k], v_hat[v] = sum_k k[k] * S[k, v]
+    float v_hat[D];
+    for (uint32_t v = 0u; v < D; ++v) v_hat[v] = 0.0f;
+    for (uint32_t k = 0u; k < D; ++k) {
+        const float ak = alpha[k];
+        const float kk = k_h[k];
+        float *Sk = S + k * D;
+        for (uint32_t v = 0u; v < D; ++v) {
+            const float sv = Sk[v] * ak;
+            Sk[v] = sv;
+            v_hat[v] += kk * sv;
+        }
+    }
+
+    // 4. Pass 2: delta[v] = v[v] - v_hat[v]; S[k, v] += (beta * k[k]) * delta[v]; o[v] = sum_k q[k] * S[k, v]
+    float delta[D];
+    float o_h[D];
+    for (uint32_t v = 0u; v < D; ++v) {
+        delta[v] = v_h[v] - v_hat[v];
+        o_h[v] = 0.0f;
+    }
+    for (uint32_t k = 0u; k < D; ++k) {
+        const float bk = beta * k_h[k];
+        const float qk = q_h[k];
+        float *Sk = S + k * D;
+        for (uint32_t v = 0u; v < D; ++v) {
+            const float sv = Sk[v] + bk * delta[v];
+            Sk[v] = sv;
+            o_h[v] += qk * sv;
+        }
+    }
+
+    // 5. FusedRMSNormGated(o_h, g_out_h, activation='sigmoid', eps=1e-6) -> BF16
+    float o_sq = 0.0f;
+    for (uint32_t v = 0u; v < D; ++v) o_sq += o_h[v] * o_h[v];
+    const float o_inv = ds_math::fast_rsqrt(o_sq * (1.0f / float(D)) + 1.0e-6f);
+    for (uint32_t v = 0u; v < D; ++v) {
+        const float norm_v = o_h[v] * o_inv * o_norm_w[v];
+        const float gated = norm_v * ds_math::fast_sigmoid(g_out_h[v]);
+        out_bf16[v] = ds_math::f32_to_bf16(gated);
+    }
+}
+
+[[gnu::noinline, gnu::optimize("Os")]] static void ling_run_kda_layer(uint32_t layer_idx) {
+    const volatile LingDecodeConfig &c = cfg_ro();
+    const volatile LingLayerDesc &ld = layer_desc(layer_idx);
+    const uint32_t rank = c.core_rank;
+    const uint32_t nc = c.num_cores;
+
+    // 1. Load residual x[4096] BF16 & input_layernorm[4096] FP32 -> h_norm[4096] BF16
+    if (rank == 0u) {
+        noc0_read_sync(c.dram_noc0[0], c.x_dram_addr, kKdaL1X, LING_FW_DIM * 2u);
+        noc0_read_sync(c.dram_noc0[0], ld.input_norm_addr, LING_L1_SCRATCH_ADDR, LING_FW_DIM * 4u);
+        ling_rmsnorm_bf16_o2((const uint16_t *)kKdaL1X, (const float *)LING_L1_SCRATCH_ADDR,
+                             (uint16_t *)kKdaL1HNorm, LING_FW_DIM, 1.0e-6f);
+        FENCE();
+        noc0_mcast_all(kKdaL1HNorm, kKdaL1HNorm, LING_FW_DIM * 2u, false);
+    }
+    sync_chip();
+
+    // 2. BFP8 projections q, k, v, f, g ([2048, 4096]/chip) -> lead Core 0 L1
+    ling_mvmul_generic(ld.kda_q_addr, LING_FW_KDA_PROJ_CHIP, LING_FW_DIM, kKdaL1HNorm, kKdaL1Q, false, false, 0u);
+    ling_mvmul_generic(ld.kda_k_addr, LING_FW_KDA_PROJ_CHIP, LING_FW_DIM, kKdaL1HNorm, kKdaL1K, false, false, 0u);
+    ling_mvmul_generic(ld.kda_v_addr, LING_FW_KDA_PROJ_CHIP, LING_FW_DIM, kKdaL1HNorm, kKdaL1V, false, false, 0u);
+    ling_mvmul_generic(ld.kda_f_addr, LING_FW_KDA_PROJ_CHIP, LING_FW_DIM, kKdaL1HNorm, kKdaL1F, false, false, 0u);
+    ling_mvmul_generic(ld.kda_g_addr, LING_FW_KDA_PROJ_CHIP, LING_FW_DIM, kKdaL1HNorm, kKdaL1G, false, false, 0u);
+
+    // 3. b_proj [16, 4096] BF16 (exact FP32 dot product) + load kda_meta, conv_w, conv_st -> mcast
+    if (rank == 0u) {
+        noc0_read_sync(c.dram_noc0[0], ld.kda_b_addr, LING_L1_SCRATCH_ADDR,
+                       LING_FW_KDA_HEADS_CHIP * LING_FW_DIM * 2u);
+        ling_bf16_matvec_o2((const uint16_t *)LING_L1_SCRATCH_ADDR, (const uint16_t *)kKdaL1HNorm,
+                            (float *)kKdaL1B, LING_FW_KDA_HEADS_CHIP, LING_FW_DIM);
+        noc0_read_sync(c.dram_noc0[0], ld.kda_meta_addr, kKdaL1Meta,
+                       (LING_FW_KDA_HEADS_CHIP + LING_FW_KDA_PROJ_CHIP + LING_FW_KDA_HEAD_DIM) * 4u);
+        noc0_read_sync(c.dram_noc0[0], ld.kda_conv_w_addr, kKdaL1ConvW, 3u * LING_FW_KDA_PROJ_CHIP * 4u * 4u);
+        noc0_read_sync(c.dram_noc0[0], ld.kda_conv_st_addr, kKdaL1ConvSt, 3u * 3u * LING_FW_KDA_PROJ_CHIP * 2u);
+        FENCE();
+        // Broadcast projections + metadata + conv state to all cores
+        noc0_mcast_all(kKdaL1Q, kKdaL1Q, 0x34000u, false); // [0x044000..0x078000)
+    }
+    sync_chip();
+
+    // 4. Parallel per-head ShortConv1d + KDA FP32 recurrence + FusedRMSNormGated across active cores
+    const auto *exp_A = (const float *)kKdaL1Meta;
+    const auto *dt_bias = exp_A + LING_FW_KDA_HEADS_CHIP;
+    const auto *o_norm_w = dt_bias + LING_FW_KDA_PROJ_CHIP;
+    const auto *b_logits = (const float *)kKdaL1B;
+
+    for (uint32_t h = rank; h < LING_FW_KDA_HEADS_CHIP; h += nc) {
+        const uint32_t h_off = h * LING_FW_KDA_HEAD_DIM;
+        float q_conv[LING_FW_KDA_HEAD_DIM];
+        float k_conv[LING_FW_KDA_HEAD_DIM];
+        float v_conv[LING_FW_KDA_HEAD_DIM];
+
+        auto *cw_q = (const float *)(kKdaL1ConvW + 0u * LING_FW_KDA_PROJ_CHIP * 16u) + h_off * 4u;
+        auto *cw_k = (const float *)(kKdaL1ConvW + 1u * LING_FW_KDA_PROJ_CHIP * 16u) + h_off * 4u;
+        auto *cw_v = (const float *)(kKdaL1ConvW + 2u * LING_FW_KDA_PROJ_CHIP * 16u) + h_off * 4u;
+
+        auto *st_q0 = (uint16_t *)(kKdaL1ConvSt + 0u * 3u * LING_FW_KDA_PROJ_CHIP * 2u) + h_off;
+        auto *st_q1 = st_q0 + LING_FW_KDA_PROJ_CHIP;
+        auto *st_q2 = st_q1 + LING_FW_KDA_PROJ_CHIP;
+        auto *st_k0 = (uint16_t *)(kKdaL1ConvSt + 1u * 3u * LING_FW_KDA_PROJ_CHIP * 2u) + h_off;
+        auto *st_k1 = st_k0 + LING_FW_KDA_PROJ_CHIP;
+        auto *st_k2 = st_k1 + LING_FW_KDA_PROJ_CHIP;
+        auto *st_v0 = (uint16_t *)(kKdaL1ConvSt + 2u * 3u * LING_FW_KDA_PROJ_CHIP * 2u) + h_off;
+        auto *st_v1 = st_v0 + LING_FW_KDA_PROJ_CHIP;
+        auto *st_v2 = st_v1 + LING_FW_KDA_PROJ_CHIP;
+
+        kda_short_conv_silu_head_o2((const float *)kKdaL1Q + h_off, cw_q, st_q0, st_q1, st_q2, q_conv);
+        kda_short_conv_silu_head_o2((const float *)kKdaL1K + h_off, cw_k, st_k0, st_k1, st_k2, k_conv);
+        kda_short_conv_silu_head_o2((const float *)kKdaL1V + h_off, cw_v, st_v0, st_v1, st_v2, v_conv);
+
+        // Write updated rolling conv state slice (3*3*128 BF16) back to ch0 DRAM
+        FENCE();
+        for (uint32_t kind = 0u; kind < 3u; ++kind) {
+            const uint32_t kbase = kind * 3u * LING_FW_KDA_PROJ_CHIP * 2u;
+            for (uint32_t tap = 0u; tap < 3u; ++tap) {
+                const uint32_t off_b = kbase + tap * LING_FW_KDA_PROJ_CHIP * 2u + h_off * 2u;
+                noc0_write_sync(c.dram_noc0[0], ld.kda_conv_st_addr + off_b, kKdaL1ConvSt + off_b,
+                                LING_FW_KDA_HEAD_DIM * 2u);
+            }
+        }
+
+        // Load head h FP32 state [128, 128] (64 KiB) from 8-ch striped DRAM
+        const uint32_t st_ch = h & 7u;
+        const uint32_t st_addr = ld.kda_state_addr + (h >> 3) * 65536u;
+        noc0_read_sync(c.dram_noc0[st_ch], st_addr, LING_L1_SCRATCH_ADDR, 65536u);
+
+        auto *out_h = (uint16_t *)(kKdaL1OutBf + h_off * 2u);
+        kda_head_recurrence_o2((float *)LING_L1_SCRATCH_ADDR, q_conv, k_conv, v_conv,
+                               (const float *)kKdaL1F + h_off, (const float *)kKdaL1G + h_off,
+                               b_logits[h], exp_A[h], dt_bias + h_off, o_norm_w, out_h);
+        FENCE();
+
+        // Write updated FP32 state back to DRAM + send 256 B head output to Core 0
+        noc0_write_sync(c.dram_noc0[st_ch], st_addr, LING_L1_SCRATCH_ADDR, 65536u);
+        if (rank > 0u) {
+            noc0_write_sync(c.lead_coord, kKdaL1OutBf + h_off * 2u, kKdaL1OutBf + h_off * 2u,
+                            LING_FW_KDA_HEAD_DIM * 2u);
+        }
+    }
+    sync_chip();
+
+    // 5. o_proj [4096, 2048]/chip BFP8 -> optional 4-chip ERISC1 AR -> residual add into x_dram_addr!
+    ling_mvmul_generic(ld.kda_o_addr, LING_FW_DIM, LING_FW_KDA_PROJ_CHIP, kKdaL1OutBf, LING_L1_SCRATCH_ADDR,
+                       c.num_chips > 1u, true, 0u);
+    if (rank == 0u) {
+        ling_add_residual_bf16_o2((uint16_t *)kKdaL1X, (const float *)LING_L1_SCRATCH_ADDR, LING_FW_DIM);
+        FENCE();
+        noc0_write_sync(c.dram_noc0[0], c.x_dram_addr, kKdaL1X, LING_FW_DIM * 2u);
+    }
+    sync_chip();
+}
+
+} // namespace

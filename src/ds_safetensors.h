@@ -74,6 +74,8 @@ class DsSafetensors {
     // Opens all `model-*-of-*.safetensors` shards in `checkpoint_dir` in sorted order.
     // Returns false and populates `err` on failure.
     bool open(const std::string &checkpoint_dir, std::string *err = nullptr);
+    // Opens a single `.safetensors` file (e.g. a streamed shard or DSpark draft_model.safetensors).
+    bool open_file(const std::string &file_path, std::string *err = nullptr);
     void close() noexcept;
 
     bool is_open() const noexcept { return !shards_.empty(); }
@@ -85,6 +87,7 @@ class DsSafetensors {
 
     const DsTensorView *find(std::string_view name) const noexcept;
     bool has(std::string_view name) const noexcept { return find(name) != nullptr; }
+    std::vector<std::string> tensor_names() const;
 
     // Verifies tensor exists, has exact dtype and exact shape.
     bool check_tensor(std::string_view name, DsDtype expected_dtype,
