@@ -1202,8 +1202,10 @@ static inline uint32_t hc_kick_ncrisc_post_half(uint32_t s_base_addr, uint32_t s
         const uint32_t dst_lead = DS_L1_SCRATCH_ADDR + kSqGatherOff + rank * kSqPackBytes;
         if (rank == 0u) {
             memcpy((void *)dst_lead, (const void *)DS_L1_SCALAR_ADDR, kSqPackBytes);
-        } else {
+        } else if ((rank & 1u) == 0u) {
             noc0_write_sync(c.lead_coord, dst_lead, DS_L1_SCALAR_ADDR, kSqPackBytes);
+        } else {
+            noc1_write_sync(c.lead_noc1_coord, dst_lead, DS_L1_SCALAR_ADDR, kSqPackBytes, vc);
         }
     }
 
@@ -1243,8 +1245,10 @@ static inline uint32_t hc_kick_ncrisc_post_half(uint32_t s_base_addr, uint32_t s
         const uint32_t dst_lead = DS_L1_SCRATCH_ADDR + task * out_task_bytes;
         if (rank == 0u) {
             memcpy((void *)dst_lead, (const void *)DS_L1_OUT_RING_ADDR, out_task_bytes);
-        } else {
+        } else if ((rank & 1u) == 0u) {
             noc0_write_sync(c.lead_coord, dst_lead, DS_L1_OUT_RING_ADDR, out_task_bytes);
+        } else {
+            noc1_write_sync(c.lead_noc1_coord, dst_lead, DS_L1_OUT_RING_ADDR, out_task_bytes, vc);
         }
     }
     sync_chip();
@@ -1262,7 +1266,11 @@ static inline uint32_t hc_kick_ncrisc_post_half(uint32_t s_base_addr, uint32_t s
                                 DS_L1_SCRATCH_ADDR, (volatile uint32_t *)(kBcastOutAddr + b * 112u));
             FENCE();
             if (rank > 0u) {
-                noc0_write_sync(c.lead_coord, kBcastOutAddr + b * 112u, kBcastOutAddr + b * 112u, 112u);
+                if ((rank & 1u) == 0u) {
+                    noc0_write_sync(c.lead_coord, kBcastOutAddr + b * 112u, kBcastOutAddr + b * 112u, 112u);
+                } else {
+                    noc1_write_sync(c.lead_noc1_coord, kBcastOutAddr + b * 112u, kBcastOutAddr + b * 112u, 112u, vc);
+                }
             }
         }
         sync_chip();
@@ -1296,7 +1304,8 @@ static inline uint32_t hc_kick_ncrisc_post_half(uint32_t s_base_addr, uint32_t s
     }
     if (rank < active_hc) {
         const auto *nw = (const float *)DS_L1_HC4_STREAMS_ADDR;
-        uint32_t wr_issued = PHYS_RD32(kNoc0WrAck);
+        const bool use_noc1 = ((rank & 1u) != 0u);
+        uint32_t wr_issued = use_noc1 ? PHYS_RD32(kNoc1WrAck) : PHYS_RD32(kNoc0WrAck);
         for (uint32_t b = 0u; b < m_rows; ++b) {
             const float inv_rms = ds_math::u2f(bc_ro[b * 28u]);
             const auto *tmp_f32 = (const float *)(DS_L1_X_ACT_ADDR + b * hc_elems * 4u);
@@ -1308,14 +1317,26 @@ static inline uint32_t hc_kick_ncrisc_post_half(uint32_t s_base_addr, uint32_t s
             const uint32_t dst_lead = kHNormGatherAddr + b * DS_DIM * 2u + rank * hc_elems * 2u;
             if (rank == 0u) {
                 memcpy((void *)dst_lead, (const void *)out_stg, hc_elems * 2u);
-            } else {
+            } else if (!use_noc1) {
+                while ((int32_t)(wr_issued - PHYS_RD32(kNoc0WrAck)) >= 6) {
+                }
                 noc0_write_async(c.lead_coord, dst_lead, DS_L1_X_ACT_ADDR + 0x8000u + b * hc_elems * 2u, hc_elems * 2u,
-                                 9u);
+                                 9u, vc);
+                ++wr_issued;
+            } else {
+                while ((int32_t)(wr_issued - PHYS_RD32(kNoc1WrAck)) >= 6) {
+                }
+                noc1_write_async(c.lead_noc1_coord, dst_lead, DS_L1_X_ACT_ADDR + 0x8000u + b * hc_elems * 2u,
+                                 hc_elems * 2u, 9u, vc);
                 ++wr_issued;
             }
         }
         if (rank != 0u) {
-            noc0_wait_wr_ack(wr_issued, 9u);
+            if (!use_noc1) {
+                noc0_wait_wr_ack(wr_issued, 9u);
+            } else {
+                noc1_wait_wr_ack(wr_issued, 9u);
+            }
         }
     }
     sync_chip();
@@ -1481,26 +1502,33 @@ static inline uint32_t hc_kick_ncrisc_post_half(uint32_t s_base_addr, uint32_t s
             mxfp4_swiglu_o2(h_stg, (const float *)DS_L1_OUT_RING_ADDR, weights[u], m_rows);
         }
         FENCE();
+        const uint32_t vc = rank & 3u;
         if (all_b1) {
             const uint32_t dst_lead = DS_L1_SCRATCH_ADDR + u * 1152u + ot * 64u;
             if (rank == 0u) {
                 memcpy((void *)dst_lead, (const void *)h_stg, 64u);
-            } else {
+            } else if ((rank & 1u) == 0u) {
                 noc0_write_sync(c.lead_coord, dst_lead, DS_L1_HC4_STREAMS_ADDR + 256u, 64u);
+            } else {
+                noc1_write_sync(c.lead_noc1_coord, dst_lead, DS_L1_HC4_STREAMS_ADDR + 256u, 64u, vc);
             }
         } else if (nc >= batch_n) {
             const uint32_t dst_owner = DS_L1_SCRATCH_ADDR + ot * h_task_bytes;
             if (rank == u) {
                 memcpy((void *)dst_owner, (const void *)h_stg, wr_bytes);
-            } else {
+            } else if ((rank & 1u) == 0u) {
                 noc0_write_sync(c.all_coords[u], dst_owner, DS_L1_HC4_STREAMS_ADDR + 256u, wr_bytes);
+            } else {
+                noc1_write_sync(c.all_coords[u], dst_owner, DS_L1_HC4_STREAMS_ADDR + 256u, wr_bytes, vc);
             }
         } else {
             const uint32_t dst_lead = DS_L1_SCRATCH_ADDR + task * h_task_bytes;
             if (rank == 0u) {
                 memcpy((void *)dst_lead, (const void *)h_stg, wr_bytes);
-            } else {
+            } else if ((rank & 1u) == 0u) {
                 noc0_write_sync(c.lead_coord, dst_lead, DS_L1_HC4_STREAMS_ADDR + 256u, wr_bytes);
+            } else {
+                noc1_write_sync(c.lead_noc1_coord, dst_lead, DS_L1_HC4_STREAMS_ADDR + 256u, wr_bytes, vc);
             }
         }
     }
@@ -1534,7 +1562,12 @@ static inline uint32_t hc_kick_ncrisc_post_half(uint32_t s_base_addr, uint32_t s
             }
             FENCE();
             if (rank > 0u) {
-                noc0_write_sync(c.lead_coord, dst_u, dst_u, (single_row[u] >= 0) ? 1152u : 9216u);
+                const uint32_t xfer_b = (single_row[u] >= 0) ? 1152u : 9216u;
+                if ((rank & 1u) == 0u) {
+                    noc0_write_sync(c.lead_coord, dst_u, dst_u, xfer_b);
+                } else {
+                    noc1_write_sync(c.lead_noc1_coord, dst_u, dst_u, xfer_b, rank & 3u);
+                }
             }
         }
         sync_chip();
@@ -1605,8 +1638,13 @@ static inline uint32_t hc_kick_ncrisc_post_half(uint32_t s_base_addr, uint32_t s
                 }
                 FENCE();
                 if (u_local > 0u) {
-                    noc0_write_sync(c.all_coords[r], DS_L1_SCRATCH_ADDR + u_local * 6144u, DS_L1_SCRATCH_ADDR,
-                                    send_bytes);
+                    if ((u_local & 1u) == 0u) {
+                        noc0_write_sync(c.all_coords[r], DS_L1_SCRATCH_ADDR + u_local * 6144u, DS_L1_SCRATCH_ADDR,
+                                        send_bytes);
+                    } else {
+                        noc1_write_sync(c.all_coords[r], DS_L1_SCRATCH_ADDR + u_local * 6144u, DS_L1_SCRATCH_ADDR,
+                                        send_bytes, rank & 3u);
+                    }
                 }
             }
             sync_chip();

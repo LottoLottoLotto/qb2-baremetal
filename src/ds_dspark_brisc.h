@@ -666,6 +666,34 @@ namespace {
     if (rank == 0u) { mb.host_wait_cycles = 80u; FENCE(); }
 
     // 5. 5-Step Markov Head + 4-Chip ERISC1 Global Argmax + Confidence Head
+    // Stage-33A: When my_strips <= 48 (<= 17 on 120-core silicon), preload ALL markov_head strips
+    // (<= 74 KiB) AND all 5 steps of logits_out (<= 5.4 KiB) ONCE via Dual-NOC into DS_L1_MXFP4_EXP_ADDR
+    // (224 KiB), cutting markov_head DRAM reads 5x and eliminating 85 sync 64B DRAM reads/core!
+    const uint32_t mkv_n_strips = DS_VOCAB_CHIP >> 4; // 2020
+    const uint32_t mkv_k_tiles = DS_DSPARK_MARKOV_RANK >> 4; // 16
+    const uint32_t mkv_strip_b = mkv_k_tiles * 272u; // 4,352 B
+    const uint32_t mkv_my_strips = (mkv_n_strips > rank) ? ((mkv_n_strips - 1u - rank) / nc + 1u) : 0u;
+    const bool preload_mkv = (mkv_my_strips > 0u && mkv_my_strips <= 48u);
+    constexpr uint32_t kMkvWBase = DS_L1_MXFP4_EXP_ADDR;
+    constexpr uint32_t kMkvLogBase = DS_L1_MXFP4_EXP_ADDR + 48u * (16u * 272u); // 0x107000 (< 0x10C000)
+    constexpr uint32_t kMkvLogStride = DS_DSPARK_BLOCK_SIZE * 64u; // 320 B
+
+    if (preload_mkv) {
+        const uint32_t vc = rank & 3u;
+        uint32_t rd0 = PHYS_RD32(kNoc0RdResp);
+        for (uint32_t s = 0u; s < mkv_my_strips; ++s) {
+            const uint32_t gs = rank + s * nc;
+            const uint32_t ch = gs & 7u;
+            const uint32_t w_off = c.dspark_markov_dram_addr + (gs >> 3) * mkv_strip_b;
+            const uint32_t l_off = c.logits_out_dram_addr + (gs >> 3) * kMkvLogStride;
+            noc0_read_chunked(c.dram_noc0[ch], w_off, kMkvWBase + s * mkv_strip_b, mkv_strip_b, 0u, vc, rd0);
+            noc0_read_chunked(c.dram_noc0[ch], l_off, kMkvLogBase + s * kMkvLogStride, kMkvLogStride, 0u, vc, rd0);
+        }
+        while ((int32_t)(PHYS_RD32(kNoc0RdResp) - rd0) < 0 || !noc_id_idle(kNoc0, 0u)) {
+        }
+        FENCE();
+    }
+
     uint32_t prev_tok = last_tok;
     uint32_t draft_toks[DS_DSPARK_BLOCK_SIZE]{};
 
@@ -681,24 +709,53 @@ namespace {
         }
         sync_chip();
 
-        // 5b. All 120 cores run markov_head [32320, 256] BFP8 (m_rows=1), add DRAM logits[step], & find local argmax!
+        // 5b. All 120 cores run markov_head [32320, 256] BFP8 (m_rows=1), add logits[step], & find local argmax!
         {
-            const uint32_t n_strips = DS_VOCAB_CHIP >> 4; // 2020
-            const uint32_t k_tiles = DS_DSPARK_MARKOV_RANK >> 4; // 16
-            const uint32_t strip_b = k_tiles * 272u; // 4,352 B
-            const uint32_t my_strips = (n_strips > rank) ? ((n_strips - 1u - rank) / nc + 1u) : 0u;
             float best_v = -1.0e30f;
             uint32_t best_id = 0u;
 
-            if (my_strips > 0u) {
+            if (preload_mkv) {
+                setup_mvmul_cfg(0u, 1u);
+                volatile DsBfp8MvmulDesc &md = mm_desc();
+                md.num_strips = mkv_my_strips;
+                md.k_tiles = mkv_k_tiles;
+                md.chunk_tiles = 128u;
+                md.x_l1_addr = DS_L1_X_ACT_ADDR;
+                md.w_ring_base = kMkvWBase;
+                md.w_ring_stride = mkv_strip_b;
+                md.w_ring_mask = 0xFFFFFFFFu;
+                md.out_ring_base = DS_L1_OUT_RING_ADDR;
+                md.out_ring_stride = 64u;
+                md.preloaded_w = 1u;
+                md.m_rows = 1u;
+                md.wfmt = 0u;
+                md.row_groups = 1u;
+                md.x_grp_bytes = 0u;
+                FENCE();
+                run_workers(DS_WCMD_BFP8_MVMUL);
+
+                for (uint32_t s = 0u; s < mkv_my_strips; ++s) {
+                    const uint32_t gs = rank + s * nc;
+                    const auto *mk = (const float *)(DS_L1_OUT_RING_ADDR + s * 64u);
+                    const auto *lg = (const float *)(kMkvLogBase + s * kMkvLogStride + step * 64u);
+                    const uint32_t base_id = gs << 4;
+                    for (uint32_t j = 0u; j < 16u; ++j) {
+                        const float tot = lg[j] + mk[j];
+                        if (tot > best_v) {
+                            best_v = tot;
+                            best_id = base_id + j;
+                        }
+                    }
+                }
+            } else if (mkv_my_strips > 0u) {
                 setup_mvmul_cfg(0u, 1u);
                 constexpr uint32_t kSlots = 4u;
                 constexpr uint32_t kMask = 3u;
                 constexpr uint32_t kStride = 4608u;
 
                 volatile DsBfp8MvmulDesc &md = mm_desc();
-                md.num_strips = my_strips;
-                md.k_tiles = k_tiles;
+                md.num_strips = mkv_my_strips;
+                md.k_tiles = mkv_k_tiles;
                 md.chunk_tiles = 128u;
                 md.x_l1_addr = DS_L1_X_ACT_ADDR;
                 md.w_ring_base = DS_L1_MXFP4_EXP_ADDR;
@@ -730,12 +787,12 @@ namespace {
                 uint32_t rd_issued = PHYS_RD32(kNoc0RdResp);
                 uint32_t slot_rd_target[4]{};
 
-                while (w_landed < my_strips || out_done < my_strips) {
-                    if (w_issued < my_strips && (w_issued - w_landed) < kSlots && (w_issued - m.w_free) < kSlots) {
+                while (w_landed < mkv_my_strips || out_done < mkv_my_strips) {
+                    if (w_issued < mkv_my_strips && (w_issued - w_landed) < kSlots && (w_issued - m.w_free) < kSlots) {
                         const uint32_t gs = rank + w_issued * nc;
                         const uint32_t slot = w_issued & kMask;
-                        noc0_read_chunked(c.dram_noc0[gs & 7u], c.dspark_markov_dram_addr + (gs >> 3) * strip_b,
-                                          DS_L1_MXFP4_EXP_ADDR + slot * kStride, strip_b, slot, vc, rd_issued);
+                        noc0_read_chunked(c.dram_noc0[gs & 7u], c.dspark_markov_dram_addr + (gs >> 3) * mkv_strip_b,
+                                          DS_L1_MXFP4_EXP_ADDR + slot * kStride, mkv_strip_b, slot, vc, rd_issued);
                         slot_rd_target[slot] = rd_issued;
                         ++w_issued;
                     }
@@ -748,12 +805,12 @@ namespace {
                         m.w_ready = w_landed;
                         FENCE();
                     }
-                    while (out_done < my_strips && m.out_ready > out_done) {
+                    while (out_done < mkv_my_strips && m.out_ready > out_done) {
                         const uint32_t gs = rank + out_done * nc;
                         const uint32_t out_slot = DS_L1_OUT_RING_ADDR + (out_done & (DS_OUT_RING_SLOTS - 1u)) * 4096u;
                         const uint32_t log_l1 = DS_L1_HC4_STREAMS_ADDR + 256u;
                         noc1_read_sync(c.dram_noc1[gs & 7u],
-                                       c.logits_out_dram_addr + (gs >> 3) * (DS_DSPARK_BLOCK_SIZE * 64u) + step * 64u,
+                                       c.logits_out_dram_addr + (gs >> 3) * kMkvLogStride + step * 64u,
                                        log_l1, 64u);
                         const auto *mk = (const float *)out_slot;
                         const auto *lg = (const float *)log_l1;
@@ -787,8 +844,10 @@ namespace {
             const uint32_t dst_lead = DS_L1_SCRATCH_ADDR + rank * 16u;
             if (rank == 0u) {
                 memcpy((void *)dst_lead, (const void *)DS_L1_SCALAR_ADDR, 16u);
-            } else {
+            } else if ((rank & 1u) == 0u) {
                 noc0_write_sync(c.lead_coord, dst_lead, DS_L1_SCALAR_ADDR, 16u);
+            } else {
+                noc1_write_sync(c.lead_noc1_coord, dst_lead, DS_L1_SCALAR_ADDR, 16u, rank & 3u);
             }
         }
         sync_chip();
