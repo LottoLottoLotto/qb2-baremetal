@@ -2624,13 +2624,17 @@ uint32_t DsAdaptivePromoter::pack_top_candidates_until(const DsExpertStore &stor
 }
 
 bool DsAdaptivePromoter::flush_ready_to_store(DsExpertStore &store, uint32_t max_uploads,
-                                              DsAdaptivePromoteStats *stats_out, std::string *err) {
+                                              DsAdaptivePromoteStats *stats_out, std::string *err,
+                                              const std::function<bool()> &stop_pred) {
     if (!impl_ || impl_->disabled || !impl_->ready || max_uploads == 0u) {
         return true;
     }
     const auto &slot_tbl = store.slot_table();
     uint32_t uploaded = 0u;
     while (uploaded < max_uploads && impl_->ready_count > 0u) {
+        if (stop_pred && stop_pred()) {
+            break;
+        }
         const uint32_t slot = impl_->ready_head;
         const DsExpertKey key = impl_->ready_keys[slot];
         impl_->ready_head = (impl_->ready_head + 1u) % impl_->ready_cap;

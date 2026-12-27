@@ -80,9 +80,10 @@
 #define DS_SLOT_ADDR_FLAG_NF2 1u
 #define DS_SLOT_ADDR_MASK (~uint32_t(3u))
 
-// Stage-26: Private 2-cycle MEM_LOCAL_BASE Dual-LUT for BRISC & NCRISC K-NF2 expansion.
-// Placed at the bottom 1.5 KiB of each RISC's 8 KiB local SRAM [0xFFB00000..0xFFB02000),
-// leaving 6.5 KiB [0xFFB00600..0xFFB02000) for call stacks (max observed depth < 2 KiB).
+// Stage-26/27: Private 2-cycle MEM_LOCAL_BASE Dual-LUT for BRISC, NCRISC & TRISC1 K-NF2 expansion.
+// Placed at the bottom 1.5 KiB of each RISC's local SRAM [0xFFB00000..0xFFB00600):
+//   - BRISC & NCRISC (8 KiB local SRAM, sp=0xFFB02000): 6.5 KiB stack headroom (max depth < 2 KiB)
+//   - TRISC1         (4 KiB local SRAM, sp=0xFFB01000): 2.5 KiB stack headroom (max depth < 128 B)
 #define DS_NF2_LOCAL_LUT_LO_ADDR 0xFFB00000u // 256 x uint16_t =   512 B (low 16b nibbles)
 #define DS_NF2_LOCAL_LUT_HI_ADDR 0xFFB00200u // 256 x uint32_t = 1,024 B (pre-shifted << 16)
 
@@ -96,6 +97,19 @@ static constexpr inline uint16_t ds_nf2_byte_to_bfp4_u16(uint32_t b) {
 }
 
 #ifdef __riscv
+// Stage-27: Guaranteed strict +0/+4/+8/+12 program-order store sequence on a 16-byte aligned L1 address.
+// Prevents compiler reordering (e.g. +4,+0,+8,+12 where |8-0|=8 > +-4 breaks Blackhole store-queue coalescing
+// and turns one 1-cycle 128-bit write into two 5-cycle narrow RMW writes!).
+static inline void ds_store128_l1(uint32_t *dst16, uint32_t w0, uint32_t w1, uint32_t w2, uint32_t w3) {
+    __asm__ volatile("sw %1, 0(%0)\n\t"
+                     "sw %2, 4(%0)\n\t"
+                     "sw %3, 8(%0)\n\t"
+                     "sw %4, 12(%0)"
+                     :
+                     : "r"(dst16), "r"(w0), "r"(w1), "r"(w2), "r"(w3)
+                     : "memory");
+}
+
 [[maybe_unused, gnu::noinline, gnu::optimize("Os")]] static void ds_nf2_init_local_lut() {
     auto *lut_lo = (uint16_t *)DS_NF2_LOCAL_LUT_LO_ADDR;
     auto *lut_hi = (uint32_t *)DS_NF2_LOCAL_LUT_HI_ADDR;
@@ -107,12 +121,12 @@ static constexpr inline uint16_t ds_nf2_byte_to_bfp4_u16(uint32_t b) {
     __asm__ volatile("fence rw, rw" ::: "memory");
 }
 
-// Stage-26 Fast K-NF2 Tile Expander:
+// Stage-26/27 Fast K-NF2 Tile Expander:
 //   - Temporarily enables Blackhole L0 data cache (clear DisLowCash bit 3, set DisLowCachePeriodicFlush bit 24)
 //     for 4x fewer L1 read requests on sequential raw tile streams.
 //   - Reads 2-cycle zero-contention MEM_LOCAL_BASE Dual-LUT (zero L1 LUT traffic).
-//   - Splits 64 B exponent header + 512 B body into contiguous 16-byte aligned 4x sw bursts
-//     so Blackhole's store queue coalesces 4 stores into 1x 128-bit L1 write (1 store/cycle).
+//   - Emits strict +0/+4/+8/+12 ds_store128_l1 bursts so Blackhole's store queue always coalesces
+//     4 stores into 1x 128-bit L1 write (1 port cycle instead of 2x5=10 RMW cycles).
 //   - Exact Mycroft zero-byte detector fast-paths all-nonzero exponent tiles while preserving
 //     zero-nibble output (Mag == 0 -> 0.0f) for sc == 0 blocks (avoiding BFP8ToBF16 ExpBits-LZ underflow).
 //   - Restores DisLowCash, fences, and reads back the last written L1 word before returning.
@@ -141,10 +155,7 @@ ds_nf2_expand_tiles_fast(uint32_t raw_base, uint32_t stg_base, uint32_t t_begin,
             const uint32_t s1 = src_sc32[g + 1u];
             const uint32_t s2 = src_sc32[g + 2u];
             const uint32_t s3 = src_sc32[g + 3u];
-            dst_sc32[g + 0u] = s0;
-            dst_sc32[g + 1u] = s1;
-            dst_sc32[g + 2u] = s2;
-            dst_sc32[g + 3u] = s3;
+            ds_store128_l1(dst_sc32 + g, s0, s1, s2, s3);
             any_zero |= ((s0 - 0x01010101u) & ~s0) | ((s1 - 0x01010101u) & ~s1) | ((s2 - 0x01010101u) & ~s2) |
                         ((s3 - 0x01010101u) & ~s3);
         }
@@ -160,10 +171,7 @@ ds_nf2_expand_tiles_fast(uint32_t raw_base, uint32_t stg_base, uint32_t t_begin,
                 const uint32_t o1 = uint32_t(lut_lo[(w0 >> 16u) & 0xFFu]) | lut_hi[w0 >> 24u];
                 const uint32_t o2 = uint32_t(lut_lo[w1 & 0xFFu]) | lut_hi[(w1 >> 8u) & 0xFFu];
                 const uint32_t o3 = uint32_t(lut_lo[(w1 >> 16u) & 0xFFu]) | lut_hi[w1 >> 24u];
-                n32[2u * i + 0u] = o0;
-                n32[2u * i + 1u] = o1;
-                n32[2u * i + 2u] = o2;
-                n32[2u * i + 3u] = o3;
+                ds_store128_l1(n32 + 2u * i, o0, o1, o2, o3);
             }
         } else {
             const auto *__restrict__ src_sc = (const uint8_t *)src_sc32;
@@ -182,10 +190,7 @@ ds_nf2_expand_tiles_fast(uint32_t raw_base, uint32_t stg_base, uint32_t t_begin,
                     o2 = uint32_t(lut_lo[w1 & 0xFFu]) | lut_hi[(w1 >> 8u) & 0xFFu];
                     o3 = uint32_t(lut_lo[(w1 >> 16u) & 0xFFu]) | lut_hi[w1 >> 24u];
                 }
-                n32[2u * i + 0u] = o0;
-                n32[2u * i + 1u] = o1;
-                n32[2u * i + 2u] = o2;
-                n32[2u * i + 3u] = o3;
+                ds_store128_l1(n32 + 2u * i, o0, o1, o2, o3);
             }
         }
     }

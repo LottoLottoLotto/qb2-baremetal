@@ -1236,6 +1236,7 @@ static inline void noc_drain_all() {
 
     const uint32_t seq = ++g_worker_seq;
     m.cmd = is_nf2 ? DS_WCMD_NF2_EXPAND : DS_WCMD_MXFP4_EXPAND;
+    m.arg3 = 0u;
     m.w_ready = 0u;
     m.w_free = 0u;
     m.out_ready = 0u;
@@ -1249,8 +1250,9 @@ static inline void noc_drain_all() {
     uint32_t rd_issued = PHYS_RD32(kNoc0RdResp);
     uint32_t slot_rd_target[2]{};
     if (is_nf2) {
-        // Stage-26 Dual-RISC pipelined K-NF2 expand:
-        //   BRISC overlaps page p+1 GDDR6 DMA + tiles [0..8) expansion while NCRISC expands tiles [8..16).
+        // Stage-27 3-RISC Dual-Port pipelined K-NF2 expand:
+        //   BRISC [0..6) + NCRISC [6..12) on L1 Port #2 + TRISC1 [12..16) on L1 Port #3,
+        //   overlapped with async next-page GDDR6 NOC0 DMA and TRISC0/1/2 UNPACR/MOVA2D/PACR.
         if (num_pages > 0u) {
             const uint32_t pidx0 = page_base;
             const uint32_t ch0 = pidx0 & 7u;
@@ -1285,9 +1287,9 @@ static inline void noc_drain_all() {
             const uint32_t raw_base = DS_L1_MXFP4_RING_ADDR + slot * DS_MXFP4_RAW_SLOT_STRIDE;
             const uint32_t stg_base =
                 DS_L1_MXFP4_RING_ADDR + DS_MXFP4_STAGE_BASE_OFF + slot * DS_MXFP4_STAGE_SLOT_STRIDE;
-            ds_nf2_expand_tiles_fast(raw_base, stg_base, 0u, 8u);
+            ds_nf2_expand_tiles_fast(raw_base, stg_base, 0u, 6u);
 
-            while (m.out_free <= p) {
+            while (m.out_free <= p || m.arg3 <= p) {
                 FENCE();
             }
             m.w_ready = p + 1u;

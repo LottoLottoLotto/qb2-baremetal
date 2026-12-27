@@ -3575,6 +3575,40 @@ struct alignas(16) VfyFpuSplitRow {
                     ++n_b1;
                 }
             }
+            // Stage-27: In hybrid MXFP4+K-NF2 mode, stable-partition MXFP4 before K-NF2 within [0..n_b1)
+            // and [n_b1..n_hit) so pure-MXFP4 6-expert waves avoid K-NF2 sync_chip straggler stalls.
+            // Guaranteed zero-swap no-op in lossless mode (all bit-0 flags == 0 -> bit-exact IEEE-754 order).
+            auto partition_mxfp4_first = [&](uint32_t begin, uint32_t end) {
+                bool has_nf2 = false;
+                for (uint32_t i = begin; i < end; ++i) {
+                    if ((rp->slot_addrs[i] & DS_SLOT_ADDR_FLAG_NF2) != 0u) {
+                        has_nf2 = true;
+                        break;
+                    }
+                }
+                if (!has_nf2) {
+                    return;
+                }
+                uint32_t write_pos = begin;
+                for (uint32_t i = begin; i < end; ++i) {
+                    if ((rp->slot_addrs[i] & DS_SLOT_ADDR_FLAG_NF2) == 0u) {
+                        if (i != write_pos) {
+                            const uint32_t a = rp->slot_addrs[i];
+                            float w[DS_MAX_ROWS];
+                            for (uint32_t r = 0u; r < m_rows; ++r) w[r] = rp->weights[i][r];
+                            for (uint32_t j = i; j > write_pos; --j) {
+                                rp->slot_addrs[j] = rp->slot_addrs[j - 1u];
+                                for (uint32_t r = 0u; r < m_rows; ++r) rp->weights[j][r] = rp->weights[j - 1u][r];
+                            }
+                            rp->slot_addrs[write_pos] = a;
+                            for (uint32_t r = 0u; r < m_rows; ++r) rp->weights[write_pos][r] = w[r];
+                        }
+                        ++write_pos;
+                    }
+                }
+            };
+            partition_mxfp4_first(0u, n_b1);
+            partition_mxfp4_first(n_b1, n_hit);
             rp->n_uniq = n_hit;
             rp->n_b1 = n_b1;
             rp->has_cpu_miss = has_cpu_miss ? 1u : 0u;

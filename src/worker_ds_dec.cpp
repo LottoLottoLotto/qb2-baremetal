@@ -302,11 +302,9 @@ static void run_mxfp4_stage_ncrisc() {
 static inline void run_mxfp4_expand_ncrisc() {}
 
 // ============================================================================
-// Primitive 15 (NCRISC): Stage-26 Dual-RISC 2.5-bit K-NF2 (5,120 B) -> BFP4_b (9,216 B) Expand
-//   BRISC reads 5,120 B K-NF2 pages into raw_slot[0..1] (+0x0000/+0x4800), ensures stg_slot[slot]
-//   is free (m.w_free > p - 2), publishes m.out_ready = p + 1, and expands tiles [0..8) in parallel
-//   while NCRISC expands tiles [8..16) via MEM_LOCAL_BASE Dual-LUT + L0 D-cache + 16B coalescing,
-//   then signals BRISC via m.out_free = p + 1 so BRISC hands all 16 tiles to TRISC0 via m.w_ready.
+// Primitive 15 (NCRISC): Stage-27 3-RISC Dual-Port 2.5-bit K-NF2 -> BFP4_b Expand
+//   BRISC [0..6) + NCRISC [6..12) (L1 Port #2) + TRISC1 [12..16) (L1 Port #3) expand each
+//   5,120 B page into 16 x 576 B BFP4_b tiles via MEM_LOCAL_BASE Dual-LUT + ds_store128_l1.
 // ============================================================================
 [[gnu::noinline, gnu::optimize("O2,no-tree-loop-distribute-patterns")]] static void run_nf2_expand_ncrisc() {
     volatile DsWorkerMailbox &m = wmb();
@@ -320,7 +318,7 @@ static inline void run_mxfp4_expand_ncrisc() {}
         const uint32_t raw_base = DS_L1_MXFP4_RING_ADDR + slot * DS_MXFP4_RAW_SLOT_STRIDE;
         const uint32_t stg_base = DS_L1_MXFP4_RING_ADDR + DS_MXFP4_STAGE_BASE_OFF + slot * DS_MXFP4_STAGE_SLOT_STRIDE;
 
-        ds_nf2_expand_tiles_fast(raw_base, stg_base, 8u, DS_MXFP4_TILES_PER_PAGE);
+        ds_nf2_expand_tiles_fast(raw_base, stg_base, 6u, 12u);
         m.out_free = p + 1u;
         FENCE();
     }
@@ -1353,7 +1351,7 @@ static void run_mxfp4_expand_trisc1() {
 static void run_nf2_expand_trisc1() {
     ensure_tensix_inited();
     volatile DsWorkerMailbox &m = wmb();
-    const uint32_t total_tiles = mx_desc().num_pages * DS_MXFP4_TILES_PER_PAGE;
+    const uint32_t num_pages = mx_desc().num_pages;
 
     TTI_SETRWC(0u, 0u, 0u, 0u, 0u, 15u);
     TTI_SETC16(14u, 0x0000u);
@@ -1385,18 +1383,32 @@ static void run_nf2_expand_trisc1() {
     }
 
     uint32_t half = 0u;
-    for (uint32_t t = 0u; t < total_tiles; ++t) {
-        tensix_instruction(TT_OP_SEMWAIT(STALL_MATH | STALL_SYNC, DS_SEM_EMPTY, 1u));
-        tensix_instruction(TT_OP_SEMGET(DS_SEM_EMPTY));
-        TTI_SETRWC(0u, 0u, 0u, 0u, 0u, 15u);
-        if (half != 0u) {
-            TTI_REPLAY(0u, 8u, 0u, 0u);
+    for (uint32_t p = 0u; p < num_pages; ++p) {
+        // Stage-27: Expand tiles [12..16) on dedicated L1 Port #3 in parallel with BRISC/NCRISC on Port #2!
+        while (m.out_ready <= p) {
+            FENCE();
         }
-        TTI_REPLAY(21u, 8u, 0u, 0u);
-        TTI_CLEARDVALID(1u, 0u);
-        TTI_STALLWAIT(STALL_MATH | STALL_SYNC, WAIT_FPU);
-        tensix_instruction(TT_OP_SEMPOST(DS_SEM_FILLED));
-        half ^= 1u;
+        const uint32_t slot = p & 1u;
+        const uint32_t raw_base = DS_L1_MXFP4_RING_ADDR + slot * DS_MXFP4_RAW_SLOT_STRIDE;
+        const uint32_t stg_base =
+            DS_L1_MXFP4_RING_ADDR + DS_MXFP4_STAGE_BASE_OFF + slot * DS_MXFP4_STAGE_SLOT_STRIDE;
+        ds_nf2_expand_tiles_fast(raw_base, stg_base, 12u, DS_MXFP4_TILES_PER_PAGE);
+        m.arg3 = p + 1u;
+        FENCE();
+
+        for (uint32_t t = 0u; t < DS_MXFP4_TILES_PER_PAGE; ++t) {
+            tensix_instruction(TT_OP_SEMWAIT(STALL_MATH | STALL_SYNC, DS_SEM_EMPTY, 1u));
+            tensix_instruction(TT_OP_SEMGET(DS_SEM_EMPTY));
+            TTI_SETRWC(0u, 0u, 0u, 0u, 0u, 15u);
+            if (half != 0u) {
+                TTI_REPLAY(0u, 8u, 0u, 0u);
+            }
+            TTI_REPLAY(21u, 8u, 0u, 0u);
+            TTI_CLEARDVALID(1u, 0u);
+            TTI_STALLWAIT(STALL_MATH | STALL_SYNC, WAIT_FPU);
+            tensix_instruction(TT_OP_SEMPOST(DS_SEM_FILLED));
+            half ^= 1u;
+        }
     }
     TTI_SETRWC(0u, 0u, 0u, 0u, 0u, 15u);
     wait_tensix(WAIT_FPU | WAIT_SFPU);
@@ -1569,7 +1581,7 @@ static void run_mxfp4_expand_trisc2() {
 
 extern "C" [[gnu::optimize("Os")]] void worker_5r_main() {
     disable_dcache_and_sg();
-#if DS_WORKER_RISC == DS_RISC_NCRISC
+#if DS_WORKER_RISC == DS_RISC_NCRISC || DS_WORKER_RISC == DS_RISC_TRISC1
     ds_nf2_init_local_lut();
 #endif
     volatile DsWorkerMailbox &m = wmb();

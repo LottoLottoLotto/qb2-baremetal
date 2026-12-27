@@ -1366,6 +1366,35 @@ void test_nf2_stage25(const ds::DsSafetensors &st) {
         fail("Stage-25 promoted K-NF2 expert missing bit-0 tag in slot_table");
     }
 
+    // Stage-27: Verify flush_ready_to_store stop_pred interrupts cleanly without losing remaining ready entries!
+    size_t stop_uploads = 0u;
+    small_hstore.set_upload_banks_callback([&](uint32_t slot, uint64_t dram_addr, const uint8_t * /*banks*/) {
+        if (slot < 2u || (dram_addr & 1ull) == 0ull) {
+            fail("Stage-27 stop_pred K-NF2 upload did not target a tagged K-NF2 slot");
+        }
+        ++stop_uploads;
+    });
+    hprom.record_miss(0u, 0u, 3u);
+    hprom.record_miss(0u, 1u, 2u);
+    const uint32_t hpacked2 = hprom.pack_top_candidates_until(small_hstore, 2u, 1u, nullptr, &hps);
+    if (hpacked2 != 2u || hprom.ready_count() != 2u) {
+        fail("Stage-27 expected 2 packed candidates, got " + std::to_string(hpacked2));
+    }
+    uint32_t pred_calls = 0u;
+    ds::DsAdaptivePromoteStats stop_ps{};
+    if (!hprom.flush_ready_to_store(small_hstore, 2u, &stop_ps, &err, [&]() { return (pred_calls++ >= 1u); })) {
+        fail("Stage-27 flush_ready_to_store(stop_pred) failed: " + err);
+    }
+    if (stop_ps.promoted_count != 1u || stop_uploads != 1u || hprom.ready_count() != 1u) {
+        fail("Stage-27 stop_pred did not stop cleanly after 1 upload (promoted=" +
+             std::to_string(stop_ps.promoted_count) + " ready=" + std::to_string(hprom.ready_count()) + ")");
+    }
+    ds::DsAdaptivePromoteStats rem_ps{};
+    if (!hprom.flush_ready_to_store(small_hstore, 1u, &rem_ps, &err) || rem_ps.promoted_count != 1u ||
+        stop_uploads != 2u || hprom.ready_count() != 0u) {
+        fail("Stage-27 remainder flush_ready_to_store failed");
+    }
+
     // 5. Verify DsWeightCache hybrid key isolation + hybrid MXFP4/K-NF2 completeness validation!
     const std::string hcache_root = "/tmp/ds_wcache_hybrid_test";
     std::error_code ec;

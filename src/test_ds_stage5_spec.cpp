@@ -3009,7 +3009,9 @@ int main(int argc, char **argv) {
         auto run_dspark_draft = [&](uint32_t pos_base, uint32_t last_tok, uint32_t rem_start, uint32_t rem_cnt,
                                     std::array<uint32_t, DS_DSPARK_BLOCK_SIZE> &draft_out,
                                     std::array<float, DS_DSPARK_BLOCK_SIZE> &conf_out,
-                                    double &ms_out, double &eth_out, bool is_first_step = false) {
+                                    double &ms_out, double &eth_out, bool is_first_step = false,
+                                    uint32_t flush_cap = 0u, uint32_t *flushed_in_draft_out = nullptr) {
+            if (flushed_in_draft_out != nullptr) *flushed_in_draft_out = 0u;
             ds::ds_upload_replicated_ch0_4chip(sess, plan.embed_in_dram_addr,
                                                embed_bf16 + size_t(last_tok) * DS_DIM, DS_DIM * 2u);
             ++step_seq;
@@ -3024,8 +3026,8 @@ int main(int argc, char **argv) {
                 sess.write_l1(r, lead[r], DS_L1_STEP_MB_ADDR + 8u, reinterpret_cast<const uint8_t *>(&cmd) + 8u, 56u);
                 sess.write_l1_u32(r, lead[r], DS_L1_STEP_MB_ADDR, step_seq);
             }
-            // Stage-22B + Stage-24: Overlap 8-thread AVX2 pre-packing of top-scored cold experts inside DSpark's
-            // 11-59 ms dead DDR5 window while all 4 Blackhole chips execute DSpark on-device!
+            // Stage-22B + Stage-24 + Stage-27: Overlap 8-thread pre-packing AND GDDR6 PCIe promotion uploads
+            // inside DSpark's 11-16 ms dead host window (DSpark never touches plan.expert_pool_dram_addr!).
             if (sess.is_silicon() && !promoter.is_disabled()) {
                 auto dspark_done = [&]() {
                     return sess.read_l1_u32(0u, lead[0],
@@ -3033,6 +3035,15 @@ int main(int argc, char **argv) {
                 };
                 (void)promoter.pack_top_candidates_until(
                     store, is_first_step ? 32u : 12u, is_first_step ? 2u : 3u, dspark_done);
+                if (flush_cap > 0u && promoter.ready_count() > 0u && !dspark_done()) {
+                    ds::DsAdaptivePromoteStats dsp_ps{};
+                    if (!promoter.flush_ready_to_store(store, flush_cap, &dsp_ps, &err, dspark_done)) {
+                        throw std::runtime_error("DsAdaptivePromoter::flush_ready_to_store(dspark) failed: " + err);
+                    }
+                    if (flushed_in_draft_out != nullptr) {
+                        *flushed_in_draft_out = uint32_t(dsp_ps.promoted_count);
+                    }
+                }
                 // Stage-24: If DSpark still has spare milliseconds, proactively repin 1 unpinned LRU-head expert
                 // in DDR5 so flush_ready_to_store() never stalls on synchronous NVMe repin!
                 if (!dspark_done()) {
@@ -3867,6 +3878,8 @@ int main(int argc, char **argv) {
                         if (i == 0u) break;
                     }
                 }
+                const uint32_t flush_cap = (spec_steps == 0u) ? 16u : (lossy_nf2 ? 10u : 6u);
+                uint32_t flushed_in_draft = 0u;
                 if (!ngram_hit) {
                     uint32_t rem_start = dspark_rem_pos;
                     uint32_t rem_cnt = (pos_base > dspark_rem_pos) ? (pos_base - dspark_rem_pos) : 0u;
@@ -3875,19 +3888,20 @@ int main(int argc, char **argv) {
                         rem_cnt = 128u;
                     }
                     run_dspark_draft(pos_base + 1u, cur_tok, rem_start, rem_cnt, draft, draft_conf, draft_ms,
-                                     draft_eth_ms, spec_steps == 0u);
+                                     draft_eth_ms, spec_steps == 0u, flush_cap, &flushed_in_draft);
                     dspark_rem_pos = pos_base;
                 }
                 sum_draft_wall_ms +=
                     std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_dw0).count();
 
-                // Stage-22B: Flush experts pre-packed during DSpark's dead DDR5 window into GDDR6 BEFORE
-                // run_verify_multi() launches, so promoted experts hit GDDR6 on THIS verify step!
+                // Stage-27: Only flush any remaining (flush_cap - flushed_in_draft) experts that didn't finish
+                // during DSpark's 11-16 ms window (or on 0.00 ms n-gram steps), preserving identical cache state!
                 CpuMissTiming step_ctiming{};
-                if (sess.is_silicon() && !promoter.is_disabled() && promoter.ready_count() > 0u) {
+                step_ctiming.promoted_count += flushed_in_draft;
+                const uint32_t rem_flush = (flush_cap > flushed_in_draft) ? (flush_cap - flushed_in_draft) : 0u;
+                if (sess.is_silicon() && !promoter.is_disabled() && rem_flush > 0u && promoter.ready_count() > 0u) {
                     ds::DsAdaptivePromoteStats ps{};
-                    const uint32_t flush_cap = (spec_steps == 0u) ? 16u : (lossy_nf2 ? 10u : 6u);
-                    if (!promoter.flush_ready_to_store(store, flush_cap, &ps, &err)) {
+                    if (!promoter.flush_ready_to_store(store, rem_flush, &ps, &err)) {
                         throw std::runtime_error("DsAdaptivePromoter::flush_ready_to_store failed: " + err);
                     }
                     step_ctiming.promoted_count += ps.promoted_count;

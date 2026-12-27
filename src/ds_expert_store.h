@@ -551,8 +551,11 @@ class DsAdaptivePromoter {
                                        DsAdaptivePromoteStats *stats_out = nullptr);
 
     // Uploads up to `max_uploads` ready pre-packed experts into `store` across all 4 PCIe links in parallel.
+    // Stage-27: Optional `stop_pred` lets callers overlap promotion uploads inside DSpark's dead host window,
+    // stopping cleanly before popping the next ready item as soon as DSpark finishes on silicon.
     bool flush_ready_to_store(DsExpertStore &store, uint32_t max_uploads,
-                              DsAdaptivePromoteStats *stats_out = nullptr, std::string *err = nullptr);
+                              DsAdaptivePromoteStats *stats_out = nullptr, std::string *err = nullptr,
+                              const std::function<bool()> &stop_pred = {});
 
   private:
     struct Impl;

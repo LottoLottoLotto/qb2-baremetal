@@ -1496,7 +1496,9 @@ struct ds_engine {
 
     void run_dspark_draft(uint32_t pos_base, uint32_t last_tok, uint32_t rem_start, uint32_t rem_cnt,
                           std::array<uint32_t, DS_DSPARK_BLOCK_SIZE> &draft_out,
-                          std::array<float, DS_DSPARK_BLOCK_SIZE> &conf_out) {
+                          std::array<float, DS_DSPARK_BLOCK_SIZE> &conf_out,
+                          uint32_t flush_cap = 0u, uint32_t *flushed_in_draft_out = nullptr) {
+        if (flushed_in_draft_out != nullptr) *flushed_in_draft_out = 0u;
         if (embed_bf16 != nullptr) {
             if (nchips == 4u) {
                 ds::ds_upload_replicated_ch0_4chip(sess, plan.embed_in_dram_addr,
@@ -1527,6 +1529,16 @@ struct ds_engine {
             };
             (void)promoter.pack_top_candidates_until(
                 store, need_prewarm_step ? 32u : 12u, need_prewarm_step ? 2u : 3u, dspark_done);
+            if (flush_cap > 0u && promoter.ready_count() > 0u && !dspark_done()) {
+                ds::DsAdaptivePromoteStats dsp_ps{};
+                std::string perr;
+                if (!promoter.flush_ready_to_store(store, flush_cap, &dsp_ps, &perr, dspark_done)) {
+                    throw DsApiError(DS_ERR_DEVICE, "DsAdaptivePromoter::flush_ready_to_store(dspark) failed: " + perr);
+                }
+                if (flushed_in_draft_out != nullptr) {
+                    *flushed_in_draft_out = uint32_t(dsp_ps.promoted_count);
+                }
+            }
             if (!dspark_done()) {
                 uint16_t ul = 0u;
                 uint16_t ue = 0u;
@@ -2187,7 +2199,9 @@ ds_status_t ds_engine_spec_step(ds_engine_t *engine, int32_t last_token_id, uint
             }
         }
 
-        // 2. DSpark 3-layer MTP Drafter
+        // 2. DSpark 3-layer MTP Drafter (Stage-27: overlaps pre-pack + GDDR6 promotion flush inside DSpark!)
+        const uint32_t flush_cap = engine->need_prewarm_step ? 16u : (engine->lossy_nf2 ? 10u : 6u);
+        uint32_t flushed_in_draft = 0u;
         if (!ngram_hit) {
             uint32_t rem_start = engine->dspark_rem_pos;
             uint32_t rem_cnt = (pos > engine->dspark_rem_pos) ? (pos - engine->dspark_rem_pos) : 0u;
@@ -2195,7 +2209,8 @@ ds_status_t ds_engine_spec_step(ds_engine_t *engine, int32_t last_token_id, uint
                 rem_start = pos - 128u;
                 rem_cnt = 128u;
             }
-            engine->run_dspark_draft(pos + 1u, uint32_t(last_token_id), rem_start, rem_cnt, draft, draft_conf);
+            engine->run_dspark_draft(pos + 1u, uint32_t(last_token_id), rem_start, rem_cnt, draft, draft_conf,
+                                     flush_cap, &flushed_in_draft);
             engine->dspark_rem_pos = pos;
         }
 
@@ -2226,11 +2241,11 @@ ds_status_t ds_engine_spec_step(ds_engine_t *engine, int32_t last_token_id, uint
         }
 
         std::array<uint32_t, 6> verified{};
+        const uint32_t rem_flush = (flush_cap > flushed_in_draft) ? (flush_cap - flushed_in_draft) : 0u;
         if (engine->has_weights && engine->sess.is_silicon() && engine->promoter.is_ready() &&
-            !engine->promoter.is_disabled() && engine->promoter.ready_count() > 0u) {
+            !engine->promoter.is_disabled() && rem_flush > 0u && engine->promoter.ready_count() > 0u) {
             std::string perr;
-            if (!engine->promoter.flush_ready_to_store(
-                    engine->store, engine->need_prewarm_step ? 16u : (engine->lossy_nf2 ? 10u : 6u), nullptr, &perr)) {
+            if (!engine->promoter.flush_ready_to_store(engine->store, rem_flush, nullptr, &perr)) {
                 throw DsApiError(DS_ERR_DEVICE, "DsAdaptivePromoter::flush_ready_to_store failed: " + perr);
             }
         }
