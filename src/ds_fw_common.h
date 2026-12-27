@@ -133,6 +133,7 @@ static inline void ds_store128_l1(uint32_t *dst16, uint32_t w0, uint32_t w1, uin
     auto *__restrict__ dst_sc32 = (uint32_t *)dst_tile_addr;
 
     uint32_t any_zero = 0u;
+    #pragma GCC unroll 4
     for (uint32_t g = 0u; g < 16u; g += 4u) {
         const uint32_t s0 = src_sc32[g + 0u];
         const uint32_t s1 = src_sc32[g + 1u];
@@ -147,10 +148,26 @@ static inline void ds_store128_l1(uint32_t *dst16, uint32_t w0, uint32_t w1, uin
     auto *__restrict__ n32 = dst_sc32 + 16u;
     if (__builtin_expect((any_zero & 0x80808080u) == 0u, 1)) {
         for (uint32_t i = 0u; i < 256u; i += 8u) {
-            const uint32_t o0 = uint32_t(lut_lo[q8[i + 0u]]) | lut_hi[q8[i + 1u]];
-            const uint32_t o1 = uint32_t(lut_lo[q8[i + 2u]]) | lut_hi[q8[i + 3u]];
-            const uint32_t o2 = uint32_t(lut_lo[q8[i + 4u]]) | lut_hi[q8[i + 5u]];
-            const uint32_t o3 = uint32_t(lut_lo[q8[i + 6u]]) | lut_hi[q8[i + 7u]];
+            const uint32_t b0 = q8[i + 0u];
+            const uint32_t b1 = q8[i + 1u];
+            const uint32_t b2 = q8[i + 2u];
+            const uint32_t b3 = q8[i + 3u];
+            const uint32_t lo0 = uint32_t(lut_lo[b0]);
+            const uint32_t hi0 = lut_hi[b1];
+            const uint32_t lo1 = uint32_t(lut_lo[b2]);
+            const uint32_t hi1 = lut_hi[b3];
+            const uint32_t b4 = q8[i + 4u];
+            const uint32_t b5 = q8[i + 5u];
+            const uint32_t b6 = q8[i + 6u];
+            const uint32_t b7 = q8[i + 7u];
+            const uint32_t o0 = lo0 | hi0;
+            const uint32_t o1 = lo1 | hi1;
+            const uint32_t lo2 = uint32_t(lut_lo[b4]);
+            const uint32_t hi2 = lut_hi[b5];
+            const uint32_t lo3 = uint32_t(lut_lo[b6]);
+            const uint32_t hi3 = lut_hi[b7];
+            const uint32_t o2 = lo2 | hi2;
+            const uint32_t o3 = lo3 | hi3;
             ds_store128_l1(n32 + (i >> 1u), o0, o1, o2, o3);
         }
     } else {

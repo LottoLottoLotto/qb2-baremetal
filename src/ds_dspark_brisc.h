@@ -77,11 +77,9 @@ namespace {
                     dst[d] = ds_math::f32_to_bf16(vb * inv_rms * mnw[d]);
                 }
             }
-            dspark_tile_x_to_l1((const uint16_t *)kDspXUntiledL1, rn, DS_DIM, DS_L1_X_ACT_ADDR);
-            const uint32_t bcast_bytes = (rn <= 1u) ? (DS_DIM * 2u) : (DS_DIM * 16u);
-            noc0_mcast_all(DS_L1_X_ACT_ADDR, DS_L1_X_ACT_ADDR, bcast_bytes, false);
+            FENCE();
         }
-        sync_chip();
+        dspark_tile_x_strided_parallel(kDspXUntiledL1, DS_DIM, rn, DS_DIM, DS_L1_X_ACT_ADDR);
 
         // 3. Project keys for all 3 DSpark layers: kv_norm + SWA RoPE(pos) -> swa_ring[pos % 160]
         for (uint32_t m = 0u; m < DS_DSPARK_LAYERS; ++m) {
@@ -143,13 +141,11 @@ namespace {
     };
     static_assert(sizeof(DsparkAttnMeta) <= 1536u, "DsparkAttnMeta fits in DS_L1_SCALAR_ADDR");
 
-    // 1. Tile h_norm[0..4] (ALREADY in Lead Core 0's kDspXUntiledL1!) & mcast ONCE to DS_L1_X_ACT_ADDR (80 KiB)
+    // 1. Stage-35: Parallel 16-core tile of h_norm[0..4] (ALREADY in Lead Core 0's kDspXUntiledL1!)
     if (rank == 0u) {
         noc0_read_sync(c.dram_noc0[0], ld.attn_meta_addr, DS_L1_ATTN_META_ADDR, 7424u);
-        dspark_tile_x_to_l1((const uint16_t *)kDspXUntiledL1, DS_DSPARK_BLOCK_SIZE, DS_DIM, DS_L1_X_ACT_ADDR);
-        noc0_mcast_all(DS_L1_X_ACT_ADDR, DS_L1_X_ACT_ADDR, DS_DIM * 16u, false);
     }
-    sync_chip();
+    dspark_tile_x_strided_parallel(kDspXUntiledL1, DS_DIM, DS_DSPARK_BLOCK_SIZE, DS_DIM, DS_L1_X_ACT_ADDR);
 
     // 2. Fused wq_a ([1280, 5120] = 80 cores) + wkv ([512, 5120] = 32 cores) in ONE pass (strip-major gather!)
     if (nc >= 112u) {
@@ -198,19 +194,33 @@ namespace {
                               kv_stg, cs_dst);
         FENCE();
         const uint32_t slot = (pos_base + rank) % DS_SWA_RING;
-        uint32_t wr_issued = PHYS_RD32(kNoc0WrAck);
+        uint32_t wr0_issued = PHYS_RD32(kNoc0WrAck);
+        uint32_t wr1_issued = PHYS_RD32(kNoc1WrAck);
         noc0_write_async(c.dram_noc0[slot & 7u], ld.swa_ring_addr + (slot >> 3) * 1024u, DS_L1_Y_ADDR + 0x1000u, 1024u,
                          9u);
-        ++wr_issued;
+        ++wr0_issued;
         if (rank > 0u) {
-            noc0_write_async(c.lead_coord, kDspXUntiledL1 + rank * 1280u * 2u, kDspXUntiledL1 + rank * 1280u * 2u,
-                             1280u * 2u, 9u);
-            ++wr_issued;
             const uint32_t cs_off = uint32_t((uintptr_t)cs_dst - DS_L1_SCALAR_ADDR);
-            noc0_write_async(c.lead_coord, DS_L1_SCALAR_ADDR + cs_off, DS_L1_SCALAR_ADDR + cs_off, 256u, 9u);
-            ++wr_issued;
+            if ((rank & 1u) == 0u) {
+                noc0_write_async(c.lead_coord, kDspXUntiledL1 + rank * 1280u * 2u, kDspXUntiledL1 + rank * 1280u * 2u,
+                                 1280u * 2u, 9u);
+                ++wr0_issued;
+                noc0_write_async(c.lead_coord, DS_L1_SCALAR_ADDR + cs_off, DS_L1_SCALAR_ADDR + cs_off, 256u, 9u);
+                ++wr0_issued;
+            } else {
+                const uint32_t vc = rank & 3u;
+                noc1_write_async(c.lead_noc1_coord, kDspXUntiledL1 + rank * 1280u * 2u,
+                                 kDspXUntiledL1 + rank * 1280u * 2u, 1280u * 2u, 9u, vc);
+                ++wr1_issued;
+                noc1_write_async(c.lead_noc1_coord, DS_L1_SCALAR_ADDR + cs_off, DS_L1_SCALAR_ADDR + cs_off, 256u, 9u,
+                                 vc);
+                ++wr1_issued;
+            }
         }
-        noc0_wait_wr_ack(wr_issued, 9u);
+        noc0_wait_wr_ack(wr0_issued, 9u);
+        if (rank > 0u && (rank & 1u) != 0u) {
+            noc1_wait_wr_ack(wr1_issued, 9u);
+        }
     }
     sync_chip();
     if (rank == 0u) {
@@ -452,22 +462,8 @@ namespace {
         run_hc_mixes_and_norm_multi(ld.hc_ffn_addr, DS_DSPARK_BLOCK_SIZE, scr + kDspScrXStreams, scr + kDspScrHNorm,
                                     attn_pre, ffn_pre, ffn_post, ffn_comb);
 
-        // 3e. Stage-31: 16-core parallel tile of h_norm[0..4] (ALREADY in Lead Core 0's kDspXUntiledL1!)
-        if (rank == 0u) {
-            noc0_mcast_all(kDspHNormUntiledSave, kDspXUntiledL1, DS_DSPARK_BLOCK_SIZE * DS_DIM * 2u, true);
-        }
-        sync_chip();
-        dspark_tile_x_strided_parallel(kDspHNormUntiledSave, DS_DIM, DS_DSPARK_BLOCK_SIZE, DS_DIM, DS_L1_X_ACT_ADDR,
-                                       true);
-        if (rank == 0u) {
-            noc0_mcast_all(kDspHNormTiledSave, DS_L1_X_ACT_ADDR, DS_DIM * 16u, true);
-        }
-        sync_chip();
-
-        // 3f. Router [128, 5120] (m_rows = 5, strip-major!) -> parallel 5-core top-3 -> deduplicated unique list
-        dspark_mvmul_generic(ld.router_gate_addr, DS_DSPARK_EXPERTS, DS_DIM, DS_DSPARK_BLOCK_SIZE, 0u, kDspXUntiledL1,
-                             DS_L1_SCRATCH_ADDR, false, false, true);
-
+        // 3e-3g. Stage-35: Fused 80-Core Router (8c) + Shared w1 (36c) + Shared w3 (36c) + Parallel 10-Core Score/SwiGLU!
+        //   Shared DsparkRoutePlan dedup block keeps BRISC binary compact across nc>=80 and <80 sim paths.
         struct alignas(16) DsparkRoutePlan {
             uint32_t n_uniq;
             uint32_t _pad[3];
@@ -483,37 +479,111 @@ namespace {
             uint32_t _pad2[3];
         };
         static_assert(sizeof(DsparkRtrRowRes) == 32u, "DsparkRtrRowRes must be 32 B");
-        constexpr uint32_t kDspRtrResL1 = DS_L1_SCRATCH_ADDR + 0x4000u;
+        const bool dsp_fused = (nc >= 80u);
+        const uint32_t dsp_rtr_res_l1 = DS_L1_SCRATCH_ADDR + (dsp_fused ? 0xC000u : 0x4000u);
 
-        if (rank < DS_DSPARK_BLOCK_SIZE) {
-            noc0_read_sync(c.dram_noc0[0], ld.router_bias_addr, DS_L1_RTR_BIAS_ADDR, DS_DSPARK_EXPERTS * 4u);
-            if (rank > 0u) {
-                noc0_read_sync(c.lead_coord, DS_L1_SCRATCH_ADDR, DS_L1_SCRATCH_ADDR,
-                               DS_DSPARK_BLOCK_SIZE * DS_DSPARK_EXPERTS * 4u);
+        if (dsp_fused) {
+            if (rank == 0u) {
+                noc0_read_sync(c.dram_noc0[0], ld.router_bias_addr, DS_L1_RTR_BIAS_ADDR, DS_DSPARK_EXPERTS * 4u);
+                noc0_mcast_all(DS_L1_RTR_BIAS_ADDR, DS_L1_RTR_BIAS_ADDR, DS_DSPARK_EXPERTS * 4u, false);
+                noc0_mcast_all(kDspHNormUntiledSave, kDspXUntiledL1, DS_DSPARK_BLOCK_SIZE * DS_DIM * 2u, true);
             }
-            auto *rr = (DsparkRtrRowRes *)(kDspRtrResL1 + rank * 32u);
-            router_score_row_o2((const float *)DS_L1_SCRATCH_ADDR, (const float *)DS_L1_RTR_BIAS_ADDR, rank,
-                                DS_DSPARK_BLOCK_SIZE, DS_DSPARK_EXPERTS, DS_DSPARK_TOP_K,
-                                (float *)(DS_L1_SCRATCH_ADDR + 0x8000u), rr->picks, rr->weights);
-            FENCE();
-            if (rank > 0u) {
+            sync_chip();
+            dspark_tile_x_strided_parallel(kDspHNormUntiledSave, DS_DIM, DS_DSPARK_BLOCK_SIZE, DS_DIM,
+                                           kDspHNormTiledSave, true);
+
+            if (rank < 8u) {
+                dspark_mvmul_core(ld.router_gate_addr, DS_DSPARK_EXPERTS, DS_DIM, DS_DSPARK_BLOCK_SIZE, 0u,
+                                  kDspHNormTiledSave, DS_L1_SCRATCH_ADDR, rank, 8u, false, true);
+            } else if (rank < 44u) {
+                dspark_mvmul_core(ld.shared_w1_addr, DS_MOE_HIDDEN_CHIP, DS_DIM, DS_DSPARK_BLOCK_SIZE, 0u,
+                                  kDspHNormTiledSave, DS_L1_SCRATCH_ADDR + 0x4000u, rank - 8u, 36u, false, true);
+            } else if (rank < 80u) {
+                dspark_mvmul_core(ld.shared_w3_addr, DS_MOE_HIDDEN_CHIP, DS_DIM, DS_DSPARK_BLOCK_SIZE, 0u,
+                                  kDspHNormTiledSave, DS_L1_SCRATCH_ADDR + 0x8000u, rank - 44u, 36u, false, true);
+            }
+            sync_chip();
+
+            if (rank == 0u) {
+                noc0_mcast_all(DS_L1_SCRATCH_ADDR, DS_L1_SCRATCH_ADDR, 0xC000u, false);
+            }
+            sync_chip();
+
+            if (rank < DS_DSPARK_BLOCK_SIZE) {
+                auto *rr = (DsparkRtrRowRes *)(dsp_rtr_res_l1 + rank * 32u);
+                router_score_row_o2((const float *)DS_L1_SCRATCH_ADDR, (const float *)DS_L1_RTR_BIAS_ADDR, rank,
+                                    DS_DSPARK_BLOCK_SIZE, DS_DSPARK_EXPERTS, DS_DSPARK_TOP_K,
+                                    (float *)(DS_L1_SCRATCH_ADDR + 0x10000u), rr->picks, rr->weights);
+                FENCE();
+                if (rank > 0u) {
+                    if ((rank & 1u) == 0u) {
+                        noc0_write_sync(c.lead_coord, dsp_rtr_res_l1 + rank * 32u, dsp_rtr_res_l1 + rank * 32u, 32u);
+                    } else {
+                        noc1_write_sync(c.lead_noc1_coord, dsp_rtr_res_l1 + rank * 32u, dsp_rtr_res_l1 + rank * 32u,
+                                        32u, rank & 3u);
+                    }
+                }
+            } else if (rank < 2u * DS_DSPARK_BLOCK_SIZE) {
+                const uint32_t row = rank - DS_DSPARK_BLOCK_SIZE;
+                const uint32_t dst_off = row * DS_MOE_HIDDEN_CHIP * 2u;
+                auto *h_sh = (uint16_t *)(kDspXUntiledL1 + dst_off);
+                shared_swiglu_row_o2((const float *)(DS_L1_SCRATCH_ADDR + 0x4000u),
+                                     (const float *)(DS_L1_SCRATCH_ADDR + 0x8000u), row, DS_DSPARK_BLOCK_SIZE, h_sh,
+                                     DS_MOE_HIDDEN_CHIP);
+                FENCE();
                 if ((rank & 1u) == 0u) {
-                    noc0_write_sync(c.lead_coord, kDspRtrResL1 + rank * 32u, kDspRtrResL1 + rank * 32u, 32u);
+                    noc0_write_sync(c.lead_coord, kDspXUntiledL1 + dst_off, kDspXUntiledL1 + dst_off,
+                                    DS_MOE_HIDDEN_CHIP * 2u);
                 } else {
-                    noc1_write_sync(c.lead_noc1_coord, kDspRtrResL1 + rank * 32u, kDspRtrResL1 + rank * 32u, 32u,
-                                    rank & 3u);
+                    noc1_write_sync(c.lead_noc1_coord, kDspXUntiledL1 + dst_off, kDspXUntiledL1 + dst_off,
+                                    DS_MOE_HIDDEN_CHIP * 2u, rank & 3u);
                 }
             }
+            sync_chip();
+        } else {
+            if (rank == 0u) {
+                noc0_mcast_all(kDspHNormUntiledSave, kDspXUntiledL1, DS_DSPARK_BLOCK_SIZE * DS_DIM * 2u, true);
+            }
+            sync_chip();
+            dspark_tile_x_strided_parallel(kDspHNormUntiledSave, DS_DIM, DS_DSPARK_BLOCK_SIZE, DS_DIM,
+                                           DS_L1_X_ACT_ADDR, true);
+            if (rank == 0u) {
+                noc0_mcast_all(kDspHNormTiledSave, DS_L1_X_ACT_ADDR, DS_DIM * 16u, true);
+            }
+            sync_chip();
+
+            dspark_mvmul_generic(ld.router_gate_addr, DS_DSPARK_EXPERTS, DS_DIM, DS_DSPARK_BLOCK_SIZE, 0u,
+                                 kDspXUntiledL1, DS_L1_SCRATCH_ADDR, false, false, true);
+
+            if (rank < DS_DSPARK_BLOCK_SIZE) {
+                noc0_read_sync(c.dram_noc0[0], ld.router_bias_addr, DS_L1_RTR_BIAS_ADDR, DS_DSPARK_EXPERTS * 4u);
+                if (rank > 0u) {
+                    noc0_read_sync(c.lead_coord, DS_L1_SCRATCH_ADDR, DS_L1_SCRATCH_ADDR,
+                                   DS_DSPARK_BLOCK_SIZE * DS_DSPARK_EXPERTS * 4u);
+                }
+                auto *rr = (DsparkRtrRowRes *)(dsp_rtr_res_l1 + rank * 32u);
+                router_score_row_o2((const float *)DS_L1_SCRATCH_ADDR, (const float *)DS_L1_RTR_BIAS_ADDR, rank,
+                                    DS_DSPARK_BLOCK_SIZE, DS_DSPARK_EXPERTS, DS_DSPARK_TOP_K,
+                                    (float *)(DS_L1_SCRATCH_ADDR + 0x8000u), rr->picks, rr->weights);
+                FENCE();
+                if (rank > 0u) {
+                    if ((rank & 1u) == 0u) {
+                        noc0_write_sync(c.lead_coord, dsp_rtr_res_l1 + rank * 32u, dsp_rtr_res_l1 + rank * 32u, 32u);
+                    } else {
+                        noc1_write_sync(c.lead_noc1_coord, dsp_rtr_res_l1 + rank * 32u, dsp_rtr_res_l1 + rank * 32u,
+                                        32u, rank & 3u);
+                    }
+                }
+            }
+            sync_chip();
         }
-        sync_chip();
 
         if (rank == 0u) {
             auto *rp = (DsparkRoutePlan *)DS_L1_SCALAR_ADDR;
             rp->n_uniq = 0u;
             uint16_t uniq_ids[16]{};
-
             for (uint32_t b = 0u; b < DS_DSPARK_BLOCK_SIZE; ++b) {
-                const auto *rr = (const DsparkRtrRowRes *)(kDspRtrResL1 + b * 32u);
+                const auto *rr = (const DsparkRtrRowRes *)(dsp_rtr_res_l1 + b * 32u);
                 for (uint32_t k = 0u; k < DS_DSPARK_TOP_K; ++k) {
                     const uint16_t eid = rr->picks[k];
                     const float wk = rr->weights[k];
@@ -526,8 +596,8 @@ namespace {
                     }
                     if (u_idx == rp->n_uniq) {
                         uniq_ids[u_idx] = eid;
-                        rp->slot_addrs[u_idx] =
-                            c.dspark_expert_pool_dram_addr + (m * DS_DSPARK_EXPERTS + eid) * DS_DSPARK_EXPERT_STRIDE;
+                        rp->slot_addrs[u_idx] = c.dspark_expert_pool_dram_addr +
+                                                (m * DS_DSPARK_EXPERTS + eid) * DS_DSPARK_EXPERT_STRIDE;
                         for (uint32_t j = 0u; j < DS_DSPARK_BLOCK_SIZE; ++j) rp->weights[u_idx][j] = 0.0f;
                         rp->n_uniq++;
                     }
@@ -539,43 +609,33 @@ namespace {
         }
         sync_chip();
 
-        // 3g. Shared Expert (fused w1 36 cores + w3 36 cores, strip-major!) -> parallel SwiGLU -> w2 -> chunk_acc
-        if (nc >= 72u) {
-            if (rank < 36u) {
-                dspark_mvmul_core(ld.shared_w1_addr, DS_MOE_HIDDEN_CHIP, DS_DIM, DS_DSPARK_BLOCK_SIZE, 0u,
-                                  DS_L1_X_ACT_ADDR, DS_L1_SCRATCH_ADDR, rank, 36u, false, true);
-            } else if (rank < 72u) {
-                dspark_mvmul_core(ld.shared_w3_addr, DS_MOE_HIDDEN_CHIP, DS_DIM, DS_DSPARK_BLOCK_SIZE, 0u,
-                                  DS_L1_X_ACT_ADDR, DS_L1_SCRATCH_ADDR + 0x4000u, rank - 36u, 36u, false, true);
-            }
-            sync_chip();
-        } else {
+        if (!dsp_fused) {
             dspark_mvmul_generic(ld.shared_w1_addr, DS_MOE_HIDDEN_CHIP, DS_DIM, DS_DSPARK_BLOCK_SIZE, 0u,
                                  kDspXUntiledL1, DS_L1_SCRATCH_ADDR, false, false, true);
             dspark_mvmul_generic(ld.shared_w3_addr, DS_MOE_HIDDEN_CHIP, DS_DIM, DS_DSPARK_BLOCK_SIZE, 0u,
                                  kDspXUntiledL1, DS_L1_SCRATCH_ADDR + 0x4000u, false, false, true);
-        }
-        if (rank == 0u) {
-            noc0_mcast_all(DS_L1_SCRATCH_ADDR, DS_L1_SCRATCH_ADDR, 0x8000u, false);
-        }
-        sync_chip();
-        if (rank < DS_DSPARK_BLOCK_SIZE) {
-            auto *h_sh = (uint16_t *)(kDspXUntiledL1 + rank * DS_MOE_HIDDEN_CHIP * 2u);
-            shared_swiglu_row_o2((const float *)DS_L1_SCRATCH_ADDR, (const float *)(DS_L1_SCRATCH_ADDR + 0x4000u),
-                                 rank, DS_DSPARK_BLOCK_SIZE, h_sh, DS_MOE_HIDDEN_CHIP);
-            FENCE();
-            if (rank > 0u) {
-                if ((rank & 1u) == 0u) {
-                    noc0_write_sync(c.lead_coord, kDspXUntiledL1 + rank * DS_MOE_HIDDEN_CHIP * 2u,
-                                    kDspXUntiledL1 + rank * DS_MOE_HIDDEN_CHIP * 2u, DS_MOE_HIDDEN_CHIP * 2u);
-                } else {
-                    noc1_write_sync(c.lead_noc1_coord, kDspXUntiledL1 + rank * DS_MOE_HIDDEN_CHIP * 2u,
-                                    kDspXUntiledL1 + rank * DS_MOE_HIDDEN_CHIP * 2u, DS_MOE_HIDDEN_CHIP * 2u,
-                                    rank & 3u);
+            if (rank == 0u) {
+                noc0_mcast_all(DS_L1_SCRATCH_ADDR, DS_L1_SCRATCH_ADDR, 0x8000u, false);
+            }
+            sync_chip();
+            if (rank < DS_DSPARK_BLOCK_SIZE) {
+                auto *h_sh = (uint16_t *)(kDspXUntiledL1 + rank * DS_MOE_HIDDEN_CHIP * 2u);
+                shared_swiglu_row_o2((const float *)DS_L1_SCRATCH_ADDR, (const float *)(DS_L1_SCRATCH_ADDR + 0x4000u),
+                                     rank, DS_DSPARK_BLOCK_SIZE, h_sh, DS_MOE_HIDDEN_CHIP);
+                FENCE();
+                if (rank > 0u) {
+                    if ((rank & 1u) == 0u) {
+                        noc0_write_sync(c.lead_coord, kDspXUntiledL1 + rank * DS_MOE_HIDDEN_CHIP * 2u,
+                                        kDspXUntiledL1 + rank * DS_MOE_HIDDEN_CHIP * 2u, DS_MOE_HIDDEN_CHIP * 2u);
+                    } else {
+                        noc1_write_sync(c.lead_noc1_coord, kDspXUntiledL1 + rank * DS_MOE_HIDDEN_CHIP * 2u,
+                                        kDspXUntiledL1 + rank * DS_MOE_HIDDEN_CHIP * 2u, DS_MOE_HIDDEN_CHIP * 2u,
+                                        rank & 3u);
+                    }
                 }
             }
+            sync_chip();
         }
-        sync_chip();
 
         dspark_mvmul_generic(ld.shared_w2_addr, DS_DIM, DS_MOE_HIDDEN_CHIP, DS_DSPARK_BLOCK_SIZE, 0u, kDspXUntiledL1,
                              DS_L1_SCRATCH_ADDR, false, true, true);

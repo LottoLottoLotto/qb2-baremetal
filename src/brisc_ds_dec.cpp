@@ -895,7 +895,12 @@ static inline void noc_drain_all() {
             ar_sum4_f32_o2(dst, p0, p1, p2, p3, slice_n);
             FENCE();
             if (rank > 0u) {
-                noc0_write_sync(c.lead_coord, buf_l1 + (off + i0) * 4u, DS_L1_MXFP4_EXP_ADDR, slice_n * 4u);
+                if ((rank & 1u) == 0u) {
+                    noc0_write_sync(c.lead_coord, buf_l1 + (off + i0) * 4u, DS_L1_MXFP4_EXP_ADDR, slice_n * 4u);
+                } else {
+                    noc1_write_sync(c.lead_noc1_coord, buf_l1 + (off + i0) * 4u, DS_L1_MXFP4_EXP_ADDR, slice_n * 4u,
+                                    rank & 3u);
+                }
             }
         }
         sync_chip();
@@ -1220,6 +1225,76 @@ static inline void noc_drain_all() {
 //     layout_mode == 0: K-cat across `num_pages` pages (2 strips x (32*num_pages) K-tiles -> 128 B out)
 //     layout_mode == 1: w2[16..17] (16 strips x 4 K-tiles -> 1,024 B out)
 //     layout_mode == 2: w2[0..15] across `num_pages` pages (2*num_pages strips x 32 K-tiles -> 128*num_pages B out)
+// Stage-35B: Compiled at -O2 matching the 4 workers so BRISC is never the straggler on K-NF2 expansion.
+[[gnu::noinline, gnu::optimize("O2,no-tree-loop-distribute-patterns")]] static void
+run_nf2_expand_brisc_o2(uint32_t base_addr, uint32_t page_base, uint32_t num_pages, uint32_t layout_mode,
+                        uint32_t exp_l1_addr, uint32_t vc, uint32_t &rd_issued) {
+    const volatile DsDecodeConfig &c = cfg_ro();
+    volatile DsWorkerMailbox &m = wmb();
+    static constexpr uint8_t kBeg[5] = {0u, 3u, 6u, 9u, 12u};
+    static constexpr uint8_t kEnd[5] = {3u, 6u, 9u, 12u, 16u};
+    const auto *__restrict__ lut_lo = (const uint16_t *)DS_NF2_LOCAL_LUT_LO_ADDR;
+    const auto *__restrict__ lut_hi = (const uint32_t *)DS_NF2_LOCAL_LUT_HI_ADDR;
+
+    uint32_t nf2_rd_target[4]{};
+    uint32_t p_issued = 0u;
+    uint32_t p_landed = 0u;
+    auto pump_noc = [&]() {
+        while (p_issued < num_pages && (p_issued - p_landed) < 4u) {
+            const uint32_t id = p_issued & 3u;
+            const uint32_t pidx = page_base + p_issued;
+            const uint32_t ch = pidx & 7u;
+            const uint32_t dram_off = base_addr + (pidx >> 3) * DS_NF2_PAGE_BYTES;
+            noc0_read_chunked(c.dram_noc0[ch], dram_off,
+                              DS_L1_MXFP4_RING_ADDR + (p_issued & 15u) * DS_NF2_PAGE_BYTES, DS_NF2_PAGE_BYTES, id, vc,
+                              rd_issued);
+            nf2_rd_target[id] = rd_issued;
+            ++p_issued;
+        }
+        const uint32_t prev_landed = p_landed;
+        while (p_landed < p_issued) {
+            const uint32_t lid = p_landed & 3u;
+            if ((int32_t)(PHYS_RD32(kNoc0RdResp) - nf2_rd_target[lid]) < 0 || !noc_id_idle(kNoc0, lid)) {
+                break;
+            }
+            ++p_landed;
+        }
+        if (p_landed > prev_landed) {
+            FENCE();
+            m.out_ready = p_landed;
+            FENCE();
+        }
+    };
+
+    pump_noc();
+    ds_nf2_l0_cache_enable();
+    uint32_t s_idx = 0u;
+    uint32_t last_dst_addr = exp_l1_addr;
+    for (uint32_t p = 0u; p < num_pages; ++p) {
+        while (p_landed <= p) {
+            pump_noc();
+        }
+        pump_noc();
+        const uint32_t t_beg = kBeg[s_idx];
+        const uint32_t t_end = kEnd[s_idx];
+        s_idx = (s_idx == 4u) ? 0u : (s_idx + 1u);
+
+        const uint32_t raw_base = DS_L1_MXFP4_RING_ADDR + (p & 15u) * DS_NF2_PAGE_BYTES;
+        for (uint32_t t = t_beg; t < t_end; ++t) {
+            const uint32_t dst_idx = (layout_mode == 0u)
+                                         ? ((t < 8u) ? (p * 8u + t) : (num_pages * 8u + p * 8u + (t - 8u)))
+                                         : (p * DS_MXFP4_TILES_PER_PAGE + t);
+            const uint32_t dst_tile = exp_l1_addr + dst_idx * DS_BFP4_STAGE_TILE_BYTES;
+            ds_nf2_expand_tile_body(raw_base + t * DS_NF2_STAGE_TILE_BYTES, dst_tile, lut_lo, lut_hi);
+            last_dst_addr = dst_tile + DS_BFP4_STAGE_TILE_BYTES - 4u;
+        }
+    }
+    while (p_landed < num_pages) {
+        pump_noc();
+    }
+    ds_nf2_l0_cache_disable_and_commit(last_dst_addr, num_pages > 0u);
+}
+
 [[gnu::noinline, gnu::optimize("Os")]] static void run_mxfp4_expand_only(uint32_t slot_dram_addr, uint32_t page_base,
                                                                           uint32_t num_pages, uint32_t layout_mode,
                                                                           uint32_t exp_l1_addr = DS_L1_MXFP4_EXP_ADDR) {
@@ -1258,73 +1333,7 @@ static inline void noc_drain_all() {
     uint32_t rd_issued = PHYS_RD32(kNoc0RdResp);
     uint32_t slot_rd_target[2]{};
     if (is_nf2) {
-        // Stage-30 Batch-Pipelined 5-RISC Rotating (3+3+3+3+4) K-NF2 -> BFP4_b expander:
-        //   - Streams all num_pages (<= 10 <= 16) into disjoint 5,120 B slots in the 80 KiB ring using
-        //     4-way pipelined async NOC0 reads (id = p & 3, < 6 in-flight Hard Law #1).
-        //   - Zero per-page worker->BRISC barriers and single L0 D-cache session across all num_pages!
-        //   - Rotating 5-RISC slice assignment gives every RISC exactly 32 tiles on 10-page w1/w3 (25-26 on 8-page w2).
-        static constexpr uint8_t kBeg[5] = {0u, 3u, 6u, 9u, 12u};
-        static constexpr uint8_t kEnd[5] = {3u, 6u, 9u, 12u, 16u};
-        const auto *__restrict__ lut_lo = (const uint16_t *)DS_NF2_LOCAL_LUT_LO_ADDR;
-        const auto *__restrict__ lut_hi = (const uint32_t *)DS_NF2_LOCAL_LUT_HI_ADDR;
-
-        uint32_t nf2_rd_target[4]{};
-        uint32_t p_issued = 0u;
-        uint32_t p_landed = 0u;
-        auto pump_noc = [&]() {
-            while (p_issued < num_pages && (p_issued - p_landed) < 4u) {
-                const uint32_t id = p_issued & 3u;
-                const uint32_t pidx = page_base + p_issued;
-                const uint32_t ch = pidx & 7u;
-                const uint32_t dram_off = base_addr + (pidx >> 3) * DS_NF2_PAGE_BYTES;
-                noc0_read_chunked(c.dram_noc0[ch], dram_off,
-                                  DS_L1_MXFP4_RING_ADDR + (p_issued & 15u) * DS_NF2_PAGE_BYTES, DS_NF2_PAGE_BYTES, id,
-                                  vc, rd_issued);
-                nf2_rd_target[id] = rd_issued;
-                ++p_issued;
-            }
-            const uint32_t prev_landed = p_landed;
-            while (p_landed < p_issued) {
-                const uint32_t lid = p_landed & 3u;
-                if ((int32_t)(PHYS_RD32(kNoc0RdResp) - nf2_rd_target[lid]) < 0 || !noc_id_idle(kNoc0, lid)) {
-                    break;
-                }
-                ++p_landed;
-            }
-            if (p_landed > prev_landed) {
-                FENCE();
-                m.out_ready = p_landed;
-                FENCE();
-            }
-        };
-
-        pump_noc();
-        ds_nf2_l0_cache_enable();
-        uint32_t s_idx = 0u;
-        uint32_t last_dst_addr = exp_l1_addr;
-        for (uint32_t p = 0u; p < num_pages; ++p) {
-            while (p_landed <= p) {
-                pump_noc();
-            }
-            pump_noc();
-            const uint32_t t_beg = kBeg[s_idx];
-            const uint32_t t_end = kEnd[s_idx];
-            s_idx = (s_idx == 4u) ? 0u : (s_idx + 1u);
-
-            const uint32_t raw_base = DS_L1_MXFP4_RING_ADDR + (p & 15u) * DS_NF2_PAGE_BYTES;
-            for (uint32_t t = t_beg; t < t_end; ++t) {
-                const uint32_t dst_idx = (layout_mode == 0u)
-                                             ? ((t < 8u) ? (p * 8u + t) : (num_pages * 8u + p * 8u + (t - 8u)))
-                                             : (p * DS_MXFP4_TILES_PER_PAGE + t);
-                const uint32_t dst_tile = exp_l1_addr + dst_idx * DS_BFP4_STAGE_TILE_BYTES;
-                ds_nf2_expand_tile_body(raw_base + t * DS_NF2_STAGE_TILE_BYTES, dst_tile, lut_lo, lut_hi);
-                last_dst_addr = dst_tile + DS_BFP4_STAGE_TILE_BYTES - 4u;
-            }
-        }
-        while (p_landed < num_pages) {
-            pump_noc();
-        }
-        ds_nf2_l0_cache_disable_and_commit(last_dst_addr, num_pages > 0u);
+        run_nf2_expand_brisc_o2(base_addr, page_base, num_pages, layout_mode, exp_l1_addr, vc, rd_issued);
     } else {
         uint32_t p_issued = 0u;
         uint32_t p_landed = 0u;

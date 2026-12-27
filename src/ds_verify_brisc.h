@@ -1502,7 +1502,12 @@ static inline uint32_t hc_kick_ncrisc_post_half(uint32_t s_base_addr, uint32_t s
     const uint32_t h_u_stride = all_b1 ? 1152u : 9216u;
 
     // Phase 1: batch_n x 18 (<= 108) (u, ot) tasks in parallel!
+    // Stage-35: When nc >= p1_tasks (every core runs <= 1 task), expand w1 -> DS_L1_MXFP4_EXP_ADDR and
+    // w3 -> kVfyL1W3Exp (DS_L1_SCRATCH_ADDR + 0x4000, disjoint from end-of-Phase-1 gather [0..0x1B00))
+    // back-to-back, then run both MVMULs back-to-back to eliminate 2x g_tensix_mode thrashing per task!
+    constexpr uint32_t kVfyL1W3Exp = DS_L1_SCRATCH_ADDR + 0x4000u; // 0x120000..0x14A800 (< 0x157000 NCRISC)
     const uint32_t p1_tasks = batch_n * DS_MOE_HIDDEN_TILES_CHIP;
+    const bool dual_exp_p1 = (nc >= p1_tasks);
     for (uint32_t task = rank; task < p1_tasks; task += nc) {
         const uint32_t u = task / DS_MOE_HIDDEN_TILES_CHIP;
         const uint32_t ot = task - u * DS_MOE_HIDDEN_TILES_CHIP;
@@ -1515,15 +1520,30 @@ static inline uint32_t hc_kick_ncrisc_post_half(uint32_t s_base_addr, uint32_t s
             memset((void *)h_stg, 0, wr_bytes);
         } else if (sr >= 0) {
             const uint32_t x_row_l1 = h_norm_untiled_l1_addr + uint32_t(sr) * DS_DIM * 2u;
-            run_mxfp4_pages_mvmul_batched(slot_addr, ot * 10u, 10u, 0u, x_row_l1, DS_L1_OUT_RING_ADDR, 1u);
-            run_mxfp4_pages_mvmul_batched(slot_addr, 180u + ot * 10u, 10u, 0u, x_row_l1, DS_L1_OUT_RING_ADDR + 128u,
-                                          1u);
+            if (dual_exp_p1) {
+                run_mxfp4_expand_only(slot_addr, ot * 10u, 10u, 0u, DS_L1_MXFP4_EXP_ADDR);
+                run_mxfp4_expand_only(slot_addr, 180u + ot * 10u, 10u, 0u, kVfyL1W3Exp);
+                run_mxfp4_mm_only(10u, 0u, x_row_l1, DS_L1_OUT_RING_ADDR, 1u, 0u, DS_L1_MXFP4_EXP_ADDR);
+                run_mxfp4_mm_only(10u, 0u, x_row_l1, DS_L1_OUT_RING_ADDR + 128u, 1u, 0u, kVfyL1W3Exp);
+            } else {
+                run_mxfp4_pages_mvmul_batched(slot_addr, ot * 10u, 10u, 0u, x_row_l1, DS_L1_OUT_RING_ADDR, 1u);
+                run_mxfp4_pages_mvmul_batched(slot_addr, 180u + ot * 10u, 10u, 0u, x_row_l1,
+                                              DS_L1_OUT_RING_ADDR + 128u, 1u);
+            }
             mxfp4_swiglu_b1_o2(h_stg, (const float *)DS_L1_OUT_RING_ADDR,
                                (const float *)(DS_L1_OUT_RING_ADDR + 128u), weights[u][uint32_t(sr)]);
         } else {
-            run_mxfp4_pages_mvmul_batched(slot_addr, ot * 10u, 10u, 0u, h_norm_l1_addr, DS_L1_OUT_RING_ADDR, m_rows);
-            run_mxfp4_pages_mvmul_batched(slot_addr, 180u + ot * 10u, 10u, 0u, h_norm_l1_addr,
-                                          DS_L1_OUT_RING_ADDR + 1024u, m_rows);
+            if (dual_exp_p1) {
+                run_mxfp4_expand_only(slot_addr, ot * 10u, 10u, 0u, DS_L1_MXFP4_EXP_ADDR);
+                run_mxfp4_expand_only(slot_addr, 180u + ot * 10u, 10u, 0u, kVfyL1W3Exp);
+                run_mxfp4_mm_only(10u, 0u, h_norm_l1_addr, DS_L1_OUT_RING_ADDR, m_rows, 0u, DS_L1_MXFP4_EXP_ADDR);
+                run_mxfp4_mm_only(10u, 0u, h_norm_l1_addr, DS_L1_OUT_RING_ADDR + 1024u, m_rows, 0u, kVfyL1W3Exp);
+            } else {
+                run_mxfp4_pages_mvmul_batched(slot_addr, ot * 10u, 10u, 0u, h_norm_l1_addr, DS_L1_OUT_RING_ADDR,
+                                              m_rows);
+                run_mxfp4_pages_mvmul_batched(slot_addr, 180u + ot * 10u, 10u, 0u, h_norm_l1_addr,
+                                              DS_L1_OUT_RING_ADDR + 1024u, m_rows);
+            }
             mxfp4_swiglu_o2(h_stg, (const float *)DS_L1_OUT_RING_ADDR, weights[u], m_rows);
         }
         FENCE();
@@ -1629,7 +1649,9 @@ static inline uint32_t hc_kick_ncrisc_post_half(uint32_t s_base_addr, uint32_t s
     }
 
     if (nc >= 20u) {
-        // Stage-9A: Fused single-wave Phase-2 (w2[0..511] + w2[512..575] summed in-place before ONE NoC send & sync!)
+        // Stage-9A + Stage-35: Fused single-wave Phase-2 with back-to-back dual-expand (w2_main -> EXP_ADDR,
+        // w2_tail -> EXP_ADDR + 0x22000) then back-to-back MVMULs to eliminate Tensix mode thrashing!
+        constexpr uint32_t kVfyL1W2TailExp = DS_L1_MXFP4_EXP_ADDR + 0x22000u; // 0x0F6000..0x0FA400 (< 0x10C000)
         const uint32_t max_u_wave = nc / 20u; // 6 on 120c -> 1 wave for all batch_n <= 6!
         const uint32_t pack_bytes = m_rows * 1024u;
 
@@ -1646,19 +1668,22 @@ static inline uint32_t hc_kick_ncrisc_post_half(uint32_t s_base_addr, uint32_t s
                 if (slot_addrs[u] == 0u) {
                     memset((void *)DS_L1_SCRATCH_ADDR, 0, send_bytes);
                 } else if (is_b1) {
-                    run_mxfp4_pages_mvmul_batched(slot_addrs[u], 360u + r * 8u, 8u, 2u,
-                                                  DS_L1_X_ACT_ADDR + u * h_u_stride, DS_L1_OUT_RING_ADDR, 1u);
+                    run_mxfp4_expand_only(slot_addrs[u], 360u + r * 8u, 8u, 2u, DS_L1_MXFP4_EXP_ADDR);
+                    run_mxfp4_expand_only(slot_addrs[u], 520u + r, 1u, 1u, kVfyL1W2TailExp);
+                    run_mxfp4_mm_only(8u, 2u, DS_L1_X_ACT_ADDR + u * h_u_stride, DS_L1_OUT_RING_ADDR, 1u, 0u,
+                                      DS_L1_MXFP4_EXP_ADDR);
                     memcpy((void *)DS_L1_SCRATCH_ADDR, (const void *)DS_L1_OUT_RING_ADDR, 1024u);
-                    run_mxfp4_pages_mvmul_batched(slot_addrs[u], 520u + r, 1u, 1u,
-                                                  DS_L1_X_ACT_ADDR + u * h_u_stride + 1024u, DS_L1_OUT_RING_ADDR, 1u);
+                    run_mxfp4_mm_only(1u, 1u, DS_L1_X_ACT_ADDR + u * h_u_stride + 1024u, DS_L1_OUT_RING_ADDR, 1u, 0u,
+                                      kVfyL1W2TailExp);
                     add_f32_256_o2((float *)DS_L1_SCRATCH_ADDR, (const float *)DS_L1_OUT_RING_ADDR);
                 } else {
-                    run_mxfp4_pages_mvmul_batched(slot_addrs[u], 360u + r * 8u, 8u, 2u,
-                                                  DS_L1_X_ACT_ADDR + u * h_u_stride, DS_L1_OUT_RING_ADDR, m_rows);
+                    run_mxfp4_expand_only(slot_addrs[u], 360u + r * 8u, 8u, 2u, DS_L1_MXFP4_EXP_ADDR);
+                    run_mxfp4_expand_only(slot_addrs[u], 520u + r, 1u, 1u, kVfyL1W2TailExp);
+                    run_mxfp4_mm_only(8u, 2u, DS_L1_X_ACT_ADDR + u * h_u_stride, DS_L1_OUT_RING_ADDR, m_rows, 0u,
+                                      DS_L1_MXFP4_EXP_ADDR);
                     pack_w2_rows_o2((float *)DS_L1_SCRATCH_ADDR, (const float *)DS_L1_OUT_RING_ADDR, m_rows);
-                    run_mxfp4_pages_mvmul_batched(slot_addrs[u], 520u + r, 1u, 1u,
-                                                  DS_L1_X_ACT_ADDR + u * h_u_stride + 8192u, DS_L1_OUT_RING_ADDR,
-                                                  m_rows);
+                    run_mxfp4_mm_only(1u, 1u, DS_L1_X_ACT_ADDR + u * h_u_stride + 8192u, DS_L1_OUT_RING_ADDR, m_rows,
+                                      0u, kVfyL1W2TailExp);
                     pack_w2_rows_add_o2((float *)DS_L1_SCRATCH_ADDR, (const float *)DS_L1_OUT_RING_ADDR, m_rows);
                 }
                 FENCE();
@@ -3512,159 +3537,209 @@ struct alignas(16) VfyFpuSplitRow {
             if (rank == 0u) hc_cyc += uint64_t(wall_clock() - ts);
         }
 
-        // 5. Tile h_norm[0..m_rows-1] (ALREADY in Lead Core 0's kDspXUntiledL1!) ONCE for Router + Shared + Routed!
+        // 5 & 6. Stage-35: Fused 96-Core Router (24c) + Shared w1 (36c) + Shared w3 (36c) + Parallel Score & SwiGLU!
+        //   Shared deduplication/mailbox tail keeps BRISC code compact across both nc>=96 and <96 sim paths.
         {
-            const uint32_t ts = wall_clock();
-            dspark_tile_x_strided_parallel(kDspXUntiledL1, DS_DIM, m_rows, DS_DIM, DS_L1_X_ACT_ADDR);
-            if (rank == 0u) {
-                noc0_mcast_all(kDspHNormTiledSave, DS_L1_X_ACT_ADDR, DS_DIM * 16u, true);
-                noc0_mcast_all(kDspHNormUntiledSave, kDspXUntiledL1, m_rows * DS_DIM * 2u, true);
-            }
-            sync_chip();
-
-            dspark_mvmul_generic(ld.router_gate_addr, DS_NUM_EXPERTS, DS_DIM, m_rows, 0u, kDspXUntiledL1,
-                                 DS_L1_SCRATCH_ADDR, false, false, true);
-
-            // Parallel m_rows-core router scoring (each core scores 1 row's 384 experts + top-6!)
+            const uint32_t dense_wfmt = (ld.flags & DS_LAYER_FLAG_BFP4_DENSE) ? 1u : 0u;
             struct alignas(16) RouterRowRes {
                 uint16_t picks[DS_TOP_K];
                 uint16_t _pad[2];
                 float weights[DS_TOP_K];
             };
             static_assert(sizeof(RouterRowRes) == 48u, "RouterRowRes must be 48 B");
-            constexpr uint32_t kRtrResL1 = DS_L1_SCRATCH_ADDR + 0x4000u;
+            const bool fused_rtr_sh = (nc >= 96u);
+            const uint32_t rtr_res_l1 = DS_L1_SCRATCH_ADDR + (fused_rtr_sh ? 0xC000u : 0x4000u);
 
-            if (rank < m_rows) {
-                noc0_read_sync(c.dram_noc0[0], ld.router_bias_addr, DS_L1_RTR_BIAS_ADDR, DS_NUM_EXPERTS * 4u);
-                if (rank > 0u) {
-                    noc0_read_sync(c.lead_coord, DS_L1_SCRATCH_ADDR, DS_L1_SCRATCH_ADDR, m_rows * DS_NUM_EXPERTS * 4u);
-                }
-                auto *rr = (RouterRowRes *)(kRtrResL1 + rank * 48u);
-                router_score_row_o2((const float *)DS_L1_SCRATCH_ADDR, (const float *)DS_L1_RTR_BIAS_ADDR, rank, m_rows,
-                                    DS_NUM_EXPERTS, DS_TOP_K, (float *)(DS_L1_SCRATCH_ADDR + 0x8000u), rr->picks,
-                                    rr->weights);
-                FENCE();
-                if (rank > 0u) {
-                    if ((rank & 1u) == 0u) {
-                        noc0_write_sync(c.lead_coord, kRtrResL1 + rank * 48u, kRtrResL1 + rank * 48u, 48u);
-                    } else {
-                        noc1_write_sync(c.lead_noc1_coord, kRtrResL1 + rank * 48u, kRtrResL1 + rank * 48u, 48u,
-                                        rank & 3u);
+            // Step 5 (router_cyc):
+            {
+                const uint32_t ts = wall_clock();
+                if (fused_rtr_sh) {
+                    if (rank == 0u) {
+                        noc0_read_sync(c.dram_noc0[0], ld.router_bias_addr, DS_L1_RTR_BIAS_ADDR, DS_NUM_EXPERTS * 4u);
+                        noc0_mcast_all(DS_L1_RTR_BIAS_ADDR, DS_L1_RTR_BIAS_ADDR, DS_NUM_EXPERTS * 4u, false);
+                        noc0_mcast_all(kDspHNormUntiledSave, kDspXUntiledL1, m_rows * DS_DIM * 2u, true);
                     }
-                }
-            }
-            sync_chip();
-
-            if (rank == 0u) {
-                auto *rp = (VfyRoutePlan *)DS_L1_SCALAR_ADDR;
-                rp->n_uniq = 0u;
-                uint16_t uniq_ids[36]{};
-
-                for (uint32_t r = 0u; r < m_rows; ++r) {
-                    const auto *rr = (const RouterRowRes *)(kRtrResL1 + r * 48u);
-                    for (uint32_t k = 0u; k < DS_TOP_K; ++k) {
-                        const uint16_t eid = rr->picks[k];
-                        bool found = false;
-                        for (uint32_t u = 0u; u < rp->n_uniq; ++u) {
-                            if (uniq_ids[u] == eid) {
-                                found = true;
-                                break;
+                    sync_chip();
+                    dspark_tile_x_strided_parallel(kDspHNormUntiledSave, DS_DIM, m_rows, DS_DIM, kDspHNormTiledSave,
+                                                   true);
+                    if (rank < 24u) {
+                        dspark_mvmul_core(ld.router_gate_addr, DS_NUM_EXPERTS, DS_DIM, m_rows, 0u, kDspHNormTiledSave,
+                                          DS_L1_SCRATCH_ADDR, rank, 24u, false, true);
+                    } else if (rank < 60u) {
+                        dspark_mvmul_core(ld.shared_w1_addr, DS_MOE_HIDDEN_CHIP, DS_DIM, m_rows, dense_wfmt,
+                                          kDspHNormTiledSave, DS_L1_SCRATCH_ADDR + 0x4000u, rank - 24u, 36u, false,
+                                          true);
+                    } else if (rank < 96u) {
+                        dspark_mvmul_core(ld.shared_w3_addr, DS_MOE_HIDDEN_CHIP, DS_DIM, m_rows, dense_wfmt,
+                                          kDspHNormTiledSave, DS_L1_SCRATCH_ADDR + 0x8000u, rank - 60u, 36u, false,
+                                          true);
+                    }
+                    sync_chip();
+                    if (rank == 0u) {
+                        noc0_mcast_all(DS_L1_SCRATCH_ADDR, DS_L1_SCRATCH_ADDR, 0xC000u, false);
+                    }
+                    sync_chip();
+                    if (rank < m_rows) {
+                        auto *rr = (RouterRowRes *)(rtr_res_l1 + rank * 48u);
+                        router_score_row_o2((const float *)DS_L1_SCRATCH_ADDR, (const float *)DS_L1_RTR_BIAS_ADDR, rank,
+                                            m_rows, DS_NUM_EXPERTS, DS_TOP_K, (float *)(DS_L1_SCRATCH_ADDR + 0x10000u),
+                                            rr->picks, rr->weights);
+                        FENCE();
+                        if (rank > 0u) {
+                            if ((rank & 1u) == 0u) {
+                                noc0_write_sync(c.lead_coord, rtr_res_l1 + rank * 48u, rtr_res_l1 + rank * 48u, 48u);
+                            } else {
+                                noc1_write_sync(c.lead_noc1_coord, rtr_res_l1 + rank * 48u, rtr_res_l1 + rank * 48u,
+                                                48u, rank & 3u);
                             }
                         }
-                        if (!found) {
-                            uniq_ids[rp->n_uniq++] = eid;
+                    } else if (rank < 2u * m_rows) {
+                        const uint32_t row = rank - m_rows;
+                        const uint32_t dst_off = row * DS_MOE_HIDDEN_CHIP * 2u;
+                        auto *h_sh = (uint16_t *)(kDspXUntiledL1 + dst_off);
+                        shared_swiglu_row_o2((const float *)(DS_L1_SCRATCH_ADDR + 0x4000u),
+                                             (const float *)(DS_L1_SCRATCH_ADDR + 0x8000u), row, m_rows, h_sh,
+                                             DS_MOE_HIDDEN_CHIP);
+                        FENCE();
+                        if ((rank & 1u) == 0u) {
+                            noc0_write_sync(c.lead_coord, kDspXUntiledL1 + dst_off, kDspXUntiledL1 + dst_off,
+                                            DS_MOE_HIDDEN_CHIP * 2u);
+                        } else {
+                            noc1_write_sync(c.lead_noc1_coord, kDspXUntiledL1 + dst_off, kDspXUntiledL1 + dst_off,
+                                            DS_MOE_HIDDEN_CHIP * 2u, rank & 3u);
                         }
                     }
-                }
-                // Sort unique_ids ascending for deterministic host lookup
-                for (uint32_t i = 0u; i < rp->n_uniq; ++i) {
-                    for (uint32_t j = i + 1u; j < rp->n_uniq; ++j) {
-                        if (uniq_ids[j] < uniq_ids[i]) {
-                            const uint16_t t = uniq_ids[i];
-                            uniq_ids[i] = uniq_ids[j];
-                            uniq_ids[j] = t;
-                        }
+                    sync_chip();
+                } else {
+                    dspark_tile_x_strided_parallel(kDspXUntiledL1, DS_DIM, m_rows, DS_DIM, DS_L1_X_ACT_ADDR);
+                    if (rank == 0u) {
+                        noc0_mcast_all(kDspHNormTiledSave, DS_L1_X_ACT_ADDR, DS_DIM * 16u, true);
+                        noc0_mcast_all(kDspHNormUntiledSave, kDspXUntiledL1, m_rows * DS_DIM * 2u, true);
                     }
-                }
-                // Populate rp->weights[u][r] and mailbox router-out fields
-                for (uint32_t u = 0u; u < rp->n_uniq; ++u) {
-                    rp->slot_addrs[u] = 0u;
-                    for (uint32_t r = 0u; r < DS_MAX_ROWS; ++r) rp->weights[u][r] = 0.0f;
-                    mb.unique_expert_ids[u] = uniq_ids[u];
-                }
-                for (uint32_t r = 0u; r < m_rows; ++r) {
-                    const auto *rr = (const RouterRowRes *)(kRtrResL1 + r * 48u);
-                    for (uint32_t k = 0u; k < DS_TOP_K; ++k) {
-                        const uint16_t eid = rr->picks[k];
-                        mb.router_picks[r][k] = eid;
-                        mb.router_weights[r][k] = rr->weights[k];
-                        for (uint32_t u = 0u; u < rp->n_uniq; ++u) {
-                            if (uniq_ids[u] == eid) {
-                                rp->weights[u][r] = rr->weights[k];
-                                break;
+                    sync_chip();
+                    dspark_mvmul_generic(ld.router_gate_addr, DS_NUM_EXPERTS, DS_DIM, m_rows, 0u, kDspXUntiledL1,
+                                         DS_L1_SCRATCH_ADDR, false, false, true);
+                    if (rank < m_rows) {
+                        noc0_read_sync(c.dram_noc0[0], ld.router_bias_addr, DS_L1_RTR_BIAS_ADDR, DS_NUM_EXPERTS * 4u);
+                        if (rank > 0u) {
+                            noc0_read_sync(c.lead_coord, DS_L1_SCRATCH_ADDR, DS_L1_SCRATCH_ADDR,
+                                           m_rows * DS_NUM_EXPERTS * 4u);
+                        }
+                        auto *rr = (RouterRowRes *)(rtr_res_l1 + rank * 48u);
+                        router_score_row_o2((const float *)DS_L1_SCRATCH_ADDR, (const float *)DS_L1_RTR_BIAS_ADDR, rank,
+                                            m_rows, DS_NUM_EXPERTS, DS_TOP_K, (float *)(DS_L1_SCRATCH_ADDR + 0x8000u),
+                                            rr->picks, rr->weights);
+                        FENCE();
+                        if (rank > 0u) {
+                            if ((rank & 1u) == 0u) {
+                                noc0_write_sync(c.lead_coord, rtr_res_l1 + rank * 48u, rtr_res_l1 + rank * 48u, 48u);
+                            } else {
+                                noc1_write_sync(c.lead_noc1_coord, rtr_res_l1 + rank * 48u, rtr_res_l1 + rank * 48u,
+                                                48u, rank & 3u);
                             }
                         }
                     }
+                    sync_chip();
                 }
-                const uint32_t rseq = mb.router_seq + 1u;
-                mb.router_layer = l;
-                mb.num_unique_experts = rp->n_uniq;
-                mb.next_layer_hint_cnt = 0u;
-                FENCE();
-                push_router_host_dma(DS_L1_HNORM_UNTILED_SAVE, m_rows * DS_DIM * 2u);
-                mb.router_seq = rseq;
-                FENCE();
-            }
-            sync_chip();
-            if (rank == 0u) router_cyc += uint64_t(wall_clock() - ts);
-        }
 
-        // 6. Shared Expert (fused w1/w3 72 cores, strip-major gather, parallel SwiGLU, w2! Overlapped with host DMA!)
-        {
-            const uint32_t ts = wall_clock();
-            const uint32_t dense_wfmt = (ld.flags & DS_LAYER_FLAG_BFP4_DENSE) ? 1u : 0u;
-            if (nc >= 72u) {
-                if (rank < 36u) {
-                    dspark_mvmul_core(ld.shared_w1_addr, DS_MOE_HIDDEN_CHIP, DS_DIM, m_rows, dense_wfmt,
-                                      DS_L1_X_ACT_ADDR, DS_L1_SCRATCH_ADDR, rank, 36u, false, true);
-                } else if (rank < 72u) {
-                    dspark_mvmul_core(ld.shared_w3_addr, DS_MOE_HIDDEN_CHIP, DS_DIM, m_rows, dense_wfmt,
-                                      DS_L1_X_ACT_ADDR, DS_L1_SCRATCH_ADDR + 0x4000u, rank - 36u, 36u, false, true);
+                if (rank == 0u) {
+                    auto *rp = (VfyRoutePlan *)DS_L1_SCALAR_ADDR;
+                    rp->n_uniq = 0u;
+                    uint16_t uniq_ids[36]{};
+                    for (uint32_t r = 0u; r < m_rows; ++r) {
+                        const auto *rr = (const RouterRowRes *)(rtr_res_l1 + r * 48u);
+                        for (uint32_t k = 0u; k < DS_TOP_K; ++k) {
+                            const uint16_t eid = rr->picks[k];
+                            bool found = false;
+                            for (uint32_t u = 0u; u < rp->n_uniq; ++u) {
+                                if (uniq_ids[u] == eid) {
+                                    found = true;
+                                    break;
+                                }
+                            }
+                            if (!found) {
+                                uniq_ids[rp->n_uniq++] = eid;
+                            }
+                        }
+                    }
+                    for (uint32_t i = 0u; i < rp->n_uniq; ++i) {
+                        for (uint32_t j = i + 1u; j < rp->n_uniq; ++j) {
+                            if (uniq_ids[j] < uniq_ids[i]) {
+                                const uint16_t t = uniq_ids[i];
+                                uniq_ids[i] = uniq_ids[j];
+                                uniq_ids[j] = t;
+                            }
+                        }
+                    }
+                    for (uint32_t u = 0u; u < rp->n_uniq; ++u) {
+                        rp->slot_addrs[u] = 0u;
+                        for (uint32_t r = 0u; r < DS_MAX_ROWS; ++r) rp->weights[u][r] = 0.0f;
+                        mb.unique_expert_ids[u] = uniq_ids[u];
+                    }
+                    for (uint32_t r = 0u; r < m_rows; ++r) {
+                        const auto *rr = (const RouterRowRes *)(rtr_res_l1 + r * 48u);
+                        for (uint32_t k = 0u; k < DS_TOP_K; ++k) {
+                            const uint16_t eid = rr->picks[k];
+                            mb.router_picks[r][k] = eid;
+                            mb.router_weights[r][k] = rr->weights[k];
+                            for (uint32_t u = 0u; u < rp->n_uniq; ++u) {
+                                if (uniq_ids[u] == eid) {
+                                    rp->weights[u][r] = rr->weights[k];
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    const uint32_t rseq = mb.router_seq + 1u;
+                    mb.router_layer = l;
+                    mb.num_unique_experts = rp->n_uniq;
+                    mb.next_layer_hint_cnt = 0u;
+                    FENCE();
+                    push_router_host_dma(DS_L1_HNORM_UNTILED_SAVE, m_rows * DS_DIM * 2u);
+                    mb.router_seq = rseq;
+                    FENCE();
                 }
                 sync_chip();
-            } else {
-                dspark_mvmul_generic(ld.shared_w1_addr, DS_MOE_HIDDEN_CHIP, DS_DIM, m_rows, dense_wfmt, kDspXUntiledL1,
-                                     DS_L1_SCRATCH_ADDR, false, false, true);
-                dspark_mvmul_generic(ld.shared_w3_addr, DS_MOE_HIDDEN_CHIP, DS_DIM, m_rows, dense_wfmt, kDspXUntiledL1,
-                                     DS_L1_SCRATCH_ADDR + 0x4000u, false, false, true);
+                if (rank == 0u) router_cyc += uint64_t(wall_clock() - ts);
             }
-            if (rank == 0u) {
-                noc0_mcast_all(DS_L1_SCRATCH_ADDR, DS_L1_SCRATCH_ADDR, 0x8000u, false);
-            }
-            sync_chip();
-            if (rank < m_rows) {
-                auto *h_sh = (uint16_t *)(kDspXUntiledL1 + rank * DS_MOE_HIDDEN_CHIP * 2u);
-                shared_swiglu_row_o2((const float *)DS_L1_SCRATCH_ADDR,
-                                     (const float *)(DS_L1_SCRATCH_ADDR + 0x4000u), rank, m_rows, h_sh,
-                                     DS_MOE_HIDDEN_CHIP);
-                FENCE();
-                if (rank > 0u) {
-                    if ((rank & 1u) == 0u) {
-                        noc0_write_sync(c.lead_coord, kDspXUntiledL1 + rank * DS_MOE_HIDDEN_CHIP * 2u,
-                                        kDspXUntiledL1 + rank * DS_MOE_HIDDEN_CHIP * 2u, DS_MOE_HIDDEN_CHIP * 2u);
-                    } else {
-                        noc1_write_sync(c.lead_noc1_coord, kDspXUntiledL1 + rank * DS_MOE_HIDDEN_CHIP * 2u,
-                                        kDspXUntiledL1 + rank * DS_MOE_HIDDEN_CHIP * 2u, DS_MOE_HIDDEN_CHIP * 2u,
-                                        rank & 3u);
-                    }
-                }
-            }
-            sync_chip();
 
-            dspark_mvmul_generic(ld.shared_w2_addr, DS_DIM, DS_MOE_HIDDEN_CHIP, m_rows, dense_wfmt, kDspXUntiledL1,
-                                 DS_L1_SCRATCH_ADDR, false, true, true);
-            ffn_chunk_acc_init_from_scratch(m_rows, scr + kDspScrFfnAcc, true);
-            if (rank == 0u) shared_cyc += uint64_t(wall_clock() - ts);
+            // Step 6 (shared_cyc):
+            {
+                const uint32_t ts = wall_clock();
+                if (!fused_rtr_sh) {
+                    dspark_mvmul_generic(ld.shared_w1_addr, DS_MOE_HIDDEN_CHIP, DS_DIM, m_rows, dense_wfmt,
+                                         kDspXUntiledL1, DS_L1_SCRATCH_ADDR, false, false, true);
+                    dspark_mvmul_generic(ld.shared_w3_addr, DS_MOE_HIDDEN_CHIP, DS_DIM, m_rows, dense_wfmt,
+                                         kDspXUntiledL1, DS_L1_SCRATCH_ADDR + 0x4000u, false, false, true);
+                    if (rank == 0u) {
+                        noc0_mcast_all(DS_L1_SCRATCH_ADDR, DS_L1_SCRATCH_ADDR, 0x8000u, false);
+                    }
+                    sync_chip();
+                    if (rank < m_rows) {
+                        auto *h_sh = (uint16_t *)(kDspXUntiledL1 + rank * DS_MOE_HIDDEN_CHIP * 2u);
+                        shared_swiglu_row_o2((const float *)DS_L1_SCRATCH_ADDR,
+                                             (const float *)(DS_L1_SCRATCH_ADDR + 0x4000u), rank, m_rows, h_sh,
+                                             DS_MOE_HIDDEN_CHIP);
+                        FENCE();
+                        if (rank > 0u) {
+                            if ((rank & 1u) == 0u) {
+                                noc0_write_sync(c.lead_coord, kDspXUntiledL1 + rank * DS_MOE_HIDDEN_CHIP * 2u,
+                                                kDspXUntiledL1 + rank * DS_MOE_HIDDEN_CHIP * 2u,
+                                                DS_MOE_HIDDEN_CHIP * 2u);
+                            } else {
+                                noc1_write_sync(c.lead_noc1_coord, kDspXUntiledL1 + rank * DS_MOE_HIDDEN_CHIP * 2u,
+                                                kDspXUntiledL1 + rank * DS_MOE_HIDDEN_CHIP * 2u,
+                                                DS_MOE_HIDDEN_CHIP * 2u, rank & 3u);
+                            }
+                        }
+                    }
+                    sync_chip();
+                }
+                dspark_mvmul_generic(ld.shared_w2_addr, DS_DIM, DS_MOE_HIDDEN_CHIP, m_rows, dense_wfmt, kDspXUntiledL1,
+                                     DS_L1_SCRATCH_ADDR, false, true, true);
+                ffn_chunk_acc_init_from_scratch(m_rows, scr + kDspScrFfnAcc, true);
+                if (rank == 0u) shared_cyc += uint64_t(wall_clock() - ts);
+            }
         }
 
         // 7. Wait for host slots_ready_seq == router_seq, compact out slot_addrs==0 (Zen-5 cold misses), & broadcast!

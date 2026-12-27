@@ -4466,11 +4466,11 @@ int main(int argc, char **argv) {
                 tag, prompt_ids.size(), n_chunks, use_pf256 ? DS_PF256_MAX_ROWS : DS_PF32_MAX_ROWS, wall_ms, wall_tps,
                 prefill_prof_out.tot, dev_tps, start_clk, min_clk, end_clk, pace_sleeps);
             std::printf(
-                "  [%s prefill breakdown] hc=%.1f attn=%.1f(core=%.1f) rtr=%.1f sh=%.1f mx=%.1f(exp=%.1f,mm=%.1f) "
-                "eng=%.1f lm=%.1f eth=%.1f wait=%.1f ms\n",
-                tag, prefill_prof_out.hc, prefill_prof_out.attn, prefill_prof_out.attn_core,
-                prefill_prof_out.router, prefill_prof_out.shared, prefill_prof_out.mxfp4,
-                prefill_prof_out.mxfp4_exp, prefill_prof_out.mxfp4_mm,
+                "  [%s prefill breakdown] hc=%.1f attn=%.1f(qa=%.1f,qb=%.1f,core=%.1f,wo=%.1f) rtr=%.1f sh=%.1f "
+                "mx=%.1f(exp=%.1f,mm=%.1f) eng=%.1f lm=%.1f eth=%.1f wait=%.1f ms\n",
+                tag, prefill_prof_out.hc, prefill_prof_out.attn, prefill_prof_out.attn_qa, prefill_prof_out.attn_qb,
+                prefill_prof_out.attn_core, prefill_prof_out.attn_wo, prefill_prof_out.router, prefill_prof_out.shared,
+                prefill_prof_out.mxfp4, prefill_prof_out.mxfp4_exp, prefill_prof_out.mxfp4_mm,
                 prefill_prof_out.engram, prefill_prof_out.lmhead, prefill_prof_out.eth, prefill_prof_out.wait);
             const double host_oh = wall_ms - prefill_prof_out.tot;
             std::printf(
