@@ -329,7 +329,8 @@ ds_nf2_expand_tiles_fast(uint32_t raw_base, uint32_t stg_base, uint32_t t_begin,
 
 // Stage-13C + Stage-18A: Device-initiated PCIe NOC-DMA expert pull constants (matching ds_expert_store.h)
 #define DS_PF256_PCIE_PULL_MAX_BATCH 12u
-#define DS_PF256_PCIE_MAX_STREAM     30u      // Stage-18A: up to 30 streamed experts/layer (5x6 batches, 143.44 MiB)
+#define DS_PF256_PCIE_MAX_STREAM     30u      // Stage-18A: up to 30 streamed MXFP4 experts/layer (5x6 batches, 143.44 MiB)
+#define DS_PF256_PCIE_MAX_STREAM_NF2 54u      // Stage-29: up to 54 streamed K-NF2 experts/layer (9x6 batches, 143.44 MiB)
 #define DS_EXPERT_BANK_STRIDE_FW     626688u  // 68 * 9,216 B per-channel stride
 #define DS_EXPERT_CHIP_STAGING_FW    5013504u // 8 * 626,688 B per-chip staging bytes
 #define DS_NF2_BANK_STRIDE_FW        348160u  // 68 * 5,120 B per-channel stride (85 * 4 KiB)
@@ -774,15 +775,15 @@ struct alignas(64) DsPf256SlotsIn {
 static_assert(sizeof(DsPf256SlotsIn) == 1600u && (sizeof(DsPf256SlotsIn) % 64u) == 0u,
               "DsPf256SlotsIn must be 1,600 B (64B-aligned)");
 
-// Stage-18A: Prefill-256 Host -> Device single-shot streamed-expert pull descriptor (ch0 DS_PF256_STREAM_DESC_OFF, 64B-aligned).
+// Stage-18A + Stage-29: Prefill-256 Host -> Device single-shot streamed-expert pull descriptor (ch0 DS_PF256_STREAM_DESC_OFF, 64B-aligned).
 struct alignas(64) DsPf256StreamDesc {
-    uint32_t count;                                // number of experts to pull from HostDmaBuf (0..DS_PF256_PCIE_MAX_STREAM)
+    uint32_t count;                                    // number of experts to pull from HostDmaBuf (0..30 MXFP4 or 0..54 K-NF2)
     uint32_t _pad0[3];
-    uint32_t slot_addrs[DS_PF256_PCIE_MAX_STREAM]; // target GDDR6 slot_dram_addr for host_slot 0..count-1
-    uint32_t _pad1[14];                            // 16 + 120 + 56 = 192 B (3 * 64)
+    uint32_t slot_addrs[DS_PF256_PCIE_MAX_STREAM_NF2]; // target GDDR6 slot_dram_addr for host_slot 0..count-1
+    uint32_t _pad1[6];                                 // 16 + 216 + 24 = 256 B (4 * 64)
 };
-static_assert(sizeof(DsPf256StreamDesc) == 192u && (sizeof(DsPf256StreamDesc) % 64u) == 0u,
-              "DsPf256StreamDesc must be 192 B (64B-aligned)");
+static_assert(sizeof(DsPf256StreamDesc) == 256u && (sizeof(DsPf256StreamDesc) % 64u) == 0u,
+              "DsPf256StreamDesc must be 256 B (64B-aligned)");
 
 // Per-component 64-bit cycle counters written by Lead Core 0 at DS_L1_PROF_ADDR (256 B).
 struct alignas(64) DsProfCounters {

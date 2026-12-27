@@ -2078,11 +2078,138 @@ int main(int argc, char **argv) {
                 const double n = double(kW);
                 const double den = std::sqrt((n * sa2 - sa * sa) * (n * sb2 - sb * sb));
                 const double ffn_pcc = (den > 0.0) ? ((n * sab - sa * sb) / den) : 0.0;
-                std::printf("[PASS:SIM] Stage-25 DS_WCMD_NF2_EXPAND 540-page SwiGLU parity: ffn_pcc=%.6f total_cyc=%u\n",
+                std::printf("[PASS:SIM] Stage-29 Direct 5-RISC K-NF2 -> BFP4_b (wfmt=1) 540-page SwiGLU parity: "
+                            "ffn_pcc=%.6f total_cyc=%u\n",
                             ffn_pcc, nf2_mb.total_cycles);
                 if (ffn_pcc < 0.99995) {
-                    throw std::runtime_error("SIM Stage-25 DS_WCMD_NF2_EXPAND parity FAILED (ffn_pcc=" +
+                    throw std::runtime_error("SIM Stage-29 Direct K-NF2 -> BFP4_b parity FAILED (ffn_pcc=" +
                                              std::to_string(ffn_pcc) + ")");
+                }
+
+                // Stage-29: Verify mixed MXFP4 (wfmt=0) + K-NF2 (wfmt=1) m_rows=6 (B1+B8) 1-layer
+                // DS_OP_STEP_PREFILL_32 vs DS_OP_STEP_DECODE_40L parity on 8-core libttsim!
+                {
+                    constexpr uint32_t kDecRows = 6u;
+                    constexpr uint32_t kTestPos = 42u;
+                    std::vector<uint16_t> mix_emb(size_t(kDecRows) * DS_DIM);
+                    for (uint32_t r = 0u; r < kDecRows; ++r) {
+                        for (uint32_t d = 0u; d < DS_DIM; ++d) {
+                            const float v = 0.15f * std::sin(float((r + 1u) * 31u + (d + 1u) * 13u) * 0.017f);
+                            mix_emb[size_t(r) * DS_DIM + d] = ds_math::f32_to_bf16(v);
+                        }
+                    }
+                    uint32_t cur_rseq = 0u;
+                    sess.read_l1(0, lead[0], DS_L1_STEP_MB_ADDR + uint32_t(offsetof(DsStepMailbox, router_seq)),
+                                 &cur_rseq, sizeof(cur_rseq));
+
+                    for (uint32_t lr = 0u; lr < kDecRows; ++lr) {
+                        sess.write_dram(0u, lr & 7u,
+                                        plan.scratch_dram_addr + DS_PF32_EMBED_IN_OFF + (lr >> 3) * (DS_DIM * 2u),
+                                        mix_emb.data() + size_t(lr) * DS_DIM, DS_DIM * sizeof(uint16_t));
+                    }
+                    ++step_seq;
+                    DsStepMailbox cmd_pf{};
+                    cmd_pf.op = DS_OP_STEP_PREFILL_32;
+                    cmd_pf.m_rows = kDecRows;
+                    cmd_pf.start_pos = kTestPos;
+                    cmd_pf.max_layers = 1u;
+                    cmd_pf.flags = 0u;
+                    sess.write_l1(0, lead[0], DS_L1_STEP_MB_ADDR + 8u,
+                                  reinterpret_cast<const uint8_t *>(&cmd_pf) + 8u, 56u);
+                    sess.write_l1_u32(0, lead[0], DS_L1_STEP_MB_ADDR, step_seq);
+                    ++cur_rseq;
+                    if (!wait_router_seq(sess, lead, 1u, cur_rseq, 180000)) {
+                        throw std::runtime_error("SIM Stage-29 timeout waiting for mixed pf32 router_seq");
+                    }
+                    DsPf32RouterOut rout_pf{};
+                    sess.read_dram(0u, 0u, plan.scratch_dram_addr + DS_PF32_EXCHANGE_OFF, &rout_pf, sizeof(rout_pf));
+                    DsPf32SlotsIn sin_pf{};
+                    for (uint32_t u = 0u; u < rout_pf.num_unique_experts; ++u) {
+                        const uint32_t eid = rout_pf.unique_experts[u];
+                        sin_pf.slot_addrs[u] = ((eid & 1u) != 0u)
+                                                   ? (nf2_slot_raw | DS_SLOT_ADDR_FLAG_NF2)
+                                                   : (plan.expert_pool_dram_addr + (eid % 16u) * plan.expert_slot_stride);
+                    }
+                    sess.write_dram(0u, 0u, plan.scratch_dram_addr + DS_PF32_SLOTS_IN_OFF, &sin_pf, sizeof(sin_pf));
+                    sess.write_l1_u32(0, lead[0],
+                                      DS_L1_STEP_MB_ADDR + uint32_t(offsetof(DsStepMailbox, cpu_miss_active)), 0u);
+                    sess.write_l1_u32(0, lead[0],
+                                      DS_L1_STEP_MB_ADDR + uint32_t(offsetof(DsStepMailbox, cpu_miss_seq)), cur_rseq);
+                    sess.write_l1_u32(0, lead[0],
+                                      DS_L1_STEP_MB_ADDR + uint32_t(offsetof(DsStepMailbox, slots_ready_seq)),
+                                      cur_rseq);
+                    if (!wait_done(sess, lead, 1u, step_seq, 240000)) {
+                        throw std::runtime_error("SIM Stage-29 timeout waiting for mixed pf32 done");
+                    }
+                    std::vector<uint16_t> ref_x(size_t(kDecRows) * 4u * DS_DIM);
+                    for (uint32_t r = 0u; r < kDecRows; ++r) {
+                        sess.read_dram(0u, r & 7u, plan.scratch_dram_addr + DS_PF32_X_STREAMS_OFF,
+                                       ref_x.data() + size_t(r) * 4u * DS_DIM, 4u * DS_DIM * sizeof(uint16_t));
+                    }
+
+                    sess.write_l1(0, lead[0], DS_L1_X_ACT_ADDR, mix_emb.data(),
+                                  size_t(kDecRows) * DS_DIM * sizeof(uint16_t));
+                    ++step_seq;
+                    DsStepMailbox cmd_dec{};
+                    cmd_dec.op = DS_OP_STEP_DECODE_40L;
+                    cmd_dec.m_rows = kDecRows;
+                    cmd_dec.start_pos = kTestPos;
+                    cmd_dec.max_layers = 1u;
+                    cmd_dec.flags = 0u;
+                    sess.write_l1(0, lead[0], DS_L1_STEP_MB_ADDR + 8u,
+                                  reinterpret_cast<const uint8_t *>(&cmd_dec) + 8u, 56u);
+                    sess.write_l1_u32(0, lead[0], DS_L1_STEP_MB_ADDR, step_seq);
+                    ++cur_rseq;
+                    if (!wait_router_seq(sess, lead, 1u, cur_rseq, 180000)) {
+                        throw std::runtime_error("SIM Stage-29 timeout waiting for mixed decode router_seq");
+                    }
+                    DsStepMailbox rmb{};
+                    sess.read_l1(0, lead[0], DS_L1_STEP_MB_ADDR, &rmb, sizeof(rmb));
+                    const uint32_t n_uniq = rmb.num_unique_experts;
+                    std::vector<uint32_t> slot_addrs(n_uniq);
+                    uint32_t n_nf2_routed = 0u;
+                    for (uint32_t u = 0u; u < n_uniq; ++u) {
+                        const uint32_t eid = rmb.unique_expert_ids[u];
+                        if ((eid & 1u) != 0u) {
+                            slot_addrs[u] = nf2_slot_raw | DS_SLOT_ADDR_FLAG_NF2;
+                            ++n_nf2_routed;
+                        } else {
+                            slot_addrs[u] = plan.expert_pool_dram_addr + (eid % 16u) * plan.expert_slot_stride;
+                        }
+                    }
+                    sess.write_l1(0, lead[0], DS_L1_STEP_MB_ADDR + uint32_t(offsetof(DsStepMailbox, slot_addrs)),
+                                  slot_addrs.data(), n_uniq * sizeof(uint32_t));
+                    sess.write_l1_u32(0, lead[0], DS_L1_STEP_MB_ADDR + uint32_t(offsetof(DsStepMailbox, missing_mask)), 0u);
+                    sess.write_l1_u32(0, lead[0], DS_L1_STEP_MB_ADDR + uint32_t(offsetof(DsStepMailbox, missing_mask_hi)), 0u);
+                    sess.write_l1_u32(0, lead[0], DS_L1_STEP_MB_ADDR + uint32_t(offsetof(DsStepMailbox, cpu_miss_active)), 0u);
+                    sess.write_l1_u32(0, lead[0], DS_L1_STEP_MB_ADDR + uint32_t(offsetof(DsStepMailbox, cpu_miss_seq)), cur_rseq);
+                    sess.write_l1_u32(0, lead[0], DS_L1_STEP_MB_ADDR + uint32_t(offsetof(DsStepMailbox, slots_ready_seq)), cur_rseq);
+                    if (!wait_done(sess, lead, 1u, step_seq, 240000)) {
+                        throw std::runtime_error("SIM Stage-29 timeout waiting for mixed decode done");
+                    }
+                    std::vector<uint16_t> dec_x(size_t(kDecRows) * 4u * DS_DIM);
+                    for (uint32_t r = 0u; r < kDecRows; ++r) {
+                        sess.read_dram(0u, r, plan.scratch_dram_addr + 0x000000u,
+                                       dec_x.data() + size_t(r) * 4u * DS_DIM, 4u * DS_DIM * sizeof(uint16_t));
+                    }
+                    double m_sa = 0.0, m_sb = 0.0, m_sab = 0.0, m_sa2 = 0.0, m_sb2 = 0.0;
+                    uint32_t m_diff = 0u;
+                    for (size_t i = 0; i < ref_x.size(); ++i) {
+                        if (ref_x[i] != dec_x[i]) ++m_diff;
+                        const double a = double(ds_math::bf16_to_f32(ref_x[i]));
+                        const double b = double(ds_math::bf16_to_f32(dec_x[i]));
+                        m_sa += a; m_sb += b; m_sab += a * b; m_sa2 += a * a; m_sb2 += b * b;
+                    }
+                    const double m_n = double(ref_x.size());
+                    const double m_den = std::sqrt((m_n * m_sa2 - m_sa * m_sa) * (m_n * m_sb2 - m_sb * m_sb));
+                    const double mix_pcc = (m_den > 0.0) ? ((m_n * m_sab - m_sa * m_sb) / m_den) : 1.0;
+                    std::printf("[PASS:SIM] Stage-29 Mixed MXFP4+K-NF2 (m_rows=%u, n_uniq=%u, nf2=%u) "
+                                "PREFILL_32 vs DECODE_40L: x_pcc=%.6f diff_bf16=%u/%zu\n",
+                                kDecRows, n_uniq, n_nf2_routed, mix_pcc, m_diff, ref_x.size());
+                    if (n_nf2_routed == 0u || mix_pcc < 0.99999) {
+                        throw std::runtime_error("SIM Stage-29 Mixed MXFP4+K-NF2 B8 parity FAILED (x_pcc=" +
+                                                 std::to_string(mix_pcc) + ")");
+                    }
                 }
             }
 
@@ -2314,15 +2441,16 @@ int main(int argc, char **argv) {
             std::printf("[PASS] Zeroed runtime KV rings + PF32/decode scratch in %.1f ms\n", z_ms);
         }
 
-        // Stage-19A: Reserve top DS_PF256_PCIE_MAX_STREAM (30) dynamic slots as a dedicated scratch ring
-        // for ColdExpertStreamer (PCIe pull) AFTER warm-load / cache finalize (preserving DsWeightCacheKey!),
-        // keeping all remaining fixed + dynamic LRU slots 100% warm and un-thrashed!
-        const uint32_t stream_scratch_base = store.reserve_stream_scratch_slots(DS_PF256_PCIE_MAX_STREAM);
+        // Stage-19A + Stage-29: Reserve top dynamic slots (30 lossless MXFP4 or 54 lossy K-NF2 = 143.44 MiB)
+        // as a dedicated scratch ring for ColdExpertStreamer (PCIe pull) AFTER warm-load / cache finalize
+        // (preserving DsWeightCacheKey!), keeping all remaining fixed + dynamic LRU slots 100% warm!
+        const uint32_t pcie_max_stream = lossy_nf2 ? DS_PF256_PCIE_MAX_STREAM_NF2 : DS_PF256_PCIE_MAX_STREAM;
+        const uint32_t stream_scratch_base = store.reserve_stream_scratch_slots(pcie_max_stream);
         if (stream_scratch_base == UINT32_MAX) {
             throw std::runtime_error("DsExpertStore::reserve_stream_scratch_slots failed");
         }
         // Stage-22: Unlock 3,370 tail fixed slots into dynamic LRU AFTER warm-load / cache finalize (lossless mode).
-        // In Stage-25 hybrid K-NF2 mode, all 6,036 K-NF2 slots are already dynamic LRU.
+        // In Stage-25 hybrid K-NF2 mode, all remaining K-NF2 slots are already dynamic LRU.
         uint32_t unlock_tail_fixed = lossy_nf2 ? 0u : 3370u;
         if (!lossy_nf2) {
             if (const char *uenv = std::getenv("DS_UNLOCK_FIXED"); uenv != nullptr && *uenv != '\0') {
@@ -2335,9 +2463,9 @@ int main(int argc, char **argv) {
                 : 0u;
         std::printf("[PASS] Reserved %u PCIe stream scratch slots [%u..%u] + unlocked %u tail fixed -> "
                     "%u core fixed + %u adaptive dynamic LRU (%s, NVMe cache preserved)\n",
-                    DS_PF256_PCIE_MAX_STREAM, stream_scratch_base, total_card_slots - 1u, unlocked_fixed,
+                    pcie_max_stream, stream_scratch_base, total_card_slots - 1u, unlocked_fixed,
                     store.fixed_count(), stream_scratch_base - store.fixed_count(),
-                    lossy_nf2 ? "Stage-25 K-NF2" : "Stage-22");
+                    lossy_nf2 ? "Stage-29 K-NF2" : "Stage-22");
 
         // 5. Stage-22A / Stage-25: Release 476 GB safetensors page cache & pin DDR5 arena!
         st.release_page_cache();
@@ -2596,20 +2724,25 @@ int main(int argc, char **argv) {
                         bool ok = false;
                         ds::DsCpuExpertRawPtrs raw{};
                         if (cpu != nullptr && cpu->get_expert_raw_ptrs(layer, ptask.expert_id, raw)) {
-                            const size_t chip_stride =
-                                raw.is_nf2 ? ds::DS_NF2_CHIP_STAGING_BYTES : ds::DS_EXPERT_CHIP_STAGING_BYTES;
-                            uint8_t *chip_dsts[ds::DS_NUM_CHIPS];
-                            for (uint32_t c = 0u; c < ds::DS_NUM_CHIPS; ++c) {
-                                chip_dsts[c] = static_cast<uint8_t *>(pbufs[c].ptr) +
-                                               size_t(DS_PF256_PCIE_STREAM_OFF) + size_t(pslot_idx) * chip_stride;
-                            }
-                            if (raw.is_nf2) {
-                                ok = ds::ds_prepack_nf2_expert_to_chip_ptrs(raw.w1_nib, raw.w1_sc, raw.w3_nib,
+                            const uint32_t max_slots =
+                                raw.is_nf2 ? DS_PF256_PCIE_MAX_STREAM_NF2 : DS_PF256_PCIE_MAX_STREAM;
+                            if (pslot_idx < max_slots) {
+                                const size_t chip_stride =
+                                    raw.is_nf2 ? ds::DS_NF2_CHIP_STAGING_BYTES : ds::DS_EXPERT_CHIP_STAGING_BYTES;
+                                uint8_t *chip_dsts[ds::DS_NUM_CHIPS];
+                                for (uint32_t c = 0u; c < ds::DS_NUM_CHIPS; ++c) {
+                                    chip_dsts[c] = static_cast<uint8_t *>(pbufs[c].ptr) +
+                                                   size_t(DS_PF256_PCIE_STREAM_OFF) + size_t(pslot_idx) * chip_stride;
+                                }
+                                if (raw.is_nf2) {
+                                    ok = ds::ds_prepack_nf2_expert_to_chip_ptrs(raw.w1_nib, raw.w1_sc, raw.w3_nib,
+                                                                                raw.w3_sc, raw.w2_nib, raw.w2_sc,
+                                                                                chip_dsts);
+                                } else {
+                                    ok = ds::ds_prepack_expert_to_chip_ptrs(raw.w1_nib, raw.w1_sc, raw.w3_nib,
                                                                             raw.w3_sc, raw.w2_nib, raw.w2_sc,
                                                                             chip_dsts);
-                            } else {
-                                ok = ds::ds_prepack_expert_to_chip_ptrs(raw.w1_nib, raw.w1_sc, raw.w3_nib, raw.w3_sc,
-                                                                        raw.w2_nib, raw.w2_sc, chip_dsts);
+                                }
                             }
                         }
                         {
@@ -2673,10 +2806,12 @@ int main(int argc, char **argv) {
                 pack_ms_out = 0.0;
                 sdesc = DsPf256StreamDesc{};
                 if (items.empty()) return true;
-                if (items.size() > DS_PF256_PCIE_MAX_STREAM) {
+                const uint32_t max_allowed =
+                    store_ref.is_hybrid_nf2() ? DS_PF256_PCIE_MAX_STREAM_NF2 : DS_PF256_PCIE_MAX_STREAM;
+                if (items.size() > max_allowed) {
                     if (err_out) {
                         *err_out = "pack_layer_pcie_pull: items.size()=" + std::to_string(items.size()) +
-                                   " exceeds DS_PF256_PCIE_MAX_STREAM";
+                                   " exceeds max_allowed=" + std::to_string(max_allowed);
                     }
                     return false;
                 }
@@ -3598,11 +3733,14 @@ int main(int argc, char **argv) {
                     });
                     const uint32_t min_na =
                         (kStreamEnvMinNa >= 0) ? uint32_t(kStreamEnvMinNa) : ((total_rows >= 1536u) ? 32u : 20u);
+                    const uint32_t default_max_stream =
+                        lossy_nf2 ? ((total_rows >= 1536u) ? 54u : ((total_rows >= 512u) ? 42u : 24u))
+                                  : ((total_rows >= 1536u) ? 30u : 24u);
                     const uint32_t max_stream_raw =
                         (kStreamEnvMaxFrac >= 0.0)
                             ? uint32_t(double(cold_cands.size()) * std::clamp(kStreamEnvMaxFrac, 0.0, 1.0))
-                            : ((total_rows >= 1536u) ? 30u : 24u);
-                    const uint32_t max_stream = std::min<uint32_t>(max_stream_raw, DS_PF256_PCIE_MAX_STREAM);
+                            : default_max_stream;
+                    const uint32_t max_stream = std::min<uint32_t>(max_stream_raw, pcie_max_stream);
                     for (const auto &cand : cold_cands) {
                         if (stream_misses.size() < max_stream && cand.na >= min_na) {
                             stream_misses.push_back(ColdExpertStreamer::MissItem{cand.u_idx, cand.expert_id});

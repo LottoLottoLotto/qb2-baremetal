@@ -1323,6 +1323,10 @@ void test_nf2_stage25(const ds::DsSafetensors &st) {
     if (scratch_base != 8084u) {
         fail("Stage-25 hybrid reserve_stream_scratch_slots expected 8084, got " + std::to_string(scratch_base));
     }
+    const uint32_t scratch_base_nf2 = hstore.reserve_stream_scratch_slots(DS_PF256_PCIE_MAX_STREAM_NF2);
+    if (scratch_base_nf2 != 8060u) {
+        fail("Stage-29 hybrid reserve_stream_scratch_slots(54) expected 8060, got " + std::to_string(scratch_base_nf2));
+    }
 
     // Verify DsAdaptivePromoter with K-NF2 cpu_nf2 flushes bit-exact K-NF2 banks into a small hybrid store
     ds::DsExpertStore small_hstore;

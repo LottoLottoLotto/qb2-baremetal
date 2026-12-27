@@ -302,13 +302,19 @@ static void run_mxfp4_stage_ncrisc() {
 static inline void run_mxfp4_expand_ncrisc() {}
 
 // ============================================================================
-// Primitive 15 (NCRISC): Stage-28 4-RISC Symmetric Dual-Port (4+4+4+4) K-NF2 Expand
-//   BRISC [0..4) + NCRISC [4..8) (L1 Port #2) + TRISC1 [8..12) + TRISC2 [12..16) (L1 Port #3)
-//   expand each 5,120 B page into 16 x 576 B BFP4_b tiles via MEM_LOCAL_BASE Dual-LUT + ds_store128_l1.
+// Primitive 15 (NCRISC): Stage-29 5-RISC Dual-Port Direct K-NF2 -> BFP4_b Expander
+//   L1 Port #2 (8 tiles): BRISC [0..2), NCRISC [2..5), TRISC0 [5..8)
+//   L1 Port #3 (8 tiles): TRISC1 [8..12), TRISC2 [12..16)
+//   Writes 576 B BFP4_b tiles DIRECTLY into d.exp_out_l1 for 1-phase wfmt=1 MVMUL (zero Tensix ops!).
 // ============================================================================
 [[gnu::noinline, gnu::optimize("O2,no-tree-loop-distribute-patterns")]] static void run_nf2_expand_ncrisc() {
     volatile DsWorkerMailbox &m = wmb();
-    const uint32_t num_pages = mx_desc().num_pages;
+    const volatile DsMxfp4OpDesc &d = mx_desc();
+    const uint32_t num_pages = d.num_pages;
+    const uint32_t layout_mode = d.layout_mode;
+    const uint32_t exp_base = d.exp_out_l1;
+    const uint32_t page_lo_stride =
+        (layout_mode == 0u) ? (8u * DS_BFP4_STAGE_TILE_BYTES) : (16u * DS_BFP4_STAGE_TILE_BYTES);
 
     for (uint32_t p = 0u; p < num_pages; ++p) {
         while (m.out_ready <= p) {
@@ -316,9 +322,9 @@ static inline void run_mxfp4_expand_ncrisc() {}
         }
         const uint32_t slot = p & 1u;
         const uint32_t raw_base = DS_L1_MXFP4_RING_ADDR + slot * DS_MXFP4_RAW_SLOT_STRIDE;
-        const uint32_t stg_base = DS_L1_MXFP4_RING_ADDR + DS_MXFP4_STAGE_BASE_OFF + slot * DS_MXFP4_STAGE_SLOT_STRIDE;
+        const uint32_t lo_base = exp_base + p * page_lo_stride;
 
-        ds_nf2_expand_tiles_fast(raw_base, stg_base, 4u, 8u);
+        ds_nf2_expand_tiles_fast(raw_base, lo_base, 2u, 5u);
         m.out_free = p + 1u;
         FENCE();
     }
@@ -1037,8 +1043,30 @@ static void run_mxfp4_expand_trisc0() {
     run_mxfp4_expand_trisc0_ring(DS_L1_MXFP4_RING_ADDR);
 }
 
-static void run_nf2_expand_trisc0() {
-    run_mxfp4_expand_trisc0_ring(DS_L1_MXFP4_RING_ADDR + DS_MXFP4_STAGE_BASE_OFF);
+// ============================================================================
+// Primitive 15 (TRISC0): Stage-29 Direct K-NF2 -> BFP4_b Expand [5..8) (Zero Tensix Ops)
+// ============================================================================
+[[gnu::noinline, gnu::optimize("O2,no-tree-loop-distribute-patterns")]] static void run_nf2_expand_trisc0() {
+    volatile DsWorkerMailbox &m = wmb();
+    const volatile DsMxfp4OpDesc &d = mx_desc();
+    const uint32_t num_pages = d.num_pages;
+    const uint32_t layout_mode = d.layout_mode;
+    const uint32_t exp_base = d.exp_out_l1;
+    const uint32_t page_lo_stride =
+        (layout_mode == 0u) ? (8u * DS_BFP4_STAGE_TILE_BYTES) : (16u * DS_BFP4_STAGE_TILE_BYTES);
+
+    for (uint32_t p = 0u; p < num_pages; ++p) {
+        while (m.out_ready <= p) {
+            FENCE();
+        }
+        const uint32_t slot = p & 1u;
+        const uint32_t raw_base = DS_L1_MXFP4_RING_ADDR + slot * DS_MXFP4_RAW_SLOT_STRIDE;
+        const uint32_t lo_base = exp_base + p * page_lo_stride;
+
+        ds_nf2_expand_tiles_fast(raw_base, lo_base, 5u, 8u);
+        m.w_free = p + 1u;
+        FENCE();
+    }
 }
 
 #elif DS_WORKER_RISC == DS_RISC_TRISC1
@@ -1343,75 +1371,31 @@ static void run_mxfp4_expand_trisc1() {
 }
 
 // ============================================================================
-// Primitive 15 (TRISC1): Stage-25 Zero-SFPU K-NF2 Expand (P x 16 BFP4_b -> MOVA2D only)
-//   K-NF2 nibbles {-4, -1, +1, +4} are exact BFP4_b values, so zero SFPU fixup is needed!
-//   - REPLAY(0, 8): 8x INCRWC(dst+=8) to advance rwc_d = 64 for half=1.
-//   - REPLAY(21, 8): 8x MOVA2D(src=r, dst=r via rwc_d) for r=0..56 step 8.
+// Primitive 15 (TRISC1): Stage-29 Direct K-NF2 -> BFP4_b Expand [8..12) on L1 Port #3 (Zero Tensix Ops)
 // ============================================================================
-static void run_nf2_expand_trisc1() {
-    ensure_tensix_inited();
+[[gnu::noinline, gnu::optimize("O2,no-tree-loop-distribute-patterns")]] static void run_nf2_expand_trisc1() {
     volatile DsWorkerMailbox &m = wmb();
-    const uint32_t num_pages = mx_desc().num_pages;
+    const volatile DsMxfp4OpDesc &d = mx_desc();
+    const uint32_t num_pages = d.num_pages;
+    const uint32_t layout_mode = d.layout_mode;
+    const uint32_t exp_base = d.exp_out_l1;
+    const uint32_t hi_base0 =
+        (layout_mode == 0u) ? (exp_base + (num_pages * 8u - 8u) * DS_BFP4_STAGE_TILE_BYTES) : exp_base;
+    const uint32_t page_hi_stride =
+        (layout_mode == 0u) ? (8u * DS_BFP4_STAGE_TILE_BYTES) : (16u * DS_BFP4_STAGE_TILE_BYTES);
 
-    TTI_SETRWC(0u, 0u, 0u, 0u, 0u, 15u);
-    TTI_SETC16(14u, 0x0000u);
-
-    TTI_REPLAY(0u, 8u, 0u, 1u);
-    TTI_INCRWC(0u, 8u, 0u, 0u);
-    TTI_INCRWC(0u, 8u, 0u, 0u);
-    TTI_INCRWC(0u, 8u, 0u, 0u);
-    TTI_INCRWC(0u, 8u, 0u, 0u);
-    TTI_INCRWC(0u, 8u, 0u, 0u);
-    TTI_INCRWC(0u, 8u, 0u, 0u);
-    TTI_INCRWC(0u, 8u, 0u, 0u);
-    TTI_INCRWC(0u, 8u, 0u, 0u);
-
-    TTI_REPLAY(21u, 8u, 0u, 1u);
-    TTI_MOVA2D(0u, 0u, 0u, 2u, 0u);
-    TTI_MOVA2D(0u, 8u, 0u, 2u, 8u);
-    TTI_MOVA2D(0u, 16u, 0u, 2u, 16u);
-    TTI_MOVA2D(0u, 24u, 0u, 2u, 24u);
-    TTI_MOVA2D(0u, 32u, 0u, 2u, 32u);
-    TTI_MOVA2D(0u, 40u, 0u, 2u, 40u);
-    TTI_MOVA2D(0u, 48u, 0u, 2u, 48u);
-    TTI_MOVA2D(0u, 56u, 0u, 2u, 56u);
-
-    wait_tensix(WAIT_FPU | WAIT_SFPU);
-
-    while (m.sem_init_done != m.go) {
-        FENCE();
-    }
-
-    uint32_t half = 0u;
     for (uint32_t p = 0u; p < num_pages; ++p) {
-        // Stage-28: Expand tiles [8..12) on dedicated L1 Port #3 in parallel with BRISC/NCRISC/TRISC2!
         while (m.out_ready <= p) {
             FENCE();
         }
         const uint32_t slot = p & 1u;
         const uint32_t raw_base = DS_L1_MXFP4_RING_ADDR + slot * DS_MXFP4_RAW_SLOT_STRIDE;
-        const uint32_t stg_base =
-            DS_L1_MXFP4_RING_ADDR + DS_MXFP4_STAGE_BASE_OFF + slot * DS_MXFP4_STAGE_SLOT_STRIDE;
-        ds_nf2_expand_tiles_fast(raw_base, stg_base, 8u, 12u);
+        const uint32_t hi_base = hi_base0 + p * page_hi_stride;
+
+        ds_nf2_expand_tiles_fast(raw_base, hi_base, 8u, 12u);
         m.arg3 = p + 1u;
         FENCE();
-
-        for (uint32_t t = 0u; t < DS_MXFP4_TILES_PER_PAGE; ++t) {
-            tensix_instruction(TT_OP_SEMWAIT(STALL_MATH | STALL_SYNC, DS_SEM_EMPTY, 1u));
-            tensix_instruction(TT_OP_SEMGET(DS_SEM_EMPTY));
-            TTI_SETRWC(0u, 0u, 0u, 0u, 0u, 15u);
-            if (half != 0u) {
-                TTI_REPLAY(0u, 8u, 0u, 0u);
-            }
-            TTI_REPLAY(21u, 8u, 0u, 0u);
-            TTI_CLEARDVALID(1u, 0u);
-            TTI_STALLWAIT(STALL_MATH | STALL_SYNC, WAIT_FPU);
-            tensix_instruction(TT_OP_SEMPOST(DS_SEM_FILLED));
-            half ^= 1u;
-        }
     }
-    TTI_SETRWC(0u, 0u, 0u, 0u, 0u, 15u);
-    wait_tensix(WAIT_FPU | WAIT_SFPU);
 }
 
 #elif DS_WORKER_RISC == DS_RISC_TRISC2
@@ -1576,68 +1560,31 @@ static void run_mxfp4_expand_trisc2() {
 }
 
 // ============================================================================
-// Primitive 15 (TRISC2): Stage-28 4-RISC K-NF2 Expand [12..16) + Batched BFP8_b Pack
-//   Expands tiles [12..16) on L1 Port #3 in parallel with BRISC [0..4), NCRISC [4..8),
-//   and TRISC1 [8..12), publishes m.arg2 = p + 1, then packs all 16 FP32 Dst tiles -> BFP8_b.
+// Primitive 15 (TRISC2): Stage-29 Direct K-NF2 -> BFP4_b Expand [12..16) on L1 Port #3 (Zero Tensix Ops)
 // ============================================================================
-static void run_nf2_expand_trisc2() {
-    ensure_tensix_inited();
+[[gnu::noinline, gnu::optimize("O2,no-tree-loop-distribute-patterns")]] static void run_nf2_expand_trisc2() {
     volatile DsWorkerMailbox &m = wmb();
     const volatile DsMxfp4OpDesc &d = mx_desc();
     const uint32_t num_pages = d.num_pages;
     const uint32_t layout_mode = d.layout_mode;
     const uint32_t exp_base = d.exp_out_l1;
+    const uint32_t hi_base0 =
+        (layout_mode == 0u) ? (exp_base + (num_pages * 8u - 8u) * DS_BFP4_STAGE_TILE_BYTES) : exp_base;
+    const uint32_t page_hi_stride =
+        (layout_mode == 0u) ? (8u * DS_BFP4_STAGE_TILE_BYTES) : (16u * DS_BFP4_STAGE_TILE_BYTES);
 
-    while (m.sem_init_done != m.go) {
-        FENCE();
-    }
-
-    TTI_STALLWAIT(STALL_CFG | STALL_THCON, WAIT_PACK);
-    wrcfg_reg(70u, 0x061u);     // In = FP32, Out = BFP8_b (hardware RNE)
-    wrcfg_reg(71u, 0u);         // acc = off
-    wrcfg_reg(12u, 64u << 16);
-    wrcfg_reg(68u, 4u << 16);   // exp_section_size = 4 faces x 16 B = 64 B
-
-    uint32_t half = 0u;
     for (uint32_t p = 0u; p < num_pages; ++p) {
         while (m.out_ready <= p) {
             FENCE();
         }
         const uint32_t slot = p & 1u;
         const uint32_t raw_base = DS_L1_MXFP4_RING_ADDR + slot * DS_MXFP4_RAW_SLOT_STRIDE;
-        const uint32_t stg_base =
-            DS_L1_MXFP4_RING_ADDR + DS_MXFP4_STAGE_BASE_OFF + slot * DS_MXFP4_STAGE_SLOT_STRIDE;
-        ds_nf2_expand_tiles_fast(raw_base, stg_base, 12u, DS_MXFP4_TILES_PER_PAGE);
+        const uint32_t hi_base = hi_base0 + p * page_hi_stride;
+
+        ds_nf2_expand_tiles_fast(raw_base, hi_base, 12u, DS_MXFP4_TILES_PER_PAGE);
         m.arg2 = p + 1u;
         FENCE();
-
-        for (uint32_t t = 0u; t < DS_MXFP4_TILES_PER_PAGE; ++t) {
-            const uint32_t dst_idx = (layout_mode == 0u)
-                                         ? ((t < 8u) ? (p * 8u + t) : (num_pages * 8u + p * 8u + (t - 8u)))
-                                         : (p * DS_MXFP4_TILES_PER_PAGE + t);
-            tensix_instruction(TT_OP_SEMWAIT(STALL_PACK | STALL_THCON | STALL_CFG | STALL_SYNC, DS_SEM_FILLED, 1u));
-            tensix_instruction(TT_OP_SEMGET(DS_SEM_FILLED));
-            tensix_instruction(TT_OP_STALLWAIT(STALL_CFG | STALL_THCON, WAIT_PACK));
-            set_base_pipelined(L1Base::Pack, exp_base + dst_idx * DS_BFP8_TILE_BYTES);
-            tensix_instruction(TT_OP_SETADC(4u, 0u, 1u, half ? 64u : 0u));
-            TTI_NOP;
-            TTI_NOP;
-            TTI_NOP;
-            for (uint32_t b = 1u; b < 16u; ++b) {
-                TTI_PACR(0u, 0u, 0u, 1u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u);
-            }
-            TTI_PACR(0u, 0u, 0u, 2u, 0u, 0u, 0xFu, 0u, 0u, 0u, 0u, 1u);
-            tensix_instruction(TT_OP_STALLWAIT(STALL_SYNC, WAIT_PACK));
-            tensix_instruction(TT_OP_SEMPOST(DS_SEM_EMPTY));
-            half ^= 1u;
-        }
     }
-
-    // Restore default FP32 pack format & clear exp_section_size
-    TTI_STALLWAIT(STALL_CFG | STALL_THCON, WAIT_PACK);
-    wrcfg_reg(68u, 0u);
-    wrcfg_reg(70u, 0x001u);
-    wait_tensix(WAIT_PACK);
 }
 
 #endif
@@ -1646,7 +1593,8 @@ static void run_nf2_expand_trisc2() {
 
 extern "C" [[gnu::optimize("Os")]] void worker_5r_main() {
     disable_dcache_and_sg();
-#if DS_WORKER_RISC == DS_RISC_NCRISC || DS_WORKER_RISC == DS_RISC_TRISC1 || DS_WORKER_RISC == DS_RISC_TRISC2
+#if DS_WORKER_RISC == DS_RISC_NCRISC || DS_WORKER_RISC == DS_RISC_TRISC0 || DS_WORKER_RISC == DS_RISC_TRISC1 || \
+    DS_WORKER_RISC == DS_RISC_TRISC2
     ds_nf2_init_local_lut();
 #endif
     volatile DsWorkerMailbox &m = wmb();

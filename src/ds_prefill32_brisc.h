@@ -6702,12 +6702,12 @@ pf256_build_and_run_mxfp4_slots(uint32_t slots_in_off, uint32_t n_uniq_layer, ui
             sync_chip();
             const auto *sdesc = (const volatile DsPf256StreamDesc *)DS_L1_SCALAR_ADDR;
             uint32_t pull_cnt = sdesc->count;
-            if (pull_cnt > DS_PF256_PCIE_MAX_STREAM) {
-                pull_cnt = DS_PF256_PCIE_MAX_STREAM;
+            if (pull_cnt > DS_PF256_PCIE_MAX_STREAM_NF2) {
+                pull_cnt = DS_PF256_PCIE_MAX_STREAM_NF2;
             }
             if (pull_cnt > 0u) {
                 const uint32_t t_p0 = (rank == 0u) ? wall_clock() : 0u;
-                uint32_t local_slots[DS_PF256_PCIE_MAX_STREAM];
+                uint32_t local_slots[DS_PF256_PCIE_MAX_STREAM_NF2];
                 for (uint32_t i = 0u; i < pull_cnt; ++i) {
                     local_slots[i] = sdesc->slot_addrs[i];
                 }

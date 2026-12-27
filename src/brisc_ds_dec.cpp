@@ -88,6 +88,7 @@ static uint32_t g_my_noc1 = 0u;
 static uint32_t g_noc0_active = 0u;
 static uint32_t g_noc1_active = 0u;
 static uint32_t g_tensix_mode = 0u; // 0 = unknown, 1 = BFP8 MVMUL, 2 = MXFP4 expand
+static uint32_t g_last_exp_wfmt = 0u; // Stage-29: 0 = BFP8_b (MXFP4 expand), 1 = BFP4_b (Direct K-NF2 expand)
 
 static inline const volatile DsDecodeConfig &cfg_ro() {
     return *(const volatile DsDecodeConfig *)DS_L1_CFG_ADDR;
@@ -1225,10 +1226,15 @@ static inline void noc_drain_all() {
     volatile DsWorkerMailbox &m = wmb();
     const bool is_nf2 = (slot_dram_addr & DS_SLOT_ADDR_FLAG_NF2) != 0u;
     const uint32_t base_addr = slot_dram_addr & DS_SLOT_ADDR_MASK;
+    g_last_exp_wfmt = is_nf2 ? 1u : 0u;
 
-    // 1. Batched double-buffered async DRAM read + 5-RISC MXFP4 / K-NF2 -> BFP8 expand
+    // 1. Batched double-buffered async DRAM read + 5-RISC expand
+    //    - MXFP4 (!is_nf2): BFP4_b -> Tensix SFPU -> BFP8_b (1,088 B/tile, wfmt=0)
+    //    - K-NF2 (is_nf2):  Stage-29 direct 5-RISC Dual-Port -> BFP4_b (576 B/tile, wfmt=1, ZERO Tensix ops!)
     const uint32_t t_exp0 = (c.core_rank == 0u) ? wall_clock() : 0u;
-    setup_mxfp4_expand_cfg();
+    if (!is_nf2) {
+        setup_mxfp4_expand_cfg();
+    }
     mx_desc().num_pages = num_pages;
     mx_desc().layout_mode = layout_mode;
     mx_desc().exp_out_l1 = exp_l1_addr;
@@ -1251,9 +1257,12 @@ static inline void noc_drain_all() {
     uint32_t rd_issued = PHYS_RD32(kNoc0RdResp);
     uint32_t slot_rd_target[2]{};
     if (is_nf2) {
-        // Stage-28 4-RISC symmetric Dual-Port (4+4+4+4) pipelined K-NF2 expand:
-        //   BRISC [0..4) + NCRISC [4..8) on L1 Port #2 + TRISC1 [8..12) + TRISC2 [12..16) on L1 Port #3,
-        //   overlapped with async next-page GDDR6 NOC0 DMA and TRISC0/1/2 UNPACR/MOVA2D/PACR.
+        // Stage-29 5-RISC Dual-Port (8+8) direct K-NF2 -> BFP4_b expander (ZERO Tensix UNPACR/MOVA2D/PACR!):
+        //   L1 Port #2: BRISC [0..2), NCRISC [2..5), TRISC0 [5..8)
+        //   L1 Port #3: TRISC1 [8..12), TRISC2 [12..16)
+        //   Overlapped with async next-page GDDR6 NOC0 DMA into raw_slot[(p+1)&1].
+        const uint32_t page_lo_stride =
+            (layout_mode == 0u) ? (8u * DS_BFP4_STAGE_TILE_BYTES) : (16u * DS_BFP4_STAGE_TILE_BYTES);
         if (num_pages > 0u) {
             const uint32_t pidx0 = page_base;
             const uint32_t ch0 = pidx0 & 7u;
@@ -1279,22 +1288,16 @@ static inline void noc_drain_all() {
                 slot_rd_target[nslot] = rd_issued;
             }
 
-            while (p >= 2u && m.w_free <= (p - 2u)) {
-                FENCE();
-            }
             m.out_ready = p + 1u;
             FENCE();
 
             const uint32_t raw_base = DS_L1_MXFP4_RING_ADDR + slot * DS_MXFP4_RAW_SLOT_STRIDE;
-            const uint32_t stg_base =
-                DS_L1_MXFP4_RING_ADDR + DS_MXFP4_STAGE_BASE_OFF + slot * DS_MXFP4_STAGE_SLOT_STRIDE;
-            ds_nf2_expand_tiles_fast(raw_base, stg_base, 0u, 4u);
+            const uint32_t lo_base = exp_l1_addr + p * page_lo_stride;
+            ds_nf2_expand_tiles_fast(raw_base, lo_base, 0u, 2u);
 
-            while (m.out_free <= p || m.arg3 <= p || m.arg2 <= p) {
+            while (m.out_free <= p || m.w_free <= p || m.arg3 <= p || m.arg2 <= p) {
                 FENCE();
             }
-            m.w_ready = p + 1u;
-            FENCE();
         }
     } else {
         uint32_t p_issued = 0u;
@@ -1337,22 +1340,26 @@ static inline void noc_drain_all() {
                                                                       uint32_t exp_l1_addr = DS_L1_MXFP4_EXP_ADDR) {
     const volatile DsDecodeConfig &c = cfg_ro();
 
-    // 2. Single 5-RISC BFP8 MVMUL pass over all expanded BFP8 chunks (chunk_tiles = 4)
+    // 2. Single 5-RISC MVMUL pass over expanded weight chunks (chunk_tiles = 4):
+    //    - wfmt == 0 (MXFP4): 1,088 B/tile BFP8_b, 2-phase HiFi
+    //    - wfmt == 1 (K-NF2):   576 B/tile BFP4_b, 1-phase LoFi (mathematically exact for K-NF2!)
     const uint32_t t_mm0 = (c.core_rank == 0u) ? wall_clock() : 0u;
-    setup_mvmul_cfg(0u, m_rows);
+    const uint32_t wfmt = g_last_exp_wfmt;
+    const uint32_t tile_4face_b = (wfmt == 1u) ? DS_BFP4_STAGE_TILE_BYTES : DS_BFP8_TILE_BYTES;
+    setup_mvmul_cfg(wfmt, m_rows);
     volatile DsBfp8MvmulDesc &md = mm_desc();
     if (layout_mode == 0u) {
         md.num_strips = 2u;
         md.k_tiles = 32u * num_pages;
-        md.w_ring_stride = (8u * num_pages) * DS_BFP8_TILE_BYTES;
+        md.w_ring_stride = (8u * num_pages) * tile_4face_b;
     } else if (layout_mode == 2u) {
         md.num_strips = 2u * num_pages;
         md.k_tiles = 32u;
-        md.w_ring_stride = 8u * DS_BFP8_TILE_BYTES;
+        md.w_ring_stride = 8u * tile_4face_b;
     } else {
         md.num_strips = 16u;
         md.k_tiles = 4u;
-        md.w_ring_stride = DS_BFP8_TILE_BYTES;
+        md.w_ring_stride = tile_4face_b;
     }
     const uint32_t rg = (m_rows <= 1u) ? 1u : ((m_rows + 7u) >> 3);
     md.chunk_tiles = 4u;
@@ -1363,7 +1370,7 @@ static inline void noc_drain_all() {
     md.out_ring_stride = (m_rows <= 1u) ? 64u : (rg * 512u);
     md.preloaded_w = 1u;
     md.m_rows = m_rows;
-    md.wfmt = 0u;
+    md.wfmt = wfmt;
     md.row_groups = rg;
     md.x_grp_bytes = (rg > 1u) ? x_grp_bytes : 0u;
     FENCE();
