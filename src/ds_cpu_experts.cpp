@@ -187,6 +187,23 @@ inline __m512i load_mxfp4_32(const uint8_t *nib16, uint8_t scale) noexcept {
 }
 
 inline __m512i load_nf2_32(const uint8_t *q2_8, uint8_t sc_lo, uint8_t sc_hi) noexcept {
+    alignas(64) static constexpr uint16_t kHiBias[32] = {
+        0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,
+        16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16,
+    };
+    uint64_t raw64 = 0u;
+    std::memcpy(&raw64, q2_8, sizeof(raw64));
+    const __m512i v = _mm512_set1_epi64(static_cast<long long>(raw64));
+#if defined(__AVX512VBMI__)
+    // Stage-28: Single-instruction Zen-5 VPMULTISHIFTQB extracts all 32 2-bit codes into 16-bit lane LSBs.
+    alignas(64) static constexpr uint8_t kMultiShiftCtrl[64] = {
+         0, 0,  2, 0,  4, 0,  6, 0,   8, 0, 10, 0, 12, 0, 14, 0,
+        16, 0, 18, 0, 20, 0, 22, 0,  24, 0, 26, 0, 28, 0, 30, 0,
+        32, 0, 34, 0, 36, 0, 38, 0,  40, 0, 42, 0, 44, 0, 46, 0,
+        48, 0, 50, 0, 52, 0, 54, 0,  56, 0, 58, 0, 60, 0, 62, 0,
+    };
+    const __m512i shifted = _mm512_multishift_epi64_epi8(_mm512_load_si512(kMultiShiftCtrl), v);
+#else
     alignas(64) static constexpr int8_t kShufBytes[64] = {
         0, -128, 0, -128, 0, -128, 0, -128, 1, -128, 1, -128, 1, -128, 1, -128,
         2, -128, 2, -128, 2, -128, 2, -128, 3, -128, 3, -128, 3, -128, 3, -128,
@@ -197,15 +214,9 @@ inline __m512i load_nf2_32(const uint8_t *q2_8, uint8_t sc_lo, uint8_t sc_hi) no
         0, 2, 4, 6, 0, 2, 4, 6, 0, 2, 4, 6, 0, 2, 4, 6,
         0, 2, 4, 6, 0, 2, 4, 6, 0, 2, 4, 6, 0, 2, 4, 6,
     };
-    alignas(64) static constexpr uint16_t kHiBias[32] = {
-        0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,
-        16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16,
-    };
-    uint64_t raw64 = 0u;
-    std::memcpy(&raw64, q2_8, sizeof(raw64));
-    const __m512i v = _mm512_set1_epi64(static_cast<long long>(raw64));
     const __m512i sh = _mm512_shuffle_epi8(v, _mm512_load_si512(kShufBytes));
     const __m512i shifted = _mm512_srlv_epi16(sh, _mm512_load_si512(kShiftBits));
+#endif
     const __m512i idx = _mm512_ternarylogic_epi32(
         shifted, _mm512_set1_epi16(3), _mm512_load_si512(kHiBias), 0xEA);
     const __m256i t_lo = _mm256_load_si256(reinterpret_cast<const __m256i *>(kNf2Values.half_tbl[sc_lo]));

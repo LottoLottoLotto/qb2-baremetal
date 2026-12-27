@@ -80,10 +80,10 @@
 #define DS_SLOT_ADDR_FLAG_NF2 1u
 #define DS_SLOT_ADDR_MASK (~uint32_t(3u))
 
-// Stage-26/27: Private 2-cycle MEM_LOCAL_BASE Dual-LUT for BRISC, NCRISC & TRISC1 K-NF2 expansion.
+// Stage-26/27/28: Private 2-cycle MEM_LOCAL_BASE Dual-LUT for BRISC, NCRISC, TRISC1 & TRISC2 K-NF2 expansion.
 // Placed at the bottom 1.5 KiB of each RISC's local SRAM [0xFFB00000..0xFFB00600):
-//   - BRISC & NCRISC (8 KiB local SRAM, sp=0xFFB02000): 6.5 KiB stack headroom (max depth < 2 KiB)
-//   - TRISC1         (4 KiB local SRAM, sp=0xFFB01000): 2.5 KiB stack headroom (max depth < 128 B)
+//   - BRISC & NCRISC  (8 KiB local SRAM, sp=0xFFB02000): 6.5 KiB stack headroom (max depth < 2 KiB)
+//   - TRISC1 & TRISC2 (4 KiB local SRAM, sp=0xFFB01000): 2.5 KiB stack headroom (max depth < 128 B)
 #define DS_NF2_LOCAL_LUT_LO_ADDR 0xFFB00000u // 256 x uint16_t =   512 B (low 16b nibbles)
 #define DS_NF2_LOCAL_LUT_HI_ADDR 0xFFB00200u // 256 x uint32_t = 1,024 B (pre-shifted << 16)
 

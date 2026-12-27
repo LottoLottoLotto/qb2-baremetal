@@ -1338,9 +1338,39 @@ void test_nf2_stage25(const ds::DsSafetensors &st) {
     }
 
     std::vector<uint8_t> ref_nf2_banks(size_t(ds::DS_NUM_CHIPS) * ds::DS_NF2_CHIP_STAGING_BYTES);
+    const auto t_pk0 = std::chrono::steady_clock::now();
     if (!ds::ds_prepack_nf2_expert_all_chips_banks(raw102.w1_nib, raw102.w1_sc, raw102.w3_nib, raw102.w3_sc,
                                                    raw102.w2_nib, raw102.w2_sc, ref_nf2_banks.data())) {
         fail("Stage-25 ds_prepack_nf2_expert_all_chips_banks(0, 102) failed");
+    }
+    const double pk_nf2_ms =
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_pk0).count();
+    // Stage-28: Verify AVX2 pack_nf2_pair_direct matches scalar reference layout on w1 page 0, w3 page 180, w2 page 360 & 520!
+    {
+        auto check_nf2_tile = [&](const uint8_t *w_q2, const uint8_t *w_sc, uint32_t line0, uint32_t in_tile_a,
+                                  uint32_t q2_w, uint32_t sc_cols, const uint8_t *got) {
+            for (uint32_t r = 0u; r < 16u; ++r) {
+                const uint8_t *sp = w_sc + size_t(line0 + r) * sc_cols + size_t(in_tile_a) * 2u;
+                const uint8_t *qp = w_q2 + size_t(line0 + r) * q2_w + size_t(in_tile_a) * 8u;
+                for (uint32_t f = 0u; f < 4u; ++f) {
+                    if (got[f * 16u + r] != sp[f]) {
+                        fail("Stage-28 AVX2 pack_nf2_pair_direct scale mismatch");
+                    }
+                    if (std::memcmp(got + 64u + f * 64u + r * 4u, qp + f * 4u, 4u) != 0) {
+                        fail("Stage-28 AVX2 pack_nf2_pair_direct code mismatch");
+                    }
+                }
+            }
+        };
+        check_nf2_tile(raw102.w1_nib, raw102.w1_sc, 0u, 0u, 1280u, 320u, ref_nf2_banks.data());
+        check_nf2_tile(raw102.w3_nib, raw102.w3_sc, 0u, 0u, 1280u, 320u,
+                       ref_nf2_banks.data() + (180u & 7u) * ds::DS_NF2_BANK_STRIDE + (180u >> 3u) * ds::DS_NF2_DRAM_PAGE);
+        check_nf2_tile(raw102.w2_nib, raw102.w2_sc, 0u, 0u, 576u, 144u,
+                       ref_nf2_banks.data() + (360u & 7u) * ds::DS_NF2_BANK_STRIDE + (360u >> 3u) * ds::DS_NF2_DRAM_PAGE);
+        check_nf2_tile(raw102.w2_nib, raw102.w2_sc, 0u, 16u, 576u, 144u,
+                       ref_nf2_banks.data() + (520u & 7u) * ds::DS_NF2_BANK_STRIDE + (520u >> 3u) * ds::DS_NF2_DRAM_PAGE);
+        std::printf("[PASS] Stage-28 AVX2 ds_prepack_nf2_expert_all_chips_banks: 1-thread=%.3f ms/exp (byte-exact)\n",
+                    pk_nf2_ms);
     }
     size_t nf2_uploads = 0u;
     small_hstore.set_upload_banks_callback([&](uint32_t slot, uint64_t dram_addr, const uint8_t *banks) {

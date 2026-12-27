@@ -467,6 +467,39 @@ struct FastEngramStager {
         }
     }
 
+    void prewarm_pos(const EngramTables &tables, const std::vector<uint32_t> &ids, size_t pos) {
+        if (!ready || pos >= ids.size()) return;
+        misses.clear();
+        PosFill pos_fills[2]{};
+        uint32_t n_pos_fills = 0u;
+        for (int ei = 0; ei < 2; ++ei) {
+            uint64_t rows[24];
+            tables.compute_rows(ids, pos, ei, rows);
+            const size_t pslot = hash_pos_rows(rows);
+            const PosCacheSlot &pc = pos_cache[ei][pslot];
+            if (pc.valid && std::memcmp(pc.rows, rows, sizeof(rows)) == 0) {
+                continue;
+            }
+            uint16_t *row_dst = stage_multi_buf.data() + size_t(ei) * ds::DS_ENGRAM_ROW_WIDTH;
+            for (uint32_t k = 0u; k < 24u; ++k) {
+                lookup_or_queue(uint8_t(ei), rows[k], row_dst + k * 256u);
+            }
+            PosFill &pf = pos_fills[n_pos_fills++];
+            pf.ei = uint8_t(ei);
+            pf.slot = pslot;
+            std::memcpy(pf.rows, rows, sizeof(rows));
+            pf.src = row_dst;
+        }
+        if (n_pos_fills == 0u) return;
+        gather_misses();
+        for (uint32_t i = 0u; i < n_pos_fills; ++i) {
+            PosCacheSlot &pc = pos_cache[pos_fills[i].ei][pos_fills[i].slot];
+            pc.valid = true;
+            std::memcpy(pc.rows, pos_fills[i].rows, sizeof(pc.rows));
+            std::memcpy(pc.bf16, pos_fills[i].src, ds::DS_ENGRAM_ROW_WIDTH * sizeof(uint16_t));
+        }
+    }
+
     void stage_multi(TtQb2Session &sess, size_t nchips, const EngramTables &tables, const ds::DsDramPlan &plan,
                      const std::vector<uint32_t> &ids, size_t start_pos, uint32_t m_rows) {
         misses.clear();
@@ -1522,24 +1555,48 @@ struct ds_engine {
             sess.write_l1(r, lead[r], DS_L1_STEP_MB_ADDR + 8u, reinterpret_cast<const uint8_t *>(&cmd) + 8u, 56u);
             sess.write_l1_u32(r, lead[r], DS_L1_STEP_MB_ADDR, step_seq);
         }
-        if (has_weights && sess.is_silicon() && promoter.is_ready() && !promoter.is_disabled()) {
+        if (has_weights && sess.is_silicon()) {
             auto dspark_done = [&]() {
                 return sess.read_l1_u32(0u, lead[0],
                                         DS_L1_STEP_MB_ADDR + uint32_t(offsetof(DsStepMailbox, done))) == step_seq;
             };
-            (void)promoter.pack_top_candidates_until(
-                store, need_prewarm_step ? 32u : 12u, need_prewarm_step ? 2u : 3u, dspark_done);
-            if (flush_cap > 0u && promoter.ready_count() > 0u && !dspark_done()) {
-                ds::DsAdaptivePromoteStats dsp_ps{};
-                std::string perr;
-                if (!promoter.flush_ready_to_store(store, flush_cap, &dsp_ps, &perr, dspark_done)) {
-                    throw DsApiError(DS_ERR_DEVICE, "DsAdaptivePromoter::flush_ready_to_store(dspark) failed: " + perr);
+            if (promoter.is_ready() && !promoter.is_disabled()) {
+                uint32_t flushed_so_far = 0u;
+                if (flush_cap > 0u && promoter.ready_count() > 0u && !dspark_done()) {
+                    ds::DsAdaptivePromoteStats ps0{};
+                    std::string perr;
+                    if (!promoter.flush_ready_to_store(store, flush_cap, &ps0, &perr, dspark_done)) {
+                        throw DsApiError(DS_ERR_DEVICE, "DsAdaptivePromoter::flush_ready_to_store(dspark0) failed: " + perr);
+                    }
+                    flushed_so_far += uint32_t(ps0.promoted_count);
+                }
+                const uint32_t max_pack = need_prewarm_step ? 32u : 12u;
+                const uint32_t min_sc = need_prewarm_step ? 2u : 3u;
+                uint32_t packed_so_far = 0u;
+                while (packed_so_far < max_pack && !dspark_done()) {
+                    const uint32_t step_pack = std::min<uint32_t>(2u, max_pack - packed_so_far);
+                    const uint32_t got = promoter.pack_top_candidates_until(store, step_pack, min_sc, dspark_done);
+                    if (got == 0u) break;
+                    packed_so_far += got;
+                    if (flushed_so_far < flush_cap && promoter.ready_count() > 0u && !dspark_done()) {
+                        ds::DsAdaptivePromoteStats ps1{};
+                        std::string perr;
+                        if (!promoter.flush_ready_to_store(store, flush_cap - flushed_so_far, &ps1, &perr, dspark_done)) {
+                            throw DsApiError(DS_ERR_DEVICE,
+                                             "DsAdaptivePromoter::flush_ready_to_store(dspark1) failed: " + perr);
+                        }
+                        flushed_so_far += uint32_t(ps1.promoted_count);
+                    }
                 }
                 if (flushed_in_draft_out != nullptr) {
-                    *flushed_in_draft_out = uint32_t(dsp_ps.promoted_count);
+                    *flushed_in_draft_out = flushed_so_far;
                 }
             }
-            if (!dspark_done()) {
+            if (enable_engram && engram_tables.loaded && engram_stager.ready && pos_base > 0u &&
+                pos_base <= history_tokens.size() && !dspark_done()) {
+                engram_stager.prewarm_pos(engram_tables, history_tokens, size_t(pos_base - 1u));
+            }
+            if (promoter.is_ready() && !promoter.is_disabled() && !dspark_done()) {
                 uint16_t ul = 0u;
                 uint16_t ue = 0u;
                 if (store.peek_first_unpinned_lru(ul, ue, 64u)) {

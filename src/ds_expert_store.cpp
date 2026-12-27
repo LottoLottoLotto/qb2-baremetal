@@ -319,7 +319,7 @@ inline void pack_expert_chip_to_banks(uint32_t chip,
     }
 }
 
-// Stage-25: 1-pass K-NF2 pair packer into a 320 B tile (64 B BFP4_b exponents + 256 B packed 2-bit codes).
+// Stage-25/28: 1-pass AVX2/SSE4 K-NF2 pair packer into a 320 B tile (64 B BFP4_b exponents + 256 B packed 2-bit codes).
 inline void pack_nf2_pair_direct(const uint8_t *w_q2, const uint8_t *w_sc,
                                  uint32_t line0, uint32_t in_tile_a,
                                  uint32_t q2_width_bytes, uint32_t scale_cols,
@@ -330,12 +330,32 @@ inline void pack_nf2_pair_direct(const uint8_t *w_q2, const uint8_t *w_sc,
     uint8_t *f1_sc = tile_dst + 16u;
     uint8_t *f2_sc = tile_dst + 32u;
     uint8_t *f3_sc = tile_dst + 48u;
+#if defined(__AVX2__)
+    const __m128i kScTranspose = _mm_setr_epi8(0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15);
+    for (uint32_t r = 0u; r < 16u; r += 4u, sc_ptr += size_t(scale_cols) * 4u) {
+        const __m128i s = _mm_setr_epi32(
+            static_cast<int>(load_le32(sc_ptr + 0u * size_t(scale_cols))),
+            static_cast<int>(load_le32(sc_ptr + 1u * size_t(scale_cols))),
+            static_cast<int>(load_le32(sc_ptr + 2u * size_t(scale_cols))),
+            static_cast<int>(load_le32(sc_ptr + 3u * size_t(scale_cols))));
+        const __m128i t = _mm_shuffle_epi8(s, kScTranspose);
+        const uint32_t u0 = static_cast<uint32_t>(_mm_cvtsi128_si32(t));
+        const uint32_t u1 = static_cast<uint32_t>(_mm_extract_epi32(t, 1));
+        const uint32_t u2 = static_cast<uint32_t>(_mm_extract_epi32(t, 2));
+        const uint32_t u3 = static_cast<uint32_t>(_mm_extract_epi32(t, 3));
+        std::memcpy(f0_sc + r, &u0, sizeof(u0));
+        std::memcpy(f1_sc + r, &u1, sizeof(u1));
+        std::memcpy(f2_sc + r, &u2, sizeof(u2));
+        std::memcpy(f3_sc + r, &u3, sizeof(u3));
+    }
+#else
     for (uint32_t r = 0u; r < 16u; ++r, sc_ptr += scale_cols) {
         f0_sc[r] = sc_ptr[0];
         f1_sc[r] = sc_ptr[1];
         f2_sc[r] = sc_ptr[2];
         f3_sc[r] = sc_ptr[3];
     }
+#endif
 
     // 2. 2-bit codes: 16 rows x 16 contiguous bytes -> 4 faces of 16 x 4B
     const uint8_t *q2_ptr = w_q2 + size_t(line0) * q2_width_bytes + size_t(in_tile_a) * 8u;
@@ -343,12 +363,29 @@ inline void pack_nf2_pair_direct(const uint8_t *w_q2, const uint8_t *w_sc,
     auto *d1 = reinterpret_cast<uint32_t *>(tile_dst + 128u);
     auto *d2 = reinterpret_cast<uint32_t *>(tile_dst + 192u);
     auto *d3 = reinterpret_cast<uint32_t *>(tile_dst + 256u);
+#if defined(__AVX2__)
+    for (uint32_t r = 0u; r < 16u; r += 4u, q2_ptr += size_t(q2_width_bytes) * 4u) {
+        const __m128i r0 = _mm_loadu_si128(reinterpret_cast<const __m128i *>(q2_ptr + 0u * size_t(q2_width_bytes)));
+        const __m128i r1 = _mm_loadu_si128(reinterpret_cast<const __m128i *>(q2_ptr + 1u * size_t(q2_width_bytes)));
+        const __m128i r2 = _mm_loadu_si128(reinterpret_cast<const __m128i *>(q2_ptr + 2u * size_t(q2_width_bytes)));
+        const __m128i r3 = _mm_loadu_si128(reinterpret_cast<const __m128i *>(q2_ptr + 3u * size_t(q2_width_bytes)));
+        const __m128i t0 = _mm_unpacklo_epi32(r0, r1);
+        const __m128i t1 = _mm_unpacklo_epi32(r2, r3);
+        const __m128i t2 = _mm_unpackhi_epi32(r0, r1);
+        const __m128i t3 = _mm_unpackhi_epi32(r2, r3);
+        _mm_storeu_si128(reinterpret_cast<__m128i *>(d0 + r), _mm_unpacklo_epi64(t0, t1));
+        _mm_storeu_si128(reinterpret_cast<__m128i *>(d1 + r), _mm_unpackhi_epi64(t0, t1));
+        _mm_storeu_si128(reinterpret_cast<__m128i *>(d2 + r), _mm_unpacklo_epi64(t2, t3));
+        _mm_storeu_si128(reinterpret_cast<__m128i *>(d3 + r), _mm_unpackhi_epi64(t2, t3));
+    }
+#else
     for (uint32_t r = 0u; r < 16u; ++r, q2_ptr += q2_width_bytes) {
         d0[r] = load_le32(q2_ptr + 0u);
         d1[r] = load_le32(q2_ptr + 4u);
         d2[r] = load_le32(q2_ptr + 8u);
         d3[r] = load_le32(q2_ptr + 12u);
     }
+#endif
 }
 
 inline void pack_nf2_expert_chip_to_banks(uint32_t chip,
