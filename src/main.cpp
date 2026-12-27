@@ -225,6 +225,7 @@ int main(int argc, char **argv) {
                     opts.mode = nc::ConvertMode::MtpSidecar;
                 } else if (arg == "--draft-lmhead") {
                     opts.mode = nc::ConvertMode::DraftLmHead;
+                    opts.lmhead_fmt = nc::TtqFormat::BFP4_STRIP;
                 // --- S6_VISION ---
                 } else if (arg == "--vision") {
                     opts.mode = nc::ConvertMode::VisionSidecar;

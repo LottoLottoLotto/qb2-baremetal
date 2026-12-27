@@ -1615,6 +1615,7 @@ int run_nc_spec_bench_cli(int argc, char **argv) {
             mtp_path = argv[++i];
         } else if (a == "--draft-lmhead" && hv) {
             draft_lmh_path = argv[++i];
+            use_draft_bfp4 = true;
         } else if (a == "--prompts" && hv) {
             prompts_jsonl = argv[++i];
         } else if (a == "--spec-r" && hv) {
@@ -1879,6 +1880,7 @@ int run_nc_spec_gen_cli(int argc, char **argv) {
             mtp_path = argv[++i];
         } else if (a == "--draft-lmhead" && hv) {
             draft_lmh_path = argv[++i];
+            use_draft_bfp4 = true;
         } else if (a == "--prompts" && hv) {
             prompts_jsonl = argv[++i];
         } else if ((a == "-o" || a == "--out") && hv) {
