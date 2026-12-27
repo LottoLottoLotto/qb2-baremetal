@@ -367,16 +367,53 @@ int main(int argc, char **argv) {
                 cached_n2, p5, greedy_tok0, pcc, md);
     check(pcc >= 0.999999 && md == 0.0f, "Host-RAM KDA+CSA Prefix Cache 100% bit-exact (PCC=1.0, max_diff=0.0)");
 
-    // 3. DSpark Speculative Decode Bit-Exactness vs Greedy Target Decode!
+    // 3. Multi-Step DSpark Speculative Decode Bit-Exactness vs Greedy Target Decode (2 consecutive spec_step calls)!
     check(ling_engine_reset(eng) == LING_OK, "Reset before DSpark spec test");
     check(ling_engine_prefill(eng, full_prompt, 4u, nullptr, 0u) == LING_OK, "Prefill 4 tokens before spec_step");
-    int32_t spec_out[6]{};
-    size_t n_acc = 0u;
-    check(ling_engine_spec_step(eng, full_prompt[4], 4u, 0.0f, spec_out, 6u, &n_acc) == LING_OK, "ling_engine_spec_step");
-    std::printf("  [DSpark Spec] accepted=%zu tokens: tok[0]=%d (ref=%d), tok[1]=%d (ref=%d)\n",
-                n_acc, spec_out[0], greedy_tok0, (n_acc > 1u) ? spec_out[1] : -1, greedy_tok1);
-    check(n_acc >= 2u && spec_out[0] == greedy_tok0 && spec_out[1] == greedy_tok1,
-          "DSpark spec_step tokens 100% bit-exact vs greedy target decode");
+    int32_t spec_out1[6]{};
+    size_t n_acc1 = 0u;
+    check(ling_engine_spec_step(eng, full_prompt[4], 4u, 0.0f, spec_out1, 6u, &n_acc1) == LING_OK,
+          "ling_engine_spec_step #1");
+    int32_t spec_out2[6]{};
+    size_t n_acc2 = 0u;
+    const uint32_t pos2 = 4u + uint32_t(n_acc1);
+    check(ling_engine_spec_step(eng, spec_out1[n_acc1 - 1u], pos2, 0.0f, spec_out2, 6u, &n_acc2) == LING_OK,
+          "ling_engine_spec_step #2");
+
+    std::vector<int32_t> spec_all;
+    for (size_t i = 0u; i < n_acc1; ++i) spec_all.push_back(spec_out1[i]);
+    for (size_t i = 0u; i < n_acc2; ++i) spec_all.push_back(spec_out2[i]);
+
+    // Compute exact greedy target reference tokens over the same span [4 .. 4 + spec_all.size() - 1]
+    check(ling_engine_reset(eng) == LING_OK, "Reset before greedy multi-step reference");
+    std::vector<float> logits_ref(1024u, 0.0f);
+    check(ling_engine_prefill(eng, full_prompt, 5u, logits_ref.data(), logits_ref.size()) == LING_OK,
+          "Greedy ref prefill");
+    std::vector<int32_t> greedy_all;
+    int32_t cur_tok = 0;
+    for (int32_t i = 1; i < 1024; ++i) if (logits_ref[size_t(i)] > logits_ref[size_t(cur_tok)]) cur_tok = i;
+    greedy_all.push_back(cur_tok);
+    for (size_t s = 1u; s < spec_all.size(); ++s) {
+        check(ling_engine_decode_step(eng, cur_tok, 4u + uint32_t(s), logits_ref.data(), logits_ref.size()) == LING_OK,
+              "Greedy ref decode step");
+        int32_t nxt = 0;
+        for (int32_t i = 1; i < 1024; ++i) if (logits_ref[size_t(i)] > logits_ref[size_t(nxt)]) nxt = i;
+        greedy_all.push_back(nxt);
+        cur_tok = nxt;
+    }
+
+    bool all_match = (spec_all.size() >= 4u && spec_all.size() == greedy_all.size() &&
+                      spec_all[0] == greedy_tok0 && spec_all[1] == greedy_tok1);
+    for (size_t i = 0u; i < spec_all.size() && i < greedy_all.size(); ++i) {
+        if (spec_all[i] != greedy_all[i]) all_match = false;
+    }
+    std::printf("  [DSpark Spec 2-Step] step1=%zu step2=%zu total=%zu | tok[0..3]=%d,%d,%d,%d (ref=%d,%d,%d,%d)\n",
+                n_acc1, n_acc2, spec_all.size(),
+                spec_all.size() > 0 ? spec_all[0] : -1, spec_all.size() > 1 ? spec_all[1] : -1,
+                spec_all.size() > 2 ? spec_all[2] : -1, spec_all.size() > 3 ? spec_all[3] : -1,
+                greedy_all.size() > 0 ? greedy_all[0] : -1, greedy_all.size() > 1 ? greedy_all[1] : -1,
+                greedy_all.size() > 2 ? greedy_all[2] : -1, greedy_all.size() > 3 ? greedy_all[3] : -1);
+    check(all_match, "2 consecutive DSpark spec_step calls 100% bit-exact vs greedy target decode");
 
     ling_engine_destroy(eng);
     const int rm_rc = std::system(("rm -rf " + mini_dir).c_str());

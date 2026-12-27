@@ -516,6 +516,31 @@ static inline void disable_dcache_and_sg() {
 
 [[gnu::noinline, gnu::optimize("O2")]] static void ling_bf16_matvec_o2(
     const uint16_t *w_bf16, const uint16_t *x_bf16, float *y_f32, uint32_t rows, uint32_t cols) {
+    if ((((uintptr_t)w_bf16 | (uintptr_t)x_bf16) & 3u) == 0u && (cols & 7u) == 0u) {
+        const auto *x32 = (const uint32_t *)x_bf16;
+        const uint32_t n32 = cols >> 1u;
+        constexpr uint32_t kHi = 0xFFFF0000u;
+        for (uint32_t r = 0u; r < rows; ++r) {
+            const auto *w32 = (const uint32_t *)(w_bf16 + r * cols);
+            float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+            for (uint32_t i = 0u; i < n32; i += 4u) {
+                const uint32_t w0 = w32[i + 0u], x0 = x32[i + 0u];
+                const uint32_t w1 = w32[i + 1u], x1 = x32[i + 1u];
+                const uint32_t w2 = w32[i + 2u], x2 = x32[i + 2u];
+                const uint32_t w3 = w32[i + 3u], x3 = x32[i + 3u];
+                a0 += ds_math::u2f(w0 << 16) * ds_math::u2f(x0 << 16) +
+                      ds_math::u2f(w0 & kHi) * ds_math::u2f(x0 & kHi);
+                a1 += ds_math::u2f(w1 << 16) * ds_math::u2f(x1 << 16) +
+                      ds_math::u2f(w1 & kHi) * ds_math::u2f(x1 & kHi);
+                a2 += ds_math::u2f(w2 << 16) * ds_math::u2f(x2 << 16) +
+                      ds_math::u2f(w2 & kHi) * ds_math::u2f(x2 & kHi);
+                a3 += ds_math::u2f(w3 << 16) * ds_math::u2f(x3 << 16) +
+                      ds_math::u2f(w3 & kHi) * ds_math::u2f(x3 & kHi);
+            }
+            y_f32[r] = (a0 + a1) + (a2 + a3);
+        }
+        return;
+    }
     for (uint32_t r = 0u; r < rows; ++r) {
         const uint16_t *wr = w_bf16 + r * cols;
         float acc = 0.0f;

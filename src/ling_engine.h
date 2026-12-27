@@ -88,6 +88,7 @@ private:
     void run_op_all(uint32_t op, uint32_t layer_idx, uint32_t pos);
     void capture_kda_rollback_state();
     void restore_kda_rollback_state();
+    void advance_dspark_state(int32_t committed_next_tok, uint32_t pos, std::vector<uint16_t> *out_ds_x = nullptr);
     void run_dspark_draft_block(int32_t seed_token, uint32_t pos, float conf_thresh, std::vector<int32_t> &drafts_out);
 
     TtQb2Session sess_;

@@ -228,21 +228,32 @@ static_assert(sizeof(KdaHeadPack) == 2064u, "KdaHeadPack must be 2064 B (16B ali
     ling_mvmul_generic(ld.kda_f_addr, LING_FW_KDA_PROJ_CHIP, LING_FW_DIM, kKdaL1HNorm, kKdaL1F, false, false, 0u);
     ling_mvmul_generic(ld.kda_g_addr, LING_FW_KDA_PROJ_CHIP, LING_FW_DIM, kKdaL1HNorm, kKdaL1G, false, false, 0u);
 
-    // 3. b_proj [16, 4096] BF16 (exact FP32 dot product) + load kda_meta, conv_w, conv_st -> mcast
-    if (rank == 0u) {
-        noc0_read_sync(c.dram_noc0[0], ld.kda_b_addr, LING_L1_SCRATCH_ADDR,
-                       LING_FW_KDA_HEADS_CHIP * LING_FW_DIM * 2u);
-        ling_bf16_matvec_o2((const uint16_t *)LING_L1_SCRATCH_ADDR, (const uint16_t *)kKdaL1HNorm,
-                            (float *)kKdaL1B, LING_FW_KDA_HEADS_CHIP, LING_FW_DIM);
-        noc0_read_sync(c.dram_noc0[0], ld.kda_meta_addr, kKdaL1Meta,
-                       (LING_FW_KDA_HEADS_CHIP + LING_FW_KDA_PROJ_CHIP + LING_FW_KDA_HEAD_DIM) * 4u);
-        noc0_read_sync(c.dram_noc0[0], ld.kda_conv_w_addr, kKdaL1ConvW, 3u * LING_FW_KDA_PROJ_CHIP * 4u * 4u);
-        noc0_read_sync(c.dram_noc0[0], ld.kda_conv_st_addr, kKdaL1ConvSt, 3u * 3u * LING_FW_KDA_PROJ_CHIP * 2u);
-        FENCE();
-        // Broadcast projections + metadata + conv state to all cores
-        noc0_mcast_all(kKdaL1Q, kKdaL1Q, 0x34000u, false); // [0x044000..0x078000)
+    // 3. Load metadata & mcast projections.
+    //    On 120-core silicon (nc >= 64): only mcast [q,k,v,f,g,meta] (58 KiB vs 208 KiB) and let
+    //    each of the 16 head-lead cores read its own b_proj row + conv_w + conv_st in parallel!
+    if (nc >= 64u) {
+        if (rank == 0u) {
+            noc0_read_sync(c.dram_noc0[0], ld.kda_meta_addr, kKdaL1Meta,
+                           (LING_FW_KDA_HEADS_CHIP + LING_FW_KDA_PROJ_CHIP + LING_FW_KDA_HEAD_DIM) * 4u);
+            FENCE();
+            noc0_mcast_all(kKdaL1Q, kKdaL1Q, (kKdaL1Meta - kKdaL1Q) + 0x2400u, false);
+        }
+        sync_chip();
+    } else {
+        if (rank == 0u) {
+            noc0_read_sync(c.dram_noc0[0], ld.kda_b_addr, LING_L1_SCRATCH_ADDR,
+                           LING_FW_KDA_HEADS_CHIP * LING_FW_DIM * 2u);
+            ling_bf16_matvec_o2((const uint16_t *)LING_L1_SCRATCH_ADDR, (const uint16_t *)kKdaL1HNorm,
+                                (float *)kKdaL1B, LING_FW_KDA_HEADS_CHIP, LING_FW_DIM);
+            noc0_read_sync(c.dram_noc0[0], ld.kda_meta_addr, kKdaL1Meta,
+                           (LING_FW_KDA_HEADS_CHIP + LING_FW_KDA_PROJ_CHIP + LING_FW_KDA_HEAD_DIM) * 4u);
+            noc0_read_sync(c.dram_noc0[0], ld.kda_conv_w_addr, kKdaL1ConvW, 3u * LING_FW_KDA_PROJ_CHIP * 4u * 4u);
+            noc0_read_sync(c.dram_noc0[0], ld.kda_conv_st_addr, kKdaL1ConvSt, 3u * 3u * LING_FW_KDA_PROJ_CHIP * 2u);
+            FENCE();
+            noc0_mcast_all(kKdaL1Q, kKdaL1Q, 0x34000u, false); // [0x044000..0x078000)
+        }
+        sync_chip();
     }
-    sync_chip();
 
     // 4. Parallel per-head ShortConv1d + KDA FP32 recurrence + FusedRMSNormGated.
     //    On 120-core silicon (nc >= 64): 64-core k-sharded recurrence (4 x 16 KiB slices per head x 16 heads)!
@@ -257,10 +268,27 @@ static_assert(sizeof(KdaHeadPack) == 2064u, "KdaHeadPack must be 2064 B (16B ali
         constexpr uint32_t kKdaDeltaAddr = LING_L1_SCRATCH_ADDR + 0x13000u; // 512 B
         constexpr uint32_t kKdaOutPBase  = LING_L1_SCRATCH_ADDR + 0x14000u; // 4 * 512 B = 2 KiB
 
-        // Phase 4a: 16 head-lead cores run ShortConv1d + prep norms/alpha/beta and push KdaHeadPack to 3 helpers
+        // Phase 4a: 16 head-lead cores compute own b_proj row, read own conv_w/conv_st, run ShortConv1d,
+        //           prep norms/alpha/beta, and push KdaHeadPack to 3 helpers!
         if (rank < LING_FW_KDA_HEADS_CHIP) {
             const uint32_t h = rank;
             const uint32_t h_off = h * LING_FW_KDA_HEAD_DIM;
+            noc0_read_sync(c.dram_noc0[0], ld.kda_b_addr + h * (LING_FW_DIM * 2u), LING_L1_SCRATCH_ADDR,
+                           LING_FW_DIM * 2u);
+            float b_logit_h = 0.0f;
+            ling_bf16_matvec_o2((const uint16_t *)LING_L1_SCRATCH_ADDR, (const uint16_t *)kKdaL1HNorm,
+                                &b_logit_h, 1u, LING_FW_DIM);
+            for (uint32_t kind = 0u; kind < 3u; ++kind) {
+                const uint32_t cw_off = kind * LING_FW_KDA_PROJ_CHIP * 16u + h_off * 16u;
+                noc0_read_sync(c.dram_noc0[0], ld.kda_conv_w_addr + cw_off, kKdaL1ConvW + cw_off,
+                               LING_FW_KDA_HEAD_DIM * 16u);
+                const uint32_t kbase = kind * 3u * LING_FW_KDA_PROJ_CHIP * 2u;
+                for (uint32_t tap = 0u; tap < 3u; ++tap) {
+                    const uint32_t st_off = kbase + tap * LING_FW_KDA_PROJ_CHIP * 2u + h_off * 2u;
+                    noc0_read_sync(c.dram_noc0[0], ld.kda_conv_st_addr + st_off, kKdaL1ConvSt + st_off,
+                                   LING_FW_KDA_HEAD_DIM * 2u);
+                }
+            }
             float q_conv[LING_FW_KDA_HEAD_DIM], k_conv[LING_FW_KDA_HEAD_DIM], v_conv[LING_FW_KDA_HEAD_DIM];
             auto *cw_q = (const float *)(kKdaL1ConvW + 0u * LING_FW_KDA_PROJ_CHIP * 16u) + h_off * 4u;
             auto *cw_k = (const float *)(kKdaL1ConvW + 1u * LING_FW_KDA_PROJ_CHIP * 16u) + h_off * 4u;
@@ -284,7 +312,7 @@ static_assert(sizeof(KdaHeadPack) == 2064u, "KdaHeadPack must be 2064 B (16B ali
                 }
             }
             kda_prep_head_o2(q_conv, k_conv, v_conv, (const float *)kKdaL1F + h_off,
-                             b_logits[h], exp_A[h], dt_bias + h_off, (KdaHeadPack *)kKdaPackAddr);
+                             b_logit_h, exp_A[h], dt_bias + h_off, (KdaHeadPack *)kKdaPackAddr);
             FENCE();
             for (uint32_t g = 1u; g < 4u; ++g) {
                 noc0_write_sync(c.all_coords[h + 16u * g], kKdaPackAddr, kKdaPackAddr, sizeof(KdaHeadPack));

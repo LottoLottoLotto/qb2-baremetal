@@ -40,6 +40,7 @@ constexpr uint32_t kCsaL1IdxWp   = LING_L1_ACT_ADDR + 0x15000u; //  128 B [0x150
 constexpr uint32_t kCsaL1IdxRing = LING_L1_ACT_ADDR + 0x15100u; //  4 KiB [0x15100..0x16100)
 constexpr uint32_t kCsaL1SelToks = LING_L1_ACT_ADDR + 0x18000u; // 16 KiB [0x18000..0x1C000)
 constexpr uint32_t kCsaL1BlkScr  = LING_L1_ACT_ADDR + 0x1C000u; // 128 KiB [0x1C000..0x3C000)
+constexpr uint32_t kCsaL1Step3Out = LING_L1_ACT_ADDR + 0x3C000u; // 1,216 B [0x3C000..0x3C500)
 
 [[gnu::noinline, gnu::optimize("O2")]] static void csa_compute_rope_32_o2(
     uint32_t pos, const float *inv_freq32, float *cos32, float *sin32) {
@@ -108,6 +109,48 @@ constexpr uint32_t kCsaL1BlkScr  = LING_L1_ACT_ADDR + 0x1C000u; // 128 KiB [0x1C
     }
 }
 
+// Sliced paired-BF16 Q absorption: q_slice[d_rows] @ w_kc_slice[d_rows, 512] -> q_abs_part[512]
+[[gnu::noinline, gnu::optimize("O2")]] static void csa_absorb_q_slice_o2(
+    const float *__restrict__ q_slice, const uint16_t *__restrict__ w_kc_slice, uint32_t d_rows,
+    float *__restrict__ q_abs_part512) {
+    constexpr uint32_t kHi = 0xFFFF0000u;
+    for (uint32_t r = 0u; r < LING_FW_KV_LORA; ++r) q_abs_part512[r] = 0.0f;
+    for (uint32_t d = 0u; d < d_rows; ++d) {
+        const float qd = q_slice[d];
+        const auto *w32 = (const uint32_t *)(w_kc_slice + d * LING_FW_KV_LORA);
+        for (uint32_t i = 0u; i < (LING_FW_KV_LORA >> 1u); i += 2u) {
+            const uint32_t w0 = w32[i + 0u];
+            const uint32_t w1 = w32[i + 1u];
+            const uint32_t r = i << 1u;
+            q_abs_part512[r + 0u] += qd * ds_math::u2f(w0 << 16);
+            q_abs_part512[r + 1u] += qd * ds_math::u2f(w0 & kHi);
+            q_abs_part512[r + 2u] += qd * ds_math::u2f(w1 << 16);
+            q_abs_part512[r + 3u] += qd * ds_math::u2f(w1 & kHi);
+        }
+    }
+}
+
+// Sliced paired-BF16 V projection: ctx_slice[r_rows] @ w_vc_slice[r_rows, 128] -> out_part[128]
+[[gnu::noinline, gnu::optimize("O2")]] static void csa_project_v_slice_o2(
+    const float *__restrict__ ctx_slice, const uint16_t *__restrict__ w_vc_slice, uint32_t r_rows,
+    float *__restrict__ out_part128) {
+    constexpr uint32_t kHi = 0xFFFF0000u;
+    for (uint32_t d = 0u; d < LING_FW_QK_NOPE; ++d) out_part128[d] = 0.0f;
+    for (uint32_t r = 0u; r < r_rows; ++r) {
+        const float cr = ctx_slice[r];
+        const auto *w32 = (const uint32_t *)(w_vc_slice + r * LING_FW_QK_NOPE);
+        for (uint32_t i = 0u; i < (LING_FW_QK_NOPE >> 1u); i += 2u) {
+            const uint32_t w0 = w32[i + 0u];
+            const uint32_t w1 = w32[i + 1u];
+            const uint32_t d = i << 1u;
+            out_part128[d + 0u] += cr * ds_math::u2f(w0 << 16);
+            out_part128[d + 1u] += cr * ds_math::u2f(w0 & kHi);
+            out_part128[d + 2u] += cr * ds_math::u2f(w1 << 16);
+            out_part128[d + 3u] += cr * ds_math::u2f(w1 & kHi);
+        }
+    }
+}
+
 [[gnu::noinline, gnu::optimize("O2")]] static float csa_idx_score_blk_o2(
     const float *q_idx_32x128, const float *w_idx32, const uint16_t *k_blk_128) {
     float kf[128];
@@ -130,33 +173,59 @@ struct alignas(16) CsaPartial {
 };
 static_assert(sizeof(CsaPartial) == 2064u, "CsaPartial must be 2064 B (16B aligned)");
 
-// Hot -O2 inner online-softmax loop over `sub` KV rows in L1 scratch.
+// Hot -O2 paired-BF16 inner online-softmax loop over `sub` KV rows in L1 scratch (16B aligned).
 [[gnu::noinline, gnu::optimize("O2")]] static void csa_online_softmax_batch_o2(
     const float *__restrict__ q_abs, const float *__restrict__ q_rot, const uint16_t *__restrict__ kv_batch,
     uint32_t sub, float &m_max, float &l_sum, float *__restrict__ ctx) {
     constexpr float kAttnScale = 0.07216878364870323f; // 1 / sqrt(192)
+    constexpr uint32_t kHi = 0xFFFF0000u;
     for (uint32_t j = 0u; j < sub; ++j) {
-        const uint16_t *kv_j = kv_batch + j * LING_FW_CSA_KV_DIM;
-        float dot = 0.0f;
-        for (uint32_t r = 0u; r < LING_FW_KV_LORA; ++r) {
-            dot += q_abs[r] * ds_math::bf16_to_f32(kv_j[r]);
+        const auto *kv32 = (const uint32_t *)(kv_batch + j * LING_FW_CSA_KV_DIM);
+        float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
+        for (uint32_t i = 0u; i < (LING_FW_KV_LORA >> 1u); i += 4u) {
+            const uint32_t w0 = kv32[i + 0u], w1 = kv32[i + 1u];
+            const uint32_t w2 = kv32[i + 2u], w3 = kv32[i + 3u];
+            const uint32_t r = i << 1u;
+            d0 += q_abs[r + 0u] * ds_math::u2f(w0 << 16) + q_abs[r + 1u] * ds_math::u2f(w0 & kHi);
+            d1 += q_abs[r + 2u] * ds_math::u2f(w1 << 16) + q_abs[r + 3u] * ds_math::u2f(w1 & kHi);
+            d2 += q_abs[r + 4u] * ds_math::u2f(w2 << 16) + q_abs[r + 5u] * ds_math::u2f(w2 & kHi);
+            d3 += q_abs[r + 6u] * ds_math::u2f(w3 << 16) + q_abs[r + 7u] * ds_math::u2f(w3 & kHi);
         }
-        for (uint32_t r = 0u; r < LING_FW_QK_ROPE; ++r) {
-            dot += q_rot[r] * ds_math::bf16_to_f32(kv_j[LING_FW_KV_LORA + r]);
+        const uint32_t *kr32 = kv32 + (LING_FW_KV_LORA >> 1u);
+        for (uint32_t i = 0u; i < (LING_FW_QK_ROPE >> 1u); i += 4u) {
+            const uint32_t w0 = kr32[i + 0u], w1 = kr32[i + 1u];
+            const uint32_t w2 = kr32[i + 2u], w3 = kr32[i + 3u];
+            const uint32_t r = i << 1u;
+            d0 += q_rot[r + 0u] * ds_math::u2f(w0 << 16) + q_rot[r + 1u] * ds_math::u2f(w0 & kHi);
+            d1 += q_rot[r + 2u] * ds_math::u2f(w1 << 16) + q_rot[r + 3u] * ds_math::u2f(w1 & kHi);
+            d2 += q_rot[r + 4u] * ds_math::u2f(w2 << 16) + q_rot[r + 5u] * ds_math::u2f(w2 & kHi);
+            d3 += q_rot[r + 6u] * ds_math::u2f(w3 << 16) + q_rot[r + 7u] * ds_math::u2f(w3 & kHi);
         }
-        const float logit = dot * kAttnScale;
+        const float logit = ((d0 + d1) + (d2 + d3)) * kAttnScale;
         if (logit > m_max) {
             const float corr = (l_sum > 0.0f) ? ds_math::fast_exp(m_max - logit) : 0.0f;
             m_max = logit;
             l_sum = l_sum * corr + 1.0f;
-            for (uint32_t r = 0u; r < LING_FW_KV_LORA; ++r) {
-                ctx[r] = ctx[r] * corr + ds_math::bf16_to_f32(kv_j[r]);
+            for (uint32_t i = 0u; i < (LING_FW_KV_LORA >> 1u); i += 2u) {
+                const uint32_t w0 = kv32[i + 0u];
+                const uint32_t w1 = kv32[i + 1u];
+                const uint32_t r = i << 1u;
+                ctx[r + 0u] = ctx[r + 0u] * corr + ds_math::u2f(w0 << 16);
+                ctx[r + 1u] = ctx[r + 1u] * corr + ds_math::u2f(w0 & kHi);
+                ctx[r + 2u] = ctx[r + 2u] * corr + ds_math::u2f(w1 << 16);
+                ctx[r + 3u] = ctx[r + 3u] * corr + ds_math::u2f(w1 & kHi);
             }
         } else {
             const float p = ds_math::fast_exp(logit - m_max);
             l_sum += p;
-            for (uint32_t r = 0u; r < LING_FW_KV_LORA; ++r) {
-                ctx[r] += p * ds_math::bf16_to_f32(kv_j[r]);
+            for (uint32_t i = 0u; i < (LING_FW_KV_LORA >> 1u); i += 2u) {
+                const uint32_t w0 = kv32[i + 0u];
+                const uint32_t w1 = kv32[i + 1u];
+                const uint32_t r = i << 1u;
+                ctx[r + 0u] += p * ds_math::u2f(w0 << 16);
+                ctx[r + 1u] += p * ds_math::u2f(w0 & kHi);
+                ctx[r + 2u] += p * ds_math::u2f(w1 << 16);
+                ctx[r + 3u] += p * ds_math::u2f(w1 & kHi);
             }
         }
     }
@@ -205,10 +274,43 @@ static_assert(sizeof(CsaPartial) == 2064u, "CsaPartial must be 2064 B (16B align
     ling_mvmul_generic(ld.csa_qa_addr, LING_FW_Q_LORA, LING_FW_DIM, kCsaL1HNorm, kCsaL1QLoraF, false, false, 0u);
     ling_mvmul_generic(ld.csa_kva_addr, LING_FW_CSA_KV_DIM, LING_FW_DIM, kCsaL1HNorm, kCsaL1KvF, false, false, 0u);
 
-    // 3. Lead Core 0: q_a_layernorm, kv_a_layernorm, RoPE(pos), write KV cache, update 4:1 CSA indexer cache, head gates
+    // 3. Multi-core BF16 projections: g_proj[16], wk[128], wk_gate[128], weights_proj[32] across all nc cores!
     const uint32_t total_toks = pos + 1u;
     const bool no_indexer = (ld.flags & LING_LAYER_FLAG_NO_INDEXER) != 0u;
     const bool run_sparse_idx = (!no_indexer) && (total_toks >= (LING_FW_IDX_BUDGET + 1u) * LING_FW_IDX_RATIO);
+    {
+        const uint32_t n_s3 = no_indexer ? LING_FW_CSA_HEADS_CHIP : (run_sparse_idx ? 304u : 272u);
+        const uint32_t s3_chunk = (n_s3 + nc - 1u) / nc;
+        const uint32_t r_beg = (rank * s3_chunk < n_s3) ? (rank * s3_chunk) : n_s3;
+        const uint32_t r_end = (r_beg + s3_chunk < n_s3) ? (r_beg + s3_chunk) : n_s3;
+        auto *s3_out = (float *)kCsaL1Step3Out;
+        for (uint32_t r = r_beg; r < r_end; ++r) {
+            uint32_t dram_base = ld.csa_gproj_addr;
+            uint32_t sub_r = r;
+            if (r >= 272u) {
+                dram_base = ld.csa_idx_wp_addr;
+                sub_r = r - 272u;
+            } else if (r >= 144u) {
+                dram_base = ld.csa_idx_wkg_addr;
+                sub_r = r - 144u;
+            } else if (r >= 16u) {
+                dram_base = ld.csa_idx_wk_addr;
+                sub_r = r - 16u;
+            }
+            noc0_read_sync(c.dram_noc0[0], dram_base + sub_r * (LING_FW_DIM * 2u), LING_L1_SCRATCH_ADDR,
+                           LING_FW_DIM * 2u);
+            ling_bf16_matvec_o2((const uint16_t *)LING_L1_SCRATCH_ADDR, (const uint16_t *)kCsaL1HNorm,
+                                s3_out + r, 1u, LING_FW_DIM);
+        }
+        if (rank > 0u && r_beg < r_end) {
+            FENCE();
+            noc0_write_sync(c.lead_coord, kCsaL1Step3Out + r_beg * 4u, kCsaL1Step3Out + r_beg * 4u,
+                            (r_end - r_beg) * 4u);
+        }
+    }
+    sync_chip();
+
+    // Lead Core 0: q_a_layernorm, kv_a_layernorm, RoPE(pos), write KV cache, update 4:1 CSA indexer cache, head gates
     if (rank == 0u) {
         const auto *qa_nw = (const float *)kCsaL1Meta;
         const auto *kva_nw = qa_nw + LING_FW_Q_LORA;
@@ -235,89 +337,69 @@ static_assert(sizeof(CsaPartial) == 2064u, "CsaPartial must be 2064 B (16B align
         noc0_write_sync(c.dram_noc0[pos & 7u], ld.csa_kv_cache_addr + (pos >> 3) * (LING_FW_CSA_KV_DIM * 2u),
                         kCsaL1KvB, LING_FW_CSA_KV_DIM * 2u);
 
-        // Head-wise sigmoid gate: g_proj [16, 4096] BF16
-        noc0_read_sync(c.dram_noc0[0], ld.csa_gproj_addr, LING_L1_SCRATCH_ADDR,
-                       LING_FW_CSA_HEADS_CHIP * LING_FW_DIM * 2u);
-        ling_bf16_matvec_o2((const uint16_t *)LING_L1_SCRATCH_ADDR, (const uint16_t *)kCsaL1HNorm,
-                            (float *)kCsaL1Gates, LING_FW_CSA_HEADS_CHIP, LING_FW_DIM);
+        // Head-wise sigmoid gate from parallel Step 3 output [0..15]
+        const auto *s3_out = (const float *)kCsaL1Step3Out;
         auto *gp = (float *)kCsaL1Gates;
-        for (uint32_t h = 0u; h < LING_FW_CSA_HEADS_CHIP; ++h) gp[h] = ds_math::fast_sigmoid(gp[h]);
+        for (uint32_t h = 0u; h < LING_FW_CSA_HEADS_CHIP; ++h) gp[h] = ds_math::fast_sigmoid(s3_out[h]);
 
         // 4:1 Gated-Pooling Indexer feature cache (skipped when NO_INDEXER is set, e.g. DSpark MLA layers)
         if (!no_indexer) {
-        const uint32_t slot = pos & 3u;
-        if (slot > 0u) {
-            noc0_read_sync(c.dram_noc0[0], ld.csa_idx_ring_addr, kCsaL1IdxRing, 2304u);
-        }
-        auto *ring_k = (uint16_t *)kCsaL1IdxRing;
-        auto *ring_g = ring_k + 4u * LING_FW_IDX_DIM;
-        auto *ring_cs = (float *)(ring_g + 4u * LING_FW_IDX_DIM);
-        if (slot == 0u) {
-            memcpy((void *)ring_cs, (const void *)cos32, 256u);
-        }
-        // Compute wk(h_norm) & wk_gate(h_norm) in chunks of 16 rows (16 * 4096 * 2 = 128 KiB <= 220 KiB scratch)
-        float raw_k_f[LING_FW_IDX_DIM];
-        float raw_g_f[LING_FW_IDX_DIM];
-        for (uint32_t r0 = 0u; r0 < LING_FW_IDX_DIM; r0 += 16u) {
-            noc0_read_sync(c.dram_noc0[0], ld.csa_idx_wk_addr + r0 * LING_FW_DIM * 2u, LING_L1_SCRATCH_ADDR,
-                           16u * LING_FW_DIM * 2u);
-            ling_bf16_matvec_o2((const uint16_t *)LING_L1_SCRATCH_ADDR, (const uint16_t *)kCsaL1HNorm,
-                                raw_k_f + r0, 16u, LING_FW_DIM);
-            noc0_read_sync(c.dram_noc0[0], ld.csa_idx_wkg_addr + r0 * LING_FW_DIM * 2u, LING_L1_SCRATCH_ADDR,
-                           16u * LING_FW_DIM * 2u);
-            ling_bf16_matvec_o2((const uint16_t *)LING_L1_SCRATCH_ADDR, (const uint16_t *)kCsaL1HNorm,
-                                raw_g_f + r0, 16u, LING_FW_DIM);
-        }
-        for (uint32_t d = 0u; d < LING_FW_IDX_DIM; ++d) {
-            ring_k[slot * LING_FW_IDX_DIM + d] = ds_math::f32_to_bf16(raw_k_f[d]);
-            ring_g[slot * LING_FW_IDX_DIM + d] = ds_math::f32_to_bf16(raw_g_f[d]);
-        }
-        FENCE();
-        noc0_write_sync(c.dram_noc0[0], ld.csa_idx_ring_addr, kCsaL1IdxRing, 2304u);
-
-        // If this token completes a 4-token block, pool -> LayerNorm -> leading-64 RoPE -> write idx_blk_keys[blk]!
-        if (slot == 3u) {
-            float pooled[LING_FW_IDX_DIM];
+            const uint32_t slot = pos & 3u;
+            if (slot > 0u) {
+                noc0_read_sync(c.dram_noc0[0], ld.csa_idx_ring_addr, kCsaL1IdxRing, 2304u);
+            }
+            auto *ring_k = (uint16_t *)kCsaL1IdxRing;
+            auto *ring_g = ring_k + 4u * LING_FW_IDX_DIM;
+            auto *ring_cs = (float *)(ring_g + 4u * LING_FW_IDX_DIM);
+            if (slot == 0u) {
+                memcpy((void *)ring_cs, (const void *)cos32, 256u);
+            }
+            const float *raw_k_f = s3_out + 16u;
+            const float *raw_g_f = s3_out + 144u;
             for (uint32_t d = 0u; d < LING_FW_IDX_DIM; ++d) {
-                float lg[4];
-                float mx = -1.0e30f;
-                for (uint32_t r = 0u; r < 4u; ++r) {
-                    lg[r] = ds_math::bf16_to_f32(ring_g[r * LING_FW_IDX_DIM + d]) + ape[r * LING_FW_IDX_DIM + d];
-                    if (lg[r] > mx) mx = lg[r];
-                }
-                float ex[4];
-                float s_ex = 0.0f;
-                for (uint32_t r = 0u; r < 4u; ++r) {
-                    ex[r] = ds_math::fast_exp(lg[r] - mx);
-                    s_ex += ex[r];
-                }
-                const float inv_s = ds_math::fast_rcp(s_ex);
-                float p_acc = 0.0f;
-                for (uint32_t r = 0u; r < 4u; ++r) {
-                    p_acc += ds_math::bf16_to_f32(ring_k[r * LING_FW_IDX_DIM + d]) * (ex[r] * inv_s);
-                }
-                pooled[d] = ds_math::bf16_to_f32(ds_math::f32_to_bf16(p_acc));
+                ring_k[slot * LING_FW_IDX_DIM + d] = ds_math::f32_to_bf16(raw_k_f[d]);
+                ring_g[slot * LING_FW_IDX_DIM + d] = ds_math::f32_to_bf16(raw_g_f[d]);
             }
-            csa_layernorm_128_o2(pooled, kn_w, kn_b, 1.0e-6f);
-            csa_apply_interleave_rope64_o2(pooled, ring_cs, ring_cs + 32u);
-            auto *blk_bf = (uint16_t *)LING_L1_SCRATCH_ADDR;
-            for (uint32_t d = 0u; d < LING_FW_IDX_DIM; ++d) blk_bf[d] = ds_math::f32_to_bf16(pooled[d]);
             FENCE();
-            const uint32_t blk = pos >> 2;
-            noc0_write_sync(c.dram_noc0[blk & 7u], ld.csa_idx_blk_addr + (blk >> 3) * (LING_FW_IDX_DIM * 2u),
-                            LING_L1_SCRATCH_ADDR, LING_FW_IDX_DIM * 2u);
-        }
+            noc0_write_sync(c.dram_noc0[0], ld.csa_idx_ring_addr, kCsaL1IdxRing, 2304u);
 
-        if (run_sparse_idx) {
-            // weights_proj [32, 4096] BF16 -> 2 chunks of 16 rows
-            auto *wp = (float *)kCsaL1IdxWp;
-            for (uint32_t r0 = 0u; r0 < LING_FW_IDX_HEADS; r0 += 16u) {
-                noc0_read_sync(c.dram_noc0[0], ld.csa_idx_wp_addr + r0 * LING_FW_DIM * 2u, LING_L1_SCRATCH_ADDR,
-                               16u * LING_FW_DIM * 2u);
-                ling_bf16_matvec_o2((const uint16_t *)LING_L1_SCRATCH_ADDR, (const uint16_t *)kCsaL1HNorm,
-                                    wp + r0, 16u, LING_FW_DIM);
+            // If this token completes a 4-token block, pool -> LayerNorm -> leading-64 RoPE -> write idx_blk_keys[blk]!
+            if (slot == 3u) {
+                float pooled[LING_FW_IDX_DIM];
+                for (uint32_t d = 0u; d < LING_FW_IDX_DIM; ++d) {
+                    float lg[4];
+                    float mx = -1.0e30f;
+                    for (uint32_t r = 0u; r < 4u; ++r) {
+                        lg[r] = ds_math::bf16_to_f32(ring_g[r * LING_FW_IDX_DIM + d]) + ape[r * LING_FW_IDX_DIM + d];
+                        if (lg[r] > mx) mx = lg[r];
+                    }
+                    float ex[4];
+                    float s_ex = 0.0f;
+                    for (uint32_t r = 0u; r < 4u; ++r) {
+                        ex[r] = ds_math::fast_exp(lg[r] - mx);
+                        s_ex += ex[r];
+                    }
+                    const float inv_s = ds_math::fast_rcp(s_ex);
+                    float p_acc = 0.0f;
+                    for (uint32_t r = 0u; r < 4u; ++r) {
+                        p_acc += ds_math::bf16_to_f32(ring_k[r * LING_FW_IDX_DIM + d]) * (ex[r] * inv_s);
+                    }
+                    pooled[d] = ds_math::bf16_to_f32(ds_math::f32_to_bf16(p_acc));
+                }
+                csa_layernorm_128_o2(pooled, kn_w, kn_b, 1.0e-6f);
+                csa_apply_interleave_rope64_o2(pooled, ring_cs, ring_cs + 32u);
+                auto *blk_bf = (uint16_t *)LING_L1_SCRATCH_ADDR;
+                for (uint32_t d = 0u; d < LING_FW_IDX_DIM; ++d) blk_bf[d] = ds_math::f32_to_bf16(pooled[d]);
+                FENCE();
+                const uint32_t blk = pos >> 2;
+                noc0_write_sync(c.dram_noc0[blk & 7u], ld.csa_idx_blk_addr + (blk >> 3) * (LING_FW_IDX_DIM * 2u),
+                                LING_L1_SCRATCH_ADDR, LING_FW_IDX_DIM * 2u);
             }
-        }
+
+            if (run_sparse_idx) {
+                auto *wp = (float *)kCsaL1IdxWp;
+                for (uint32_t h = 0u; h < LING_FW_IDX_HEADS; ++h) wp[h] = s3_out[272u + h];
+            }
         } // !no_indexer
         FENCE();
         noc0_mcast_all(kCsaL1QLoraB, kCsaL1QLoraB, LING_FW_Q_LORA * 2u, false);
@@ -437,18 +519,37 @@ static_assert(sizeof(CsaPartial) == 2064u, "CsaPartial must be 2064 B (16B align
 
     const bool use_sharded = (nc >= 112u && n_sel >= 112u);
     if (use_sharded) {
-        // Phase 6a: 16 head-lead cores absorb q_pass @ w_kc[h] + RoPE(q_rot) and send [q_abs|q_rot] to 6 helpers
+        // Phase 6a: 64 cores (16 heads x 4 slices of 32 KiB w_kc) absorb q_pass @ w_kc[h],
+        // then 16 head-lead cores sum 4 partials + RoPE(q_rot) and push [q_abs|q_rot] to 6 helpers.
+        if (rank < 64u) {
+            const uint32_t h = rank & 15u;
+            const uint32_t g = rank >> 4u;
+            const auto *qh_in = (const float *)kCsaL1QStates + h * LING_FW_QK_HEAD_DIM;
+            const uint32_t h_ch = h & 7u;
+            const uint32_t h_off = (h >> 3) * 131072u + g * 32768u;
+            noc0_read_sync(c.dram_noc0[h_ch], ld.csa_wkc_addr + h_off, LING_L1_SCRATCH_ADDR, 32768u);
+            auto *qp = (float *)(kCsaPartBase + g * 2048u);
+            csa_absorb_q_slice_o2(qh_in + g * 32u, (const uint16_t *)LING_L1_SCRATCH_ADDR, 32u, qp);
+            FENCE();
+            if (g > 0u) {
+                noc0_write_sync(c.all_coords[h], kCsaPartBase + g * 2048u, kCsaPartBase + g * 2048u, 2048u);
+            }
+        }
+        sync_chip();
         if (rank < LING_FW_CSA_HEADS_CHIP) {
             const uint32_t h = rank;
             const auto *qh_in = (const float *)kCsaL1QStates + h * LING_FW_QK_HEAD_DIM;
             auto *q_abs = (float *)kCsaQPackAddr;
             float *q_rot = q_abs + LING_FW_KV_LORA;
+            const auto *p0 = (const float *)(kCsaPartBase + 0u * 2048u);
+            const auto *p1 = (const float *)(kCsaPartBase + 1u * 2048u);
+            const auto *p2 = (const float *)(kCsaPartBase + 2u * 2048u);
+            const auto *p3 = (const float *)(kCsaPartBase + 3u * 2048u);
+            for (uint32_t r = 0u; r < LING_FW_KV_LORA; ++r) {
+                q_abs[r] = (p0[r] + p1[r]) + (p2[r] + p3[r]);
+            }
             for (uint32_t d = 0u; d < LING_FW_QK_ROPE; ++d) q_rot[d] = qh_in[LING_FW_QK_NOPE + d];
             csa_apply_interleave_rope64_o2(q_rot, cos32, sin32);
-            const uint32_t h_ch = h & 7u;
-            const uint32_t h_off = (h >> 3) * 131072u;
-            noc0_read_sync(c.dram_noc0[h_ch], ld.csa_wkc_addr + h_off, LING_L1_SCRATCH_ADDR, 131072u);
-            csa_absorb_q_o2(qh_in, (const uint16_t *)LING_L1_SCRATCH_ADDR, q_abs);
             FENCE();
             for (uint32_t g = 1u; g < 7u; ++g) {
                 noc0_write_sync(c.all_coords[h + 16u * g], kCsaQPackAddr, kCsaQPackAddr,
@@ -496,16 +597,44 @@ static_assert(sizeof(CsaPartial) == 2064u, "CsaPartial must be 2064 B (16B align
         }
         sync_chip();
 
-        // Phase 6c: 16 head-lead cores merge 7 partials -> load w_vc[h] -> project + gate -> send to Core 0
+        // Phase 6c: 16 head-lead cores merge 7 partials -> distribute ctx_merged to 3 helpers ->
+        // 64 cores (16 x 4 slices of 32 KiB w_vc) project V -> 16 head-lead cores sum + gate -> Core 0!
         if (rank < LING_FW_CSA_HEADS_CHIP) {
             const uint32_t h = rank;
             auto *ctx_merged = (float *)kCsaQPackAddr;
             csa_merge_partials_o2((const CsaPartial *)kCsaPartBase, 7u, ctx_merged);
+            FENCE();
+            for (uint32_t g = 1u; g < 4u; ++g) {
+                noc0_write_sync(c.all_coords[h + 16u * g], kCsaQPackAddr, kCsaQPackAddr, LING_FW_KV_LORA * 4u);
+            }
+        }
+        sync_chip();
+        if (rank < 64u) {
+            const uint32_t h = rank & 15u;
+            const uint32_t g = rank >> 4u;
             const uint32_t h_ch = h & 7u;
-            const uint32_t h_off = (h >> 3) * 131072u;
-            noc0_read_sync(c.dram_noc0[h_ch], ld.csa_wvc_addr + h_off, LING_L1_SCRATCH_ADDR, 131072u);
+            const uint32_t h_off = (h >> 3) * 131072u + g * 32768u;
+            noc0_read_sync(c.dram_noc0[h_ch], ld.csa_wvc_addr + h_off, LING_L1_SCRATCH_ADDR, 32768u);
+            auto *vp = (float *)(kCsaPartBase + g * 512u);
+            csa_project_v_slice_o2((const float *)kCsaQPackAddr + g * 128u, (const uint16_t *)LING_L1_SCRATCH_ADDR,
+                                   128u, vp);
+            FENCE();
+            if (g > 0u) {
+                noc0_write_sync(c.all_coords[h], kCsaPartBase + g * 512u, kCsaPartBase + g * 512u, 512u);
+            }
+        }
+        sync_chip();
+        if (rank < LING_FW_CSA_HEADS_CHIP) {
+            const uint32_t h = rank;
+            const auto *p0 = (const float *)(kCsaPartBase + 0u * 512u);
+            const auto *p1 = (const float *)(kCsaPartBase + 1u * 512u);
+            const auto *p2 = (const float *)(kCsaPartBase + 2u * 512u);
+            const auto *p3 = (const float *)(kCsaPartBase + 3u * 512u);
+            const float gv = gates[h];
             auto *out_h = (uint16_t *)(kCsaL1OutBf + h * LING_FW_QK_NOPE * 2u);
-            csa_project_v_gated_o2(ctx_merged, (const uint16_t *)LING_L1_SCRATCH_ADDR, gates[h], out_h);
+            for (uint32_t d = 0u; d < LING_FW_QK_NOPE; ++d) {
+                out_h[d] = ds_math::f32_to_bf16(((p0[d] + p1[d]) + (p2[d] + p3[d])) * gv);
+            }
             FENCE();
             if (rank > 0u) {
                 noc0_write_sync(c.lead_coord, kCsaL1OutBf + h * LING_FW_QK_NOPE * 2u,

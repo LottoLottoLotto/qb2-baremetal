@@ -167,6 +167,7 @@ void LingEngine::run_op_all(uint32_t op, uint32_t layer_idx, uint32_t pos) {
 
     const auto t0 = std::chrono::steady_clock::now();
     const int64_t timeout_ms = is_silicon_ ? 60000 : 180000;
+    uint32_t spins = 0u;
     for (;;) {
         bool all = true;
         for (size_t r = 0u; r < num_chips_; ++r) {
@@ -178,14 +179,20 @@ void LingEngine::run_op_all(uint32_t op, uint32_t layer_idx, uint32_t pos) {
         if (all) return;
         if (!is_silicon_) {
             sess_.sim_clock(16384u);
+        } else if (++spins < 2000u) {
+#if defined(__x86_64__)
+            __builtin_ia32_pause();
+#endif
         } else {
-            usleep(20);
+            usleep(10);
         }
-        const auto ms =
-            std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
-        if (ms > timeout_ms) {
-            throw std::runtime_error("LingEngine timeout waiting for op " + std::to_string(op) + " layer " +
-                                     std::to_string(layer_idx));
+        if (!is_silicon_ || (spins & 63u) == 0u) {
+            const auto ms =
+                std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+            if (ms > timeout_ms) {
+                throw std::runtime_error("LingEngine timeout waiting for op " + std::to_string(op) + " layer " +
+                                         std::to_string(layer_idx));
+            }
         }
     }
 }
@@ -695,14 +702,24 @@ bool LingEngine::init(const ling_engine_config_t &cfg, std::string *err) {
         // 7. Initialize Zero-Swap Hybrid GDDR6 + DDR5 Expert Store for Backbone MoE layers
         if (num_moe_layers_ > 0u) {
             const uint32_t stride = LingExpertStore::expert_slot_ch_stride(false);
-            const uint32_t lru_slots = (cfg.lru_expert_slots == 0u) ? 64u : cfg.lru_expert_slots;
+            const uint32_t total_exp = num_moe_layers_ * LING_NUM_EXPERTS;
+            const uint32_t max_ch_addr = is_silicon_ ? 0xF0000000u : 0x08000000u;
+            const uint32_t avail_ch = (max_ch_addr > dram_cur) ? (max_ch_addr - dram_cur) : 0u;
+            const uint32_t max_slots = std::min(avail_ch / stride, total_exp);
+
             uint32_t pinned_slots = cfg.pinned_expert_slots;
-            if (pinned_slots == 0u) {
-                // Auto-fit into 3.75 GiB/ch usable GDDR6 (30.0 GiB/chip across 8 ch, keeping 1 GiB safety margin)
-                const uint32_t max_ch_addr = is_silicon_ ? 0xF0000000u : 0x08000000u;
-                const uint32_t avail_ch = (max_ch_addr > dram_cur) ? (max_ch_addr - dram_cur) : 0u;
-                const uint32_t max_slots = avail_ch / stride;
-                pinned_slots = (max_slots > lru_slots) ? std::min(max_slots - lru_slots, num_moe_layers_ * LING_NUM_EXPERTS) : 0u;
+            uint32_t lru_slots = cfg.lru_expert_slots;
+            bool prewarm_lru = false;
+            if (pinned_slots == 0u && lru_slots == 0u) {
+                // Auto-fit: 50% static-pinned + 50% pre-warmed adaptive GDDR6 LRU across all 68 MoE layers!
+                pinned_slots = max_slots / 2u;
+                lru_slots = max_slots - pinned_slots;
+                prewarm_lru = (lru_slots > 0u);
+            } else {
+                if (lru_slots == 0u) lru_slots = 64u;
+                if (pinned_slots == 0u) {
+                    pinned_slots = (max_slots > lru_slots) ? (max_slots - lru_slots) : 0u;
+                }
             }
             LingExpertStoreConfig ec{};
             ec.experts_bin_path = pdir + "/experts_kbfp4.bin";
@@ -712,6 +729,7 @@ bool LingEngine::init(const ling_engine_config_t &cfg, std::string *err) {
             ec.dram_pool_base = dram_cur;
             ec.pinned_slots = pinned_slots;
             ec.lru_slots = lru_slots;
+            ec.prewarm_lru = prewarm_lru;
             if (!expert_store_.init(sess_, ec, moe_exp_tbl_addrs, err)) return false;
         }
 
@@ -948,14 +966,11 @@ void LingEngine::restore_kda_rollback_state() {
     }
 }
 
-void LingEngine::run_dspark_draft_block(int32_t seed_token, uint32_t pos, float conf_thresh,
-                                        std::vector<int32_t> &drafts_out) {
-    drafts_out.clear();
+void LingEngine::advance_dspark_state(int32_t committed_next_tok, uint32_t pos, std::vector<uint16_t> *out_ds_x) {
     if (!has_dspark_ || !taps_valid_) return;
     constexpr uint32_t D = LING_FW_DIM;
-    constexpr uint32_t MR = LING_DSPARK_MARKOV_RANK; // 256
 
-    // 1. Fuse target tap hidden states [55, 63, 71] via target_proj [4096, 12288] + target_norm + seed embedding
+    // 1. Fuse target tap hidden states [55, 63, 71] via target_proj [4096, 12288] + target_norm + token embedding
     std::vector<float> cat(3u * D);
     for (int t = 0; t < 3; ++t) std::memcpy(cat.data() + size_t(t) * D, tap_hidden_[t].data(), D * 4u);
     std::vector<float> fused(D, 0.0f);
@@ -968,7 +983,7 @@ void LingEngine::run_dspark_draft_block(int32_t seed_token, uint32_t pos, float 
     double sq = 0.0;
     for (float v : fused) sq += double(v) * double(v);
     const float inv = float(1.0 / std::sqrt(sq / double(D) + 1e-6));
-    pread_exact(embed_fd_, uint64_t(seed_token) * D * 2u, embed_row_buf_.data(), D * 2u);
+    pread_exact(embed_fd_, uint64_t(committed_next_tok) * D * 2u, embed_row_buf_.data(), D * 2u);
     std::vector<uint16_t> ds_x(D);
     for (uint32_t i = 0u; i < D; ++i) {
         ds_x[i] = f2bf(fused[i] * inv * dspark_target_norm_[i] + bf2f(embed_row_buf_[i]));
@@ -983,8 +998,23 @@ void LingEngine::run_dspark_draft_block(int32_t seed_token, uint32_t pos, float 
     }
     dspark_pos_ = pos + 1u;
 
-    // 3. Read DSpark final hidden state + apply dspark.final_layernorm -> Markov + confidence head!
-    sess_.read_dram(0u, 0u, x_dram_addr_, ds_x.data(), D * 2u);
+    if (out_ds_x) {
+        out_ds_x->resize(D);
+        sess_.read_dram(0u, 0u, x_dram_addr_, out_ds_x->data(), D * 2u);
+    }
+}
+
+void LingEngine::run_dspark_draft_block(int32_t seed_token, uint32_t pos, float conf_thresh,
+                                        std::vector<int32_t> &drafts_out) {
+    drafts_out.clear();
+    if (!has_dspark_ || !taps_valid_) return;
+    constexpr uint32_t D = LING_FW_DIM;
+    constexpr uint32_t MR = LING_DSPARK_MARKOV_RANK; // 256
+
+    std::vector<uint16_t> ds_x;
+    advance_dspark_state(seed_token, pos, &ds_x);
+
+    // 3. Apply dspark.final_layernorm -> Markov + confidence head!
     std::vector<float> h(D);
     double hsq = 0.0;
     for (uint32_t i = 0u; i < D; ++i) { h[i] = bf2f(ds_x[i]); hsq += double(h[i]) * double(h[i]); }
@@ -1031,19 +1061,22 @@ bool LingEngine::spec_step(int32_t last_token_id, uint32_t pos, float conf_thres
     out_tokens[0] = tok0;
     size_t accepted = 1u;
 
-    // 2. If DSpark is enabled and room remains, draft up to 5 tokens and verify with exact KDA/CSA rollback!
+    // 2. If DSpark is enabled and room remains, draft up to 5 tokens and verify with exact target + DSpark state continuity!
     if (has_dspark_ && max_out_tokens > 1u) {
         std::vector<int32_t> drafts;
         run_dspark_draft_block(tok0, pos, conf_thresh, drafts);
         const size_t n_try = std::min(drafts.size(), max_out_tokens - 1u);
         int32_t cur_in = tok0;
         for (size_t i = 0u; i < n_try; ++i) {
-            const int32_t tgt_next = forward_token_internal(cur_in, pos + 1u + uint32_t(i), nullptr, 0u, true);
+            const uint32_t p_cur = pos + 1u + uint32_t(i);
+            const int32_t tgt_next = forward_token_internal(cur_in, p_cur, nullptr, 0u, true);
+            // Keep DSpark's 3-layer MLA KV cache 100% contiguous at every committed position p_cur!
+            advance_dspark_state(tgt_next, p_cur, nullptr);
             if (tgt_next == drafts[i]) {
                 out_tokens[accepted++] = tgt_next;
                 cur_in = tgt_next;
             } else {
-                // State after cur_in at pos+1+i IS already the exact state for bonus token tgt_next!
+                // State after cur_in at p_cur IS already the exact state for bonus token tgt_next!
                 out_tokens[accepted++] = tgt_next;
                 break;
             }
@@ -1100,6 +1133,23 @@ int LingEngine::kv_save_slot(int slot_id, const int32_t *tokens, int n_tokens) {
         sl.csa_rings[ci].resize(2304u);
         sess_.read_dram(0u, 0u, ld.csa_idx_ring_addr, sl.csa_rings[ci].data(), 2304u);
     }
+
+    // Save DSpark KV cache when enabled
+    sl.dspark_pos = has_dspark_ ? dspark_pos_ : 0u;
+    if (has_dspark_) {
+        for (uint32_t ch = 0u; ch < 8u; ++ch) sl.dspark_kv_ch[ch].resize(dspark_num_layers_);
+        for (uint32_t dl = 0u; dl < dspark_num_layers_; ++dl) {
+            const auto &ld = layer_descs_[dspark_desc_base_ + dl];
+            for (uint32_t ch = 0u; ch < 8u; ++ch) {
+                const uint32_t cnt_kv = (sl.dspark_pos > ch) ? ((sl.dspark_pos - 1u - ch) / 8u + 1u) : 0u;
+                sl.dspark_kv_ch[ch][dl].resize(size_t(cnt_kv) * LING_FW_CSA_KV_DIM * 2u);
+                if (cnt_kv > 0u) {
+                    sess_.read_dram(0u, ch, ld.csa_kv_cache_addr, sl.dspark_kv_ch[ch][dl].data(),
+                                    sl.dspark_kv_ch[ch][dl].size());
+                }
+            }
+        }
+    }
     return 0;
 }
 
@@ -1132,6 +1182,20 @@ int LingEngine::kv_load_slot(int slot_id) {
             }
             sess_.write_dram(r, 0u, ld.csa_idx_ring_addr, sl.csa_rings[ci].data(), 2304u);
         }
+    }
+    if (has_dspark_) {
+        for (uint32_t dl = 0u; dl < dspark_num_layers_; ++dl) {
+            const auto &ld = layer_descs_[dspark_desc_base_ + dl];
+            for (size_t r = 0u; r < num_chips_; ++r) {
+                for (uint32_t ch = 0u; ch < 8u; ++ch) {
+                    if (dl < sl.dspark_kv_ch[ch].size() && !sl.dspark_kv_ch[ch][dl].empty()) {
+                        sess_.write_dram(r, ch, ld.csa_kv_cache_addr, sl.dspark_kv_ch[ch][dl].data(),
+                                         sl.dspark_kv_ch[ch][dl].size());
+                    }
+                }
+            }
+        }
+        dspark_pos_ = sl.dspark_pos;
     }
     cur_pos_ = sl.next_pos;
     taps_valid_ = false;
