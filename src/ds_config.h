@@ -97,7 +97,7 @@ inline constexpr size_t DS_NF2_STAGE_TILE_BYTES = 320u;                    // 64
 inline constexpr size_t DS_NF2_DRAM_PAGE = 5120u;                          // 16 tiles * 320 B (80 * 64B, 5 KiB/page)
 inline constexpr size_t DS_EXPERT_NF2_WEIGHT_BYTES = size_t(DS_WIDTH) * 576u; // 2,949,120 per matrix (2-bit packed 4/byte)
 inline constexpr size_t DS_EXPERT_NF2_SCALE_BYTES = size_t(DS_WIDTH) * 144u;  //   737,280 per matrix (1 B per 16 inputs)
-inline constexpr uint32_t DS_DEFAULT_LOSSY_HOT_MXFP4_SLOTS = 2048u;        // lossless MXFP4 hot core in hybrid mode
+inline constexpr uint32_t DS_DEFAULT_LOSSY_HOT_MXFP4_SLOTS = 512u;         // Stage-30: 512 lossless MXFP4 + 8,830 K-NF2 = 9,342 GDDR6 slots
 
 // Engram parameters.
 inline constexpr uint32_t DS_NUM_ENGRAM_LAYERS = 2u;

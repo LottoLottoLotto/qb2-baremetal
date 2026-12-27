@@ -121,17 +121,60 @@ static inline void ds_store128_l1(uint32_t *dst16, uint32_t w0, uint32_t w1, uin
     __asm__ volatile("fence rw, rw" ::: "memory");
 }
 
-// Stage-26/27 Fast K-NF2 Tile Expander:
-//   - Temporarily enables Blackhole L0 data cache (clear DisLowCash bit 3, set DisLowCachePeriodicFlush bit 24)
-//     for 4x fewer L1 read requests on sequential raw tile streams.
-//   - Reads 2-cycle zero-contention MEM_LOCAL_BASE Dual-LUT (zero L1 LUT traffic).
-//   - Emits strict +0/+4/+8/+12 ds_store128_l1 bursts so Blackhole's store queue always coalesces
-//     4 stores into 1x 128-bit L1 write (1 port cycle instead of 2x5=10 RMW cycles).
-//   - Exact Mycroft zero-byte detector fast-paths all-nonzero exponent tiles while preserving
-//     zero-nibble output (Mag == 0 -> 0.0f) for sc == 0 blocks (avoiding BFP8ToBF16 ExpBits-LZ underflow).
-//   - Restores DisLowCash, fences, and reads back the last written L1 word before returning.
-[[maybe_unused, gnu::noinline, gnu::optimize("O2,no-tree-loop-distribute-patterns")]] static void
-ds_nf2_expand_tiles_fast(uint32_t raw_base, uint32_t stg_base, uint32_t t_begin, uint32_t t_end) {
+// Stage-30: Zero-shift lbu tile expander body (caller manages L0 D-cache session & L1 readback).
+//   - Copies 64 B exponent header via 4x coalesced ds_store128_l1 + exact Mycroft zero-byte detector.
+//   - Fast path reads 8 direct L0-cached bytes (lbu -> sh1add/sh2add -> lhu/lw -> or -> ds_store128_l1),
+//     eliminating all srli/andi byte-extract shifts (~27 insts/16B vs 41).
+//   - Zero-exponent fallback preserves Mag==0 -> 0.0f for sc==0 blocks (avoiding BFP8ToBF16 underflow).
+[[gnu::always_inline]] static inline void ds_nf2_expand_tile_body(uint32_t raw_tile_addr, uint32_t dst_tile_addr,
+                                                                  const uint16_t *__restrict__ lut_lo,
+                                                                  const uint32_t *__restrict__ lut_hi) {
+    const auto *__restrict__ src_sc32 = (const uint32_t *)raw_tile_addr;
+    auto *__restrict__ dst_sc32 = (uint32_t *)dst_tile_addr;
+
+    uint32_t any_zero = 0u;
+    for (uint32_t g = 0u; g < 16u; g += 4u) {
+        const uint32_t s0 = src_sc32[g + 0u];
+        const uint32_t s1 = src_sc32[g + 1u];
+        const uint32_t s2 = src_sc32[g + 2u];
+        const uint32_t s3 = src_sc32[g + 3u];
+        ds_store128_l1(dst_sc32 + g, s0, s1, s2, s3);
+        any_zero |= ((s0 - 0x01010101u) & ~s0) | ((s1 - 0x01010101u) & ~s1) | ((s2 - 0x01010101u) & ~s2) |
+                    ((s3 - 0x01010101u) & ~s3);
+    }
+
+    const auto *__restrict__ q8 = (const uint8_t *)(src_sc32 + 16u);
+    auto *__restrict__ n32 = dst_sc32 + 16u;
+    if (__builtin_expect((any_zero & 0x80808080u) == 0u, 1)) {
+        for (uint32_t i = 0u; i < 256u; i += 8u) {
+            const uint32_t o0 = uint32_t(lut_lo[q8[i + 0u]]) | lut_hi[q8[i + 1u]];
+            const uint32_t o1 = uint32_t(lut_lo[q8[i + 2u]]) | lut_hi[q8[i + 3u]];
+            const uint32_t o2 = uint32_t(lut_lo[q8[i + 4u]]) | lut_hi[q8[i + 5u]];
+            const uint32_t o3 = uint32_t(lut_lo[q8[i + 6u]]) | lut_hi[q8[i + 7u]];
+            ds_store128_l1(n32 + (i >> 1u), o0, o1, o2, o3);
+        }
+    } else {
+        const auto *__restrict__ src_sc = (const uint8_t *)src_sc32;
+        for (uint32_t s = 0u; s < 64u; s += 2u) {
+            const uint32_t i = s << 2u;
+            uint32_t o0 = 0u;
+            uint32_t o1 = 0u;
+            uint32_t o2 = 0u;
+            uint32_t o3 = 0u;
+            if (src_sc[s + 0u] != 0u) {
+                o0 = uint32_t(lut_lo[q8[i + 0u]]) | lut_hi[q8[i + 1u]];
+                o1 = uint32_t(lut_lo[q8[i + 2u]]) | lut_hi[q8[i + 3u]];
+            }
+            if (src_sc[s + 1u] != 0u) {
+                o2 = uint32_t(lut_lo[q8[i + 4u]]) | lut_hi[q8[i + 5u]];
+                o3 = uint32_t(lut_lo[q8[i + 6u]]) | lut_hi[q8[i + 7u]];
+            }
+            ds_store128_l1(n32 + 2u * s, o0, o1, o2, o3);
+        }
+    }
+}
+
+static inline void ds_nf2_l0_cache_enable() {
     __asm__ volatile("fence rw, rw\n\t"
                      "li t1, 0x01000000\n\t"
                      "csrs 0x7c0, t1\n\t"
@@ -140,61 +183,9 @@ ds_nf2_expand_tiles_fast(uint32_t raw_base, uint32_t stg_base, uint32_t t_begin,
                      :
                      :
                      : "t1", "memory");
+}
 
-    const auto *__restrict__ lut_lo = (const uint16_t *)DS_NF2_LOCAL_LUT_LO_ADDR;
-    const auto *__restrict__ lut_hi = (const uint32_t *)DS_NF2_LOCAL_LUT_HI_ADDR;
-
-    for (uint32_t t = t_begin; t < t_end; ++t) {
-        const auto *__restrict__ src_sc32 = (const uint32_t *)(raw_base + t * DS_NF2_STAGE_TILE_BYTES);
-        auto *__restrict__ dst_sc32 = (uint32_t *)(stg_base + t * DS_BFP4_STAGE_TILE_BYTES);
-
-        // Pass 1: 64 B exponent header (4 x 16-byte coalesced L1 writes + exact Mycroft zero-byte check)
-        uint32_t any_zero = 0u;
-        for (uint32_t g = 0u; g < 16u; g += 4u) {
-            const uint32_t s0 = src_sc32[g + 0u];
-            const uint32_t s1 = src_sc32[g + 1u];
-            const uint32_t s2 = src_sc32[g + 2u];
-            const uint32_t s3 = src_sc32[g + 3u];
-            ds_store128_l1(dst_sc32 + g, s0, s1, s2, s3);
-            any_zero |= ((s0 - 0x01010101u) & ~s0) | ((s1 - 0x01010101u) & ~s1) | ((s2 - 0x01010101u) & ~s2) |
-                        ((s3 - 0x01010101u) & ~s3);
-        }
-
-        // Pass 2: 256 B packed 2-bit codes -> 512 B BFP4_b nibbles (32 x 16-byte coalesced L1 writes)
-        const auto *__restrict__ q32 = src_sc32 + 16u;
-        auto *__restrict__ n32 = dst_sc32 + 16u;
-        if (__builtin_expect((any_zero & 0x80808080u) == 0u, 1)) {
-            for (uint32_t i = 0u; i < 64u; i += 2u) {
-                const uint32_t w0 = q32[i + 0u];
-                const uint32_t w1 = q32[i + 1u];
-                const uint32_t o0 = uint32_t(lut_lo[w0 & 0xFFu]) | lut_hi[(w0 >> 8u) & 0xFFu];
-                const uint32_t o1 = uint32_t(lut_lo[(w0 >> 16u) & 0xFFu]) | lut_hi[w0 >> 24u];
-                const uint32_t o2 = uint32_t(lut_lo[w1 & 0xFFu]) | lut_hi[(w1 >> 8u) & 0xFFu];
-                const uint32_t o3 = uint32_t(lut_lo[(w1 >> 16u) & 0xFFu]) | lut_hi[w1 >> 24u];
-                ds_store128_l1(n32 + 2u * i, o0, o1, o2, o3);
-            }
-        } else {
-            const auto *__restrict__ src_sc = (const uint8_t *)src_sc32;
-            for (uint32_t i = 0u; i < 64u; i += 2u) {
-                uint32_t o0 = 0u;
-                uint32_t o1 = 0u;
-                uint32_t o2 = 0u;
-                uint32_t o3 = 0u;
-                if (src_sc[i + 0u] != 0u) {
-                    const uint32_t w0 = q32[i + 0u];
-                    o0 = uint32_t(lut_lo[w0 & 0xFFu]) | lut_hi[(w0 >> 8u) & 0xFFu];
-                    o1 = uint32_t(lut_lo[(w0 >> 16u) & 0xFFu]) | lut_hi[w0 >> 24u];
-                }
-                if (src_sc[i + 1u] != 0u) {
-                    const uint32_t w1 = q32[i + 1u];
-                    o2 = uint32_t(lut_lo[w1 & 0xFFu]) | lut_hi[(w1 >> 8u) & 0xFFu];
-                    o3 = uint32_t(lut_lo[(w1 >> 16u) & 0xFFu]) | lut_hi[w1 >> 24u];
-                }
-                ds_store128_l1(n32 + 2u * i, o0, o1, o2, o3);
-            }
-        }
-    }
-
+static inline void ds_nf2_l0_cache_disable_and_commit(uint32_t last_dst_word_addr, bool has_writes) {
     __asm__ volatile("fence rw, rw\n\t"
                      "csrrsi x0, 0x7c0, 0x8\n\t"
                      "li t1, 0x01000000\n\t"
@@ -203,10 +194,48 @@ ds_nf2_expand_tiles_fast(uint32_t raw_base, uint32_t stg_base, uint32_t t_begin,
                      :
                      :
                      : "t1", "memory");
-    if (t_end > t_begin) {
-        (void)*(const volatile uint32_t *)(stg_base + t_end * DS_BFP4_STAGE_TILE_BYTES - 4u);
+    if (has_writes) {
+        (void)*(const volatile uint32_t *)last_dst_word_addr;
         __asm__ volatile("fence rw, rw" ::: "memory");
     }
+}
+
+// Stage-30: Batch-pipelined 5-RISC rotating (3+3+3+3+4) K-NF2 -> BFP4_b worker expander.
+//   - Streams pages from 16-slot 80 KiB ring (ring_base + (p & 15) * 5120 B) with ZERO per-page barriers!
+//   - Enables L0 D-cache ONCE across all num_pages (eliminates 9x redundant CSR/fence flushes per 10-page batch).
+//   - Rotates the 4-tile slice across all 5 RISCs (s_idx = (risc_idx + p) % 5) so every RISC expands
+//     exactly 32 tiles on 10-page w1/w3 batches (vs 40 max in Stage-29) and 25-26 on 8-page w2 batches.
+[[maybe_unused, gnu::noinline, gnu::optimize("O2,no-tree-loop-distribute-patterns")]] static void
+ds_nf2_expand_pages_worker(uint32_t risc_idx, uint32_t num_pages, uint32_t layout_mode, uint32_t ring_base,
+                           uint32_t exp_base, volatile uint32_t *out_ready_ptr) {
+    static constexpr uint8_t kBeg[5] = {0u, 3u, 6u, 9u, 12u};
+    static constexpr uint8_t kEnd[5] = {3u, 6u, 9u, 12u, 16u};
+    const auto *__restrict__ lut_lo = (const uint16_t *)DS_NF2_LOCAL_LUT_LO_ADDR;
+    const auto *__restrict__ lut_hi = (const uint32_t *)DS_NF2_LOCAL_LUT_HI_ADDR;
+
+    ds_nf2_l0_cache_enable();
+    uint32_t s_idx = risc_idx;
+    uint32_t last_dst_addr = exp_base;
+    for (uint32_t p = 0u; p < num_pages; ++p) {
+        while (*out_ready_ptr <= p) {
+            __asm__ volatile("fence rw, rw" ::: "memory");
+        }
+        __asm__ volatile("fence rw, rw" ::: "memory");
+        const uint32_t t_beg = kBeg[s_idx];
+        const uint32_t t_end = kEnd[s_idx];
+        s_idx = (s_idx == 4u) ? 0u : (s_idx + 1u);
+
+        const uint32_t raw_base = ring_base + (p & 15u) * DS_NF2_PAGE_BYTES;
+        for (uint32_t t = t_beg; t < t_end; ++t) {
+            const uint32_t dst_idx = (layout_mode == 0u)
+                                         ? ((t < 8u) ? (p * 8u + t) : (num_pages * 8u + p * 8u + (t - 8u)))
+                                         : (p * DS_MXFP4_TILES_PER_PAGE + t);
+            const uint32_t dst_tile = exp_base + dst_idx * DS_BFP4_STAGE_TILE_BYTES;
+            ds_nf2_expand_tile_body(raw_base + t * DS_NF2_STAGE_TILE_BYTES, dst_tile, lut_lo, lut_hi);
+            last_dst_addr = dst_tile + DS_BFP4_STAGE_TILE_BYTES - 4u;
+        }
+    }
+    ds_nf2_l0_cache_disable_and_commit(last_dst_addr, num_pages > 0u);
 }
 #endif
 

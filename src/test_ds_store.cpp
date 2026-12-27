@@ -1310,22 +1310,27 @@ void test_nf2_stage25(const ds::DsSafetensors &st) {
     ds::DsExpertStore hstore;
     if (!hstore.init_hybrid_nf2(ds::DS_DEFAULT_LOSSY_HOT_MXFP4_SLOTS, plan.expert_pool_dram_addr,
                                 total_pool_bytes, &err)) {
-        fail("Stage-25 init_hybrid_nf2 failed: " + err);
+        fail("Stage-30 init_hybrid_nf2(512) failed: " + err);
     }
-    if (!hstore.is_hybrid_nf2() || hstore.hybrid_mxfp4_slots() != 2048u || hstore.card_slots() != 8114u) {
-        fail("Stage-25 hybrid store slot geometry unexpected: card_slots=" + std::to_string(hstore.card_slots()));
+    if (!hstore.is_hybrid_nf2() || hstore.hybrid_mxfp4_slots() != 512u || hstore.card_slots() != 9342u) {
+        fail("Stage-30 hybrid store slot geometry unexpected: card_slots=" + std::to_string(hstore.card_slots()));
     }
-    if ((hstore.slot_dram_address(0u) & 1ull) != 0ull || (hstore.slot_dram_address(2047u) & 1ull) != 0ull ||
-        (hstore.slot_dram_address(2048u) & 1ull) != 1ull || (hstore.slot_dram_address(8113u) & 1ull) != 1ull) {
-        fail("Stage-25 hybrid slot_dram_address bit-0 tagging mismatch");
+    if ((hstore.slot_dram_address(0u) & 1ull) != 0ull || (hstore.slot_dram_address(511u) & 1ull) != 0ull ||
+        (hstore.slot_dram_address(512u) & 1ull) != 1ull || (hstore.slot_dram_address(9341u) & 1ull) != 1ull) {
+        fail("Stage-30 hybrid slot_dram_address bit-0 tagging mismatch");
     }
     const uint32_t scratch_base = hstore.reserve_stream_scratch_slots(DS_PF256_PCIE_MAX_STREAM);
-    if (scratch_base != 8084u) {
-        fail("Stage-25 hybrid reserve_stream_scratch_slots expected 8084, got " + std::to_string(scratch_base));
+    if (scratch_base != 9312u) {
+        fail("Stage-30 hybrid reserve_stream_scratch_slots(30) expected 9312, got " + std::to_string(scratch_base));
     }
     const uint32_t scratch_base_nf2 = hstore.reserve_stream_scratch_slots(DS_PF256_PCIE_MAX_STREAM_NF2);
-    if (scratch_base_nf2 != 8060u) {
-        fail("Stage-29 hybrid reserve_stream_scratch_slots(54) expected 8060, got " + std::to_string(scratch_base_nf2));
+    if (scratch_base_nf2 != 9288u) {
+        fail("Stage-30 hybrid reserve_stream_scratch_slots(54) expected 9288, got " + std::to_string(scratch_base_nf2));
+    }
+    ds::DsExpertStore hstore_2048;
+    if (!hstore_2048.init_hybrid_nf2(2048u, plan.expert_pool_dram_addr, total_pool_bytes, &err) ||
+        hstore_2048.card_slots() != 8114u) {
+        fail("Stage-30 hybrid init_hybrid_nf2(2048) regression check failed");
     }
 
     // Verify DsAdaptivePromoter with K-NF2 cpu_nf2 flushes bit-exact K-NF2 banks into a small hybrid store

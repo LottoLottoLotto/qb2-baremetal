@@ -302,32 +302,12 @@ static void run_mxfp4_stage_ncrisc() {
 static inline void run_mxfp4_expand_ncrisc() {}
 
 // ============================================================================
-// Primitive 15 (NCRISC): Stage-29 5-RISC Dual-Port Direct K-NF2 -> BFP4_b Expander
-//   L1 Port #2 (8 tiles): BRISC [0..2), NCRISC [2..5), TRISC0 [5..8)
-//   L1 Port #3 (8 tiles): TRISC1 [8..12), TRISC2 [12..16)
-//   Writes 576 B BFP4_b tiles DIRECTLY into d.exp_out_l1 for 1-phase wfmt=1 MVMUL (zero Tensix ops!).
+// Primitive 15 (NCRISC): Stage-30 Batch-Pipelined Rotating 5-RISC K-NF2 -> BFP4_b Expander
 // ============================================================================
-[[gnu::noinline, gnu::optimize("O2,no-tree-loop-distribute-patterns")]] static void run_nf2_expand_ncrisc() {
+static void run_nf2_expand_ncrisc() {
     volatile DsWorkerMailbox &m = wmb();
     const volatile DsMxfp4OpDesc &d = mx_desc();
-    const uint32_t num_pages = d.num_pages;
-    const uint32_t layout_mode = d.layout_mode;
-    const uint32_t exp_base = d.exp_out_l1;
-    const uint32_t page_lo_stride =
-        (layout_mode == 0u) ? (8u * DS_BFP4_STAGE_TILE_BYTES) : (16u * DS_BFP4_STAGE_TILE_BYTES);
-
-    for (uint32_t p = 0u; p < num_pages; ++p) {
-        while (m.out_ready <= p) {
-            FENCE();
-        }
-        const uint32_t slot = p & 1u;
-        const uint32_t raw_base = DS_L1_MXFP4_RING_ADDR + slot * DS_MXFP4_RAW_SLOT_STRIDE;
-        const uint32_t lo_base = exp_base + p * page_lo_stride;
-
-        ds_nf2_expand_tiles_fast(raw_base, lo_base, 2u, 5u);
-        m.out_free = p + 1u;
-        FENCE();
-    }
+    ds_nf2_expand_pages_worker(1u, d.num_pages, d.layout_mode, DS_L1_MXFP4_RING_ADDR, d.exp_out_l1, &m.out_ready);
 }
 
 // ============================================================================
@@ -1044,29 +1024,12 @@ static void run_mxfp4_expand_trisc0() {
 }
 
 // ============================================================================
-// Primitive 15 (TRISC0): Stage-29 Direct K-NF2 -> BFP4_b Expand [5..8) (Zero Tensix Ops)
+// Primitive 15 (TRISC0): Stage-30 Batch-Pipelined Rotating 5-RISC K-NF2 -> BFP4_b Expander
 // ============================================================================
-[[gnu::noinline, gnu::optimize("O2,no-tree-loop-distribute-patterns")]] static void run_nf2_expand_trisc0() {
+static void run_nf2_expand_trisc0() {
     volatile DsWorkerMailbox &m = wmb();
     const volatile DsMxfp4OpDesc &d = mx_desc();
-    const uint32_t num_pages = d.num_pages;
-    const uint32_t layout_mode = d.layout_mode;
-    const uint32_t exp_base = d.exp_out_l1;
-    const uint32_t page_lo_stride =
-        (layout_mode == 0u) ? (8u * DS_BFP4_STAGE_TILE_BYTES) : (16u * DS_BFP4_STAGE_TILE_BYTES);
-
-    for (uint32_t p = 0u; p < num_pages; ++p) {
-        while (m.out_ready <= p) {
-            FENCE();
-        }
-        const uint32_t slot = p & 1u;
-        const uint32_t raw_base = DS_L1_MXFP4_RING_ADDR + slot * DS_MXFP4_RAW_SLOT_STRIDE;
-        const uint32_t lo_base = exp_base + p * page_lo_stride;
-
-        ds_nf2_expand_tiles_fast(raw_base, lo_base, 5u, 8u);
-        m.w_free = p + 1u;
-        FENCE();
-    }
+    ds_nf2_expand_pages_worker(2u, d.num_pages, d.layout_mode, DS_L1_MXFP4_RING_ADDR, d.exp_out_l1, &m.out_ready);
 }
 
 #elif DS_WORKER_RISC == DS_RISC_TRISC1
@@ -1371,31 +1334,12 @@ static void run_mxfp4_expand_trisc1() {
 }
 
 // ============================================================================
-// Primitive 15 (TRISC1): Stage-29 Direct K-NF2 -> BFP4_b Expand [8..12) on L1 Port #3 (Zero Tensix Ops)
+// Primitive 15 (TRISC1): Stage-30 Batch-Pipelined Rotating 5-RISC K-NF2 -> BFP4_b Expander
 // ============================================================================
-[[gnu::noinline, gnu::optimize("O2,no-tree-loop-distribute-patterns")]] static void run_nf2_expand_trisc1() {
+static void run_nf2_expand_trisc1() {
     volatile DsWorkerMailbox &m = wmb();
     const volatile DsMxfp4OpDesc &d = mx_desc();
-    const uint32_t num_pages = d.num_pages;
-    const uint32_t layout_mode = d.layout_mode;
-    const uint32_t exp_base = d.exp_out_l1;
-    const uint32_t hi_base0 =
-        (layout_mode == 0u) ? (exp_base + (num_pages * 8u - 8u) * DS_BFP4_STAGE_TILE_BYTES) : exp_base;
-    const uint32_t page_hi_stride =
-        (layout_mode == 0u) ? (8u * DS_BFP4_STAGE_TILE_BYTES) : (16u * DS_BFP4_STAGE_TILE_BYTES);
-
-    for (uint32_t p = 0u; p < num_pages; ++p) {
-        while (m.out_ready <= p) {
-            FENCE();
-        }
-        const uint32_t slot = p & 1u;
-        const uint32_t raw_base = DS_L1_MXFP4_RING_ADDR + slot * DS_MXFP4_RAW_SLOT_STRIDE;
-        const uint32_t hi_base = hi_base0 + p * page_hi_stride;
-
-        ds_nf2_expand_tiles_fast(raw_base, hi_base, 8u, 12u);
-        m.arg3 = p + 1u;
-        FENCE();
-    }
+    ds_nf2_expand_pages_worker(3u, d.num_pages, d.layout_mode, DS_L1_MXFP4_RING_ADDR, d.exp_out_l1, &m.out_ready);
 }
 
 #elif DS_WORKER_RISC == DS_RISC_TRISC2
@@ -1560,31 +1504,12 @@ static void run_mxfp4_expand_trisc2() {
 }
 
 // ============================================================================
-// Primitive 15 (TRISC2): Stage-29 Direct K-NF2 -> BFP4_b Expand [12..16) on L1 Port #3 (Zero Tensix Ops)
+// Primitive 15 (TRISC2): Stage-30 Batch-Pipelined Rotating 5-RISC K-NF2 -> BFP4_b Expander
 // ============================================================================
-[[gnu::noinline, gnu::optimize("O2,no-tree-loop-distribute-patterns")]] static void run_nf2_expand_trisc2() {
+static void run_nf2_expand_trisc2() {
     volatile DsWorkerMailbox &m = wmb();
     const volatile DsMxfp4OpDesc &d = mx_desc();
-    const uint32_t num_pages = d.num_pages;
-    const uint32_t layout_mode = d.layout_mode;
-    const uint32_t exp_base = d.exp_out_l1;
-    const uint32_t hi_base0 =
-        (layout_mode == 0u) ? (exp_base + (num_pages * 8u - 8u) * DS_BFP4_STAGE_TILE_BYTES) : exp_base;
-    const uint32_t page_hi_stride =
-        (layout_mode == 0u) ? (8u * DS_BFP4_STAGE_TILE_BYTES) : (16u * DS_BFP4_STAGE_TILE_BYTES);
-
-    for (uint32_t p = 0u; p < num_pages; ++p) {
-        while (m.out_ready <= p) {
-            FENCE();
-        }
-        const uint32_t slot = p & 1u;
-        const uint32_t raw_base = DS_L1_MXFP4_RING_ADDR + slot * DS_MXFP4_RAW_SLOT_STRIDE;
-        const uint32_t hi_base = hi_base0 + p * page_hi_stride;
-
-        ds_nf2_expand_tiles_fast(raw_base, hi_base, 12u, DS_MXFP4_TILES_PER_PAGE);
-        m.arg2 = p + 1u;
-        FENCE();
-    }
+    ds_nf2_expand_pages_worker(4u, d.num_pages, d.layout_mode, DS_L1_MXFP4_RING_ADDR, d.exp_out_l1, &m.out_ready);
 }
 
 #endif
