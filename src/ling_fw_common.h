@@ -41,15 +41,19 @@
 #define LING_LAYER_FLAG_MOE            (1u << 1)
 #define LING_LAYER_FLAG_SWIGLU_CLAMP10 (1u << 2)
 #define LING_LAYER_FLAG_EXP_BFP8       (1u << 3) // 0 = K-BFP4 + row_alpha (wfmt=1), 1 = BFP8_b (wfmt=0)
-#define LING_LAYER_FLAG_RTR_BF16       (1u << 4) // 1 = Lossless native BF16 router (wfmt=2, 512 B/tile)
+#define LING_LAYER_FLAG_RTR_BF16       (1u << 4) // 1 = Lossless native BF16 router (wfmt=3, 512 B/tile)
+#define LING_LAYER_FLAG_NO_INDEXER     (1u << 5) // 1 = Dense/SWA MLA without 4:1 CSA indexer (DSpark layers)
+#define LING_LAYER_FLAG_DSPARK_MOE     (1u << 6) // 1 = 128-expert top-4 single-group router (DSpark layers)
 
 // Step opcodes
-#define LING_OP_NOP          0u
-#define LING_OP_KDA_LAYER    1u
-#define LING_OP_CSA_LAYER    2u
-#define LING_OP_MOE_LAYER    3u
-#define LING_OP_DENSE_FFN    4u
-#define LING_OP_STOP         0xDEAD0001u
+#define LING_OP_NOP           0u
+#define LING_OP_KDA_LAYER     1u
+#define LING_OP_CSA_LAYER     2u
+#define LING_OP_MOE_LAYER     3u
+#define LING_OP_DENSE_FFN     4u
+#define LING_OP_MOE_EXEC      5u // Execute Shared+Top-K MoE using host-resolved LingRouterResult::exp_slots[]
+#define LING_OP_FINAL_LM_HEAD 6u // RMSNorm(x) -> TP4 BFP8_b lm_head logits to scratch_dram_addr + local argmax
+#define LING_OP_STOP          0xDEAD0001u
 
 // Worker opcodes (NCRISC/TRISC0/1/2)
 #define LING_WCMD_NOP        0u
@@ -217,13 +221,20 @@ struct alignas(64) LingLayerDesc {
     uint32_t shared_w3_addr;    // [320, 4096] BFP8 (8-ch striped)
     uint32_t shared_w2_addr;    // [4096, 320] BFP8 (8-ch striped)
     uint32_t exp_table_addr;    // [512] uint32_t GDDR6 slot_dram_addr on ch0 (for resident MoE experts)
-    uint32_t _pad[28];
+    uint32_t lm_head_w_addr;    // [lm_head_rows_chip, 4096] BFP8_b 8-ch striped (for LING_OP_FINAL_LM_HEAD)
+    uint32_t lm_head_rows_chip; // Rows per chip (39296 for full 157184 vocab, multiple of 16)
+    uint32_t swa_window;        // Optional sliding-window size when NO_INDEXER is set (e.g. 2048 for DSpark)
+    uint32_t router_scale_bits; // Optional IEEE754 float bits for routed_scaling_factor (0 -> default 2.5f)
+    uint32_t _pad[24];
 };
 static_assert(sizeof(LingLayerDesc) == 256u, "LingLayerDesc must be 256 B");
 
 struct alignas(64) LingRouterResult {
     uint16_t picks[LING_FW_TOP_K];
     float weights[LING_FW_TOP_K];
-    uint32_t _pad[4];
+    uint32_t exp_slots[LING_FW_TOP_K]; // Resolved GDDR6 slot_dram_addr for each active expert
+    uint32_t num_active;               // 8 for main Ling-3.3-flash, 4 for DSpark
+    uint32_t miss_mask;                // Bit k set if picks[k] had slot==0 in exp_table_addr
+    uint32_t _pad[10];
 };
-static_assert(sizeof(LingRouterResult) == 64u, "LingRouterResult must be 64 B");
+static_assert(sizeof(LingRouterResult) == 128u, "LingRouterResult must be 128 B");

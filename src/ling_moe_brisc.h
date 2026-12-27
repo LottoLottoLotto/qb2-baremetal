@@ -31,58 +31,62 @@ constexpr uint32_t kMoeL1Scales    = LING_L1_ACT_ADDR + 0x0A000u;
 constexpr uint32_t kMoeL1YTmp      = LING_L1_ACT_ADDR + 0x10000u;
 constexpr uint32_t kMoeL1ExpTbl    = LING_L1_ACT_ADDR + 0x14000u;
 
-// Exact BailingMoeV3Gate::forward: sigmoid + bias + group_limited_topk(8, 4, 8) + norm * 2.5
+// Exact BailingMoeV3Gate::forward: sigmoid + bias + group_limited_topk(n_group, topk_group, top_k) + norm * scale
 [[gnu::noinline, gnu::optimize("O2")]] static void ling_router_group_topk_o2(
-    const float *logits, const float *bias, uint16_t picks[LING_FW_TOP_K], float weights[LING_FW_TOP_K]) {
+    const float *logits, const float *bias, uint32_t num_exp, uint32_t n_group, uint32_t topk_group,
+    uint32_t top_k, float rtr_scale, uint16_t picks[LING_FW_TOP_K], float weights[LING_FW_TOP_K]) {
     auto *scores = (float *)LING_L1_SCRATCH_ADDR;
     auto *routing = (float *)(LING_L1_SCRATCH_ADDR + 2048u);
-    for (uint32_t e = 0u; e < LING_FW_NUM_EXPERTS; ++e) {
+    for (uint32_t e = 0u; e < num_exp; ++e) {
         const float sc = ds_math::fast_sigmoid(logits[e]);
         scores[e] = sc;
         routing[e] = sc + bias[e];
     }
 
-    // 1. Group scores = sum of top-2 routing scores within each of the 8 groups of 64 experts
-    float g_scores[LING_FW_N_GROUP];
-    constexpr uint32_t kPerGrp = LING_FW_NUM_EXPERTS / LING_FW_N_GROUP; // 64
-    for (uint32_t g = 0u; g < LING_FW_N_GROUP; ++g) {
-        float m1 = -1.0e30f, m2 = -1.0e30f;
-        const uint32_t e0 = g * kPerGrp;
-        for (uint32_t i = 0u; i < kPerGrp; ++i) {
-            const float v = routing[e0 + i];
-            if (v > m1) {
-                m2 = m1;
-                m1 = v;
-            } else if (v > m2) {
-                m2 = v;
-            }
-        }
-        g_scores[g] = m1 + m2;
-    }
-
-    // 2. Select top-4 groups
+    // 1. Group scores = sum of top-2 routing scores within each group
     uint8_t grp_ok[LING_FW_N_GROUP]{};
-    for (uint32_t k = 0u; k < LING_FW_TOPK_GROUP; ++k) {
-        uint32_t bg = 0u;
-        float bv = -1.0e30f;
-        for (uint32_t g = 0u; g < LING_FW_N_GROUP; ++g) {
-            if (!grp_ok[g] && g_scores[g] > bv) {
-                bv = g_scores[g];
-                bg = g;
+    const uint32_t per_grp = (n_group == 1u) ? num_exp : (num_exp >> 3);
+    if (n_group <= 1u) {
+        grp_ok[0] = 1u;
+    } else {
+        float g_scores[LING_FW_N_GROUP];
+        for (uint32_t g = 0u; g < n_group; ++g) {
+            float m1 = -1.0e30f, m2 = -1.0e30f;
+            const uint32_t e0 = g * per_grp;
+            for (uint32_t i = 0u; i < per_grp; ++i) {
+                const float v = routing[e0 + i];
+                if (v > m1) {
+                    m2 = m1;
+                    m1 = v;
+                } else if (v > m2) {
+                    m2 = v;
+                }
             }
+            g_scores[g] = m1 + m2;
         }
-        grp_ok[bg] = 1u;
+        // 2. Select top-k groups
+        for (uint32_t k = 0u; k < topk_group; ++k) {
+            uint32_t bg = 0u;
+            float bv = -1.0e30f;
+            for (uint32_t g = 0u; g < n_group; ++g) {
+                if (!grp_ok[g] && g_scores[g] > bv) {
+                    bv = g_scores[g];
+                    bg = g;
+                }
+            }
+            grp_ok[bg] = 1u;
+        }
     }
 
-    // 3. Select top-8 experts from the 4 winning groups
+    // 3. Select top-k experts from the winning groups
     float w_sum = 1.0e-20f;
-    for (uint32_t k = 0u; k < LING_FW_TOP_K; ++k) {
+    for (uint32_t k = 0u; k < top_k; ++k) {
         uint32_t be = 0u;
         float bv = -1.0e30f;
-        for (uint32_t g = 0u; g < LING_FW_N_GROUP; ++g) {
+        for (uint32_t g = 0u; g < n_group; ++g) {
             if (!grp_ok[g]) continue;
-            const uint32_t e0 = g * kPerGrp;
-            for (uint32_t i = 0u; i < kPerGrp; ++i) {
+            const uint32_t e0 = g * per_grp;
+            for (uint32_t i = 0u; i < per_grp; ++i) {
                 const uint32_t e = e0 + i;
                 if (routing[e] > bv) {
                     bv = routing[e];
@@ -96,9 +100,9 @@ constexpr uint32_t kMoeL1ExpTbl    = LING_L1_ACT_ADDR + 0x14000u;
         routing[be] = -1.0e30f;
     }
 
-    // 4. Normalize and multiply by routed_scaling_factor = 2.5f
-    const float scale = 2.5f * ds_math::fast_rcp(w_sum);
-    for (uint32_t k = 0u; k < LING_FW_TOP_K; ++k) {
+    // 4. Normalize and multiply by routed_scaling_factor
+    const float scale = rtr_scale * ds_math::fast_rcp(w_sum);
+    for (uint32_t k = 0u; k < top_k; ++k) {
         weights[k] *= scale;
     }
 }
@@ -123,39 +127,14 @@ constexpr uint32_t kMoeL1ExpTbl    = LING_L1_ACT_ADDR + 0x14000u;
     }
 }
 
-[[gnu::noinline, gnu::optimize("Os")]] static void ling_run_moe_layer(uint32_t layer_idx) {
+// Shared body: executes Shared Expert + Top-K Routed Experts from LingRouterResult::exp_slots[] + AR + residual.
+[[gnu::noinline, gnu::optimize("Os")]] static void ling_run_moe_exec_body(uint32_t layer_idx) {
     const volatile LingDecodeConfig &c = cfg_ro();
     const volatile LingLayerDesc &ld = layer_desc(layer_idx);
     const uint32_t rank = c.core_rank;
     const bool clamp10 = (ld.flags & LING_LAYER_FLAG_SWIGLU_CLAMP10) != 0u;
     const bool exp_bfp8 = (ld.flags & LING_LAYER_FLAG_EXP_BFP8) != 0u;
     const uint32_t exp_wfmt = exp_bfp8 ? 0u : 1u;
-
-    // 1. Load residual x[4096] & post_attention_layernorm -> h_norm[4096] BF16 -> mcast
-    if (rank == 0u) {
-        noc0_read_sync(c.dram_noc0[0], c.x_dram_addr, kMoeL1X, LING_FW_DIM * 2u);
-        noc0_read_sync(c.dram_noc0[0], ld.post_norm_addr, LING_L1_SCRATCH_ADDR, LING_FW_DIM * 4u);
-        ling_rmsnorm_bf16_o2((const uint16_t *)kMoeL1X, (const float *)LING_L1_SCRATCH_ADDR,
-                             (uint16_t *)kMoeL1HNorm, LING_FW_DIM, 1.0e-6f);
-        noc0_read_sync(c.dram_noc0[0], ld.router_bias_addr, kMoeL1RtrBias, LING_FW_NUM_EXPERTS * 4u);
-        noc0_read_sync(c.dram_noc0[0], ld.exp_table_addr, kMoeL1ExpTbl, LING_FW_NUM_EXPERTS * 4u);
-        FENCE();
-        noc0_mcast_all(kMoeL1HNorm, kMoeL1HNorm, LING_FW_DIM * 2u, false);
-    }
-    sync_chip();
-
-    // 2. Router [512, 4096] (Lossless BF16 wfmt=3 when RTR_BF16 set, else BFP8_b wfmt=0) -> group_limited_topk(8,4,8)
-    const uint32_t rtr_wfmt = (ld.flags & LING_LAYER_FLAG_RTR_BF16) ? 3u : 0u;
-    ling_mvmul_generic(ld.router_w_addr, LING_FW_NUM_EXPERTS, LING_FW_DIM, kMoeL1HNorm, kMoeL1RtrLogits,
-                       false, false, rtr_wfmt);
-    if (rank == 0u) {
-        auto *rr = (LingRouterResult *)LING_L1_SCALAR_ADDR;
-        ling_router_group_topk_o2((const float *)kMoeL1RtrLogits, (const float *)kMoeL1RtrBias,
-                                  rr->picks, rr->weights);
-        FENCE();
-        noc0_mcast_all(LING_L1_SCALAR_ADDR, LING_L1_SCALAR_ADDR, sizeof(LingRouterResult), false);
-    }
-    sync_chip();
 
     // 3. Shared Expert (w1/w3/SwiGLU/w2, BFP8_b) -> initialize kMoeL1Acc[4096] FP32
     ling_mvmul_generic(ld.shared_w1_addr, LING_FW_MOE_HIDDEN_CHIP, LING_FW_DIM, kMoeL1HNorm, kMoeL1W1Out,
@@ -171,28 +150,17 @@ constexpr uint32_t kMoeL1ExpTbl    = LING_L1_ACT_ADDR + 0x14000u;
     ling_mvmul_generic(ld.shared_w2_addr, LING_FW_DIM, LING_FW_MOE_HIDDEN_CHIP, kMoeL1HMid, kMoeL1Acc,
                        false, true, 0u);
 
-    // 4. Top-8 Routed Experts (Hardware K-BFP4 wfmt=1 + row_alpha, OR BFP8_b wfmt=0 — ZERO software weight unpack!)
-    //    Per-channel DRAM layout inside each expert slot:
-    //      w1_off = 0, w3_off = w13_ch_b, w2_off = 2 * w13_ch_b, scales_off (ch0) = 2 * w13_ch_b + w2_ch_b
+    // 4. Top-K Routed Experts (Hardware K-BFP4 wfmt=1 + row_alpha, OR BFP8_b wfmt=0 — ZERO software weight unpack!)
     const uint32_t tile_b = exp_bfp8 ? 272u : 144u;
     const uint32_t w13_ch_b = 3u * LING_FW_DIM_TILES * tile_b;       // 110,592 B (BFP4) or 208,896 B (BFP8)
     const uint32_t w2_ch_b = 32u * LING_FW_MOE_TILES_CHIP * tile_b;  //  92,160 B (BFP4) or 174,080 B (BFP8)
+    const auto *rr = (const volatile LingRouterResult *)LING_L1_SCALAR_ADDR;
+    const uint32_t n_act = rr->num_active;
 
-    for (uint32_t k = 0u; k < LING_FW_TOP_K; ++k) {
-        uint32_t slot_addr = 0u;
-        float wk = 0.0f;
-        if (rank == 0u) {
-            const auto *rr = (const LingRouterResult *)LING_L1_SCALAR_ADDR;
-            const uint16_t eid = rr->picks[k];
-            wk = rr->weights[k];
-            slot_addr = ((const uint32_t *)kMoeL1ExpTbl)[eid];
-            ((volatile uint32_t *)LING_L1_SCALAR_ADDR)[16] = slot_addr;
-            FENCE();
-            noc0_mcast_all(LING_L1_SCALAR_ADDR + 64u, LING_L1_SCALAR_ADDR + 64u, 16u, false);
-        }
-        sync_chip();
-        slot_addr = ((const volatile uint32_t *)LING_L1_SCALAR_ADDR)[16];
+    for (uint32_t k = 0u; k < n_act; ++k) {
+        const uint32_t slot_addr = rr->exp_slots[k];
         if (slot_addr == 0u) continue;
+        const float wk = rr->weights[k];
 
         const uint32_t w1_addr = slot_addr;
         const uint32_t w3_addr = slot_addr + w13_ch_b;
@@ -241,6 +209,79 @@ constexpr uint32_t kMoeL1ExpTbl    = LING_L1_ACT_ADDR + 0x14000u;
         noc0_write_sync(c.dram_noc0[0], c.x_dram_addr, kMoeL1X, LING_FW_DIM * 2u);
     }
     sync_chip();
+}
+
+[[gnu::noinline, gnu::optimize("Os")]] static void ling_run_moe_layer(uint32_t layer_idx) {
+    const volatile LingDecodeConfig &c = cfg_ro();
+    const volatile LingLayerDesc &ld = layer_desc(layer_idx);
+    const uint32_t rank = c.core_rank;
+    const bool is_dspark = (ld.flags & LING_LAYER_FLAG_DSPARK_MOE) != 0u;
+    const uint32_t num_exp = is_dspark ? 128u : LING_FW_NUM_EXPERTS;
+    const uint32_t n_group = is_dspark ? 1u : LING_FW_N_GROUP;
+    const uint32_t topk_grp = is_dspark ? 1u : LING_FW_TOPK_GROUP;
+    const uint32_t top_k = is_dspark ? 4u : LING_FW_TOP_K;
+
+    // 1. Load residual x[4096] & post_attention_layernorm -> h_norm[4096] BF16 -> mcast
+    if (rank == 0u) {
+        noc0_read_sync(c.dram_noc0[0], c.x_dram_addr, kMoeL1X, LING_FW_DIM * 2u);
+        noc0_read_sync(c.dram_noc0[0], ld.post_norm_addr, LING_L1_SCRATCH_ADDR, LING_FW_DIM * 4u);
+        ling_rmsnorm_bf16_o2((const uint16_t *)kMoeL1X, (const float *)LING_L1_SCRATCH_ADDR,
+                             (uint16_t *)kMoeL1HNorm, LING_FW_DIM, 1.0e-6f);
+        noc0_read_sync(c.dram_noc0[0], ld.router_bias_addr, kMoeL1RtrBias, num_exp * 4u);
+        noc0_read_sync(c.dram_noc0[0], ld.exp_table_addr, kMoeL1ExpTbl, num_exp * 4u);
+        FENCE();
+        noc0_mcast_all(kMoeL1HNorm, kMoeL1HNorm, LING_FW_DIM * 2u, false);
+    }
+    sync_chip();
+
+    // 2. Router [num_exp, 4096] (Lossless BF16 wfmt=3 when RTR_BF16 set, else BFP8_b wfmt=0) -> group_limited_topk
+    const uint32_t rtr_wfmt = (ld.flags & LING_LAYER_FLAG_RTR_BF16) ? 3u : 0u;
+    ling_mvmul_generic(ld.router_w_addr, num_exp, LING_FW_DIM, kMoeL1HNorm, kMoeL1RtrLogits,
+                       false, false, rtr_wfmt);
+    if (rank == 0u) {
+        auto *rr = (LingRouterResult *)LING_L1_SCALAR_ADDR;
+        float rtr_scale = 2.5f;
+        if (ld.router_scale_bits != 0u) {
+            const uint32_t sb = ld.router_scale_bits;
+            memcpy(&rtr_scale, &sb, 4u);
+        }
+        ling_router_group_topk_o2((const float *)kMoeL1RtrLogits, (const float *)kMoeL1RtrBias,
+                                  num_exp, n_group, topk_grp, top_k, rtr_scale, rr->picks, rr->weights);
+        rr->num_active = top_k;
+        uint32_t miss = 0u;
+        const auto *tbl = (const uint32_t *)kMoeL1ExpTbl;
+        for (uint32_t k = 0u; k < top_k; ++k) {
+            const uint32_t sl = tbl[rr->picks[k]];
+            rr->exp_slots[k] = sl;
+            if (sl == 0u) miss |= (1u << k);
+        }
+        rr->miss_mask = miss;
+        step_mb().aux0 = (miss != 0u) ? 1u : 0u;
+        step_mb().aux1 = miss;
+        FENCE();
+        noc0_mcast_all(LING_L1_SCALAR_ADDR, LING_L1_SCALAR_ADDR, sizeof(LingRouterResult), false);
+    }
+    sync_chip();
+
+    // Cold-miss handoff: if any picked expert is not resident in GDDR6, return immediately so host
+    // uploads only the missing expert(s) into the GDDR6 LRU ring and calls LING_OP_MOE_EXEC!
+    if (((const volatile LingRouterResult *)LING_L1_SCALAR_ADDR)->miss_mask != 0u) {
+        return;
+    }
+    ling_run_moe_exec_body(layer_idx);
+}
+
+// Phase 2 after host resolves cold-miss expert slots in LingRouterResult::exp_slots[] on Lead Core 0.
+[[gnu::noinline, gnu::optimize("Os")]] static void ling_run_moe_exec(uint32_t layer_idx) {
+    const volatile LingDecodeConfig &c = cfg_ro();
+    if (c.core_rank == 0u) {
+        noc0_mcast_all(LING_L1_SCALAR_ADDR, LING_L1_SCALAR_ADDR, sizeof(LingRouterResult), false);
+        step_mb().aux0 = 0u;
+        step_mb().aux1 = 0u;
+        FENCE();
+    }
+    sync_chip();
+    ling_run_moe_exec_body(layer_idx);
 }
 
 // Dense FFN (L0..L3): [2560, 4096]/chip BFP8_b gate/up -> SwiGLU -> [4096, 2560]/chip BFP8_b down -> AR + residual.

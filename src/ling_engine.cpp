@@ -1,0 +1,1190 @@
+// SPDX-FileCopyrightText: 2026 Tenstorrent USA, Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+#include "ling_engine.h"
+#include "ling_pack.h"
+#include "requant.h"
+
+#include <algorithm>
+#include <cerrno>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <fcntl.h>
+#include <fstream>
+#include <sstream>
+#include <stdexcept>
+#include <thread>
+#include <unistd.h>
+
+namespace ling {
+
+namespace {
+
+alignas(16) const uint8_t kBriscLingBin[] = {
+#include "brisc_ling_dec.inc"
+};
+alignas(16) const uint8_t kWorkerLingNcriscBin[] = {
+#include "worker_ling_dec_ncrisc.inc"
+};
+alignas(16) const uint8_t kWorkerLingTrisc0Bin[] = {
+#include "worker_ling_dec_trisc0.inc"
+};
+alignas(16) const uint8_t kWorkerLingTrisc1Bin[] = {
+#include "worker_ling_dec_trisc1.inc"
+};
+alignas(16) const uint8_t kWorkerLingTrisc2Bin[] = {
+#include "worker_ling_dec_trisc2.inc"
+};
+
+inline uint32_t align64(uint32_t v) noexcept { return (v + 63u) & ~63u; }
+inline uint16_t f2bf(float x) noexcept { return ds_math::f32_to_bf16(x); }
+inline float bf2f(uint16_t b) noexcept { return ds_math::bf16_to_f32(b); }
+
+void pread_exact(int fd, uint64_t off, void *dst, size_t n) {
+    auto *p = static_cast<uint8_t *>(dst);
+    size_t got = 0u;
+    while (got < n) {
+        const ssize_t r = ::pread(fd, p + got, n - got, static_cast<off_t>(off + got));
+        if (r <= 0) throw std::runtime_error(std::string("pread failed: ") + std::strerror(errno));
+        got += size_t(r);
+    }
+}
+
+std::unordered_map<std::string, LingIndexEntry> load_tsv(const std::string &path) {
+    std::unordered_map<std::string, LingIndexEntry> m;
+    std::ifstream in(path);
+    if (!in) return m;
+    std::string line;
+    while (std::getline(in, line)) {
+        if (line.empty()) continue;
+        std::istringstream ss(line);
+        std::string name;
+        LingIndexEntry e{};
+        if (ss >> name >> e.kind >> e.dtype >> e.ndim >> e.d0 >> e.d1 >> e.d2 >> e.offset >> e.bytes) {
+            m[name] = e;
+        }
+    }
+    return m;
+}
+
+void unpack_bfp8_strip_f32(const uint8_t *strip, uint32_t cols, float *dst_16xcols) {
+    const uint32_t k_tiles = cols >> 4u;
+    for (uint32_t first_t = 0u; first_t < k_tiles; first_t += 128u) {
+        const uint32_t ct = std::min(128u, k_tiles - first_t);
+        const uint8_t *e_ptr = strip + size_t(first_t) * 272u;
+        const uint8_t *d_ptr = e_ptr + size_t(ct) * 16u;
+        for (uint32_t lt = 0u; lt < ct; ++lt) {
+            const uint32_t k0 = (first_t + lt) << 4u;
+            for (uint32_t r = 0u; r < 16u; ++r) {
+                const uint8_t exp = e_ptr[size_t(lt) * 16u + r];
+                float *out = dst_16xcols + size_t(r) * cols + k0;
+                if (exp == 0u) {
+                    std::memset(out, 0, 16u * sizeof(float));
+                    continue;
+                }
+                const float sc = std::ldexp(1.0f, int(exp) - 133);
+                const uint8_t *dat = d_ptr + (size_t(lt) * 16u + r) * 16u;
+                for (uint32_t i = 0u; i < 16u; ++i) {
+                    const uint8_t b = dat[i];
+                    const float v = float(b & 0x7Fu) * sc;
+                    out[i] = (b & 0x80u) ? -v : v;
+                }
+            }
+        }
+    }
+}
+
+void upload_bfp8_raw_strips(TtQb2Session &sess, size_t chip, uint32_t dram_addr, const uint8_t *strips,
+                            uint32_t rows, uint32_t cols) {
+    const uint32_t n_strips = rows >> 4u;
+    const uint32_t strip_b = cols * 17u;
+    const uint32_t max_per_ch = (n_strips + 7u) >> 3u;
+    std::vector<uint8_t> ch_buf[8];
+    for (uint32_t ch = 0u; ch < 8u; ++ch) ch_buf[ch].assign(size_t(max_per_ch) * strip_b, 0u);
+    for (uint32_t s = 0u; s < n_strips; ++s) {
+        std::memcpy(ch_buf[s & 7u].data() + size_t(s >> 3u) * strip_b, strips + size_t(s) * strip_b, strip_b);
+    }
+    for (uint32_t ch = 0u; ch < 8u; ++ch) {
+        if (!ch_buf[ch].empty()) sess.write_dram(chip, ch, dram_addr, ch_buf[ch].data(), ch_buf[ch].size());
+    }
+}
+
+void upload_raw_bf16_as_tensix_striped(TtQb2Session &sess, size_t chip, uint32_t dram_addr, const uint16_t *mat_bf16,
+                                       uint32_t rows, uint32_t cols) {
+    const uint32_t n_strips = rows >> 4u;
+    const uint32_t strip_b = cols * 32u;
+    const uint32_t max_per_ch = (n_strips + 7u) >> 3u;
+    std::vector<uint8_t> ch_buf[8];
+    for (uint32_t ch = 0u; ch < 8u; ++ch) ch_buf[ch].assign(size_t(max_per_ch) * strip_b, 0u);
+    for (uint32_t s = 0u; s < n_strips; ++s) {
+        pack_bf16_tensix_rows(mat_bf16 + size_t(s * 16u) * cols, cols, ch_buf[s & 7u].data() + size_t(s >> 3u) * strip_b);
+    }
+    for (uint32_t ch = 0u; ch < 8u; ++ch) {
+        if (!ch_buf[ch].empty()) sess.write_dram(chip, ch, dram_addr, ch_buf[ch].data(), ch_buf[ch].size());
+    }
+}
+
+} // namespace
+
+LingEngine::~LingEngine() { shutdown(); }
+
+void LingEngine::shutdown() {
+    if (booted_) {
+        try {
+            run_op_all(LING_OP_STOP, 0u, 0u);
+        } catch (...) {
+        }
+        booted_ = false;
+    }
+    if (opened_) {
+        sess_.close();
+        opened_ = false;
+    }
+    if (embed_fd_ >= 0) {
+        ::close(embed_fd_);
+        embed_fd_ = -1;
+    }
+}
+
+void LingEngine::run_op_all(uint32_t op, uint32_t layer_idx, uint32_t pos) {
+    ++step_seq_;
+    LingStepMailbox mb{};
+    mb.go = step_seq_;
+    mb.done = step_seq_ - 1u;
+    mb.op = op;
+    mb.layer_idx = layer_idx;
+    mb.pos = pos;
+    mb.ready_magic = LING_BOOT_READY_MAGIC;
+    for (size_t r = 0u; r < num_chips_; ++r) {
+        sess_.write_l1(r, lead_[r], LING_L1_STEP_MB_ADDR + 4u, reinterpret_cast<const uint8_t *>(&mb) + 4u,
+                       sizeof(mb) - 4u);
+    }
+    for (size_t r = 0u; r < num_chips_; ++r) {
+        sess_.write_l1_u32(r, lead_[r], LING_L1_STEP_MB_ADDR, step_seq_);
+    }
+
+    const auto t0 = std::chrono::steady_clock::now();
+    const int64_t timeout_ms = is_silicon_ ? 60000 : 180000;
+    for (;;) {
+        bool all = true;
+        for (size_t r = 0u; r < num_chips_; ++r) {
+            if (sess_.read_l1_u32(r, lead_[r], LING_L1_STEP_MB_ADDR + 4u) != step_seq_) {
+                all = false;
+                break;
+            }
+        }
+        if (all) return;
+        if (!is_silicon_) {
+            sess_.sim_clock(16384u);
+        } else {
+            usleep(20);
+        }
+        const auto ms =
+            std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+        if (ms > timeout_ms) {
+            throw std::runtime_error("LingEngine timeout waiting for op " + std::to_string(op) + " layer " +
+                                     std::to_string(layer_idx));
+        }
+    }
+}
+
+bool LingEngine::init(const ling_engine_config_t &cfg, std::string *err) {
+    try {
+        shutdown();
+        if (!cfg.packed_dir || !cfg.packed_dir[0]) {
+            if (err) *err = "packed_dir is required";
+            return false;
+        }
+        const std::string pdir(cfg.packed_dir);
+        num_chips_ = (cfg.num_chips == 0u) ? (cfg.use_sim ? 1u : 4u) : cfg.num_chips;
+        max_context_ = (cfg.max_context == 0u) ? 8192u : cfg.max_context;
+        is_silicon_ = (cfg.use_sim == 0u);
+        const int max_kv_slots = (cfg.max_kv_slots <= 0) ? 8 : cfg.max_kv_slots;
+        kv_slots_.assign(size_t(max_kv_slots), LingKvSnapshot{});
+
+        // 1. Open hardware or simulator session
+        if (is_silicon_) {
+            sess_.open(TtFirmwareBackend::silicon, nullptr, num_chips_);
+            sess_.apply_dvfs(1350u, true);
+            aiclk_mhz_ = sess_.live_aiclk_mhz(0u);
+        } else {
+            const char *sp = (cfg.sim_path && cfg.sim_path[0]) ? cfg.sim_path : "/home/ttuser/work/bfp4-quant/kernel/sim/libttsim.so";
+            sess_.open(TtFirmwareBackend::sim, sp, num_chips_);
+            aiclk_mhz_ = 0u;
+        }
+        opened_ = true;
+
+        // 2. Load backbone_index.tsv & discover model geometry
+        const auto bb_idx = load_tsv(pdir + "/backbone_index.tsv");
+        if (bb_idx.empty()) {
+            if (err) *err = "Cannot open or empty " + pdir + "/backbone_index.tsv";
+            return false;
+        }
+        const int bb_fd = ::open((pdir + "/backbone_4chip.bin").c_str(), O_RDONLY);
+        embed_fd_ = ::open((pdir + "/embed_bf16.bin").c_str(), O_RDONLY);
+        if (bb_fd < 0 || embed_fd_ < 0) {
+            if (bb_fd >= 0) ::close(bb_fd);
+            if (err) *err = "Cannot open backbone_4chip.bin or embed_bf16.bin in " + pdir;
+            return false;
+        }
+        embed_row_buf_.resize(LING_FW_DIM);
+
+        num_layers_ = 0u;
+        for (const auto &[k, v] : bb_idx) {
+            if (k.rfind("model.layers.", 0) == 0) {
+                const size_t dot = k.find('.', 13u);
+                if (dot != std::string::npos) {
+                    const uint32_t li = uint32_t(std::stoul(k.substr(13u, dot - 13u)));
+                    if (li + 1u > num_layers_) num_layers_ = li + 1u;
+                }
+            }
+        }
+        if (num_layers_ == 0u || num_layers_ > 74u) {
+            ::close(bb_fd);
+            if (err) *err = "Unexpected num_layers=" + std::to_string(num_layers_);
+            return false;
+        }
+
+        auto get_ent = [&](const std::unordered_map<std::string, LingIndexEntry> &idx,
+                           const std::string &name) -> const LingIndexEntry & {
+            auto it = idx.find(name);
+            if (it == idx.end()) throw std::runtime_error("Missing tensor: " + name);
+            return it->second;
+        };
+        auto read_raw_f32 = [&](int fd, const std::unordered_map<std::string, LingIndexEntry> &idx,
+                                const std::string &name) -> std::vector<float> {
+            const auto &e = get_ent(idx, name);
+            std::vector<uint8_t> raw(e.bytes);
+            pread_exact(fd, e.offset, raw.data(), raw.size());
+            if (e.dtype == "F32") {
+                std::vector<float> out(e.bytes / 4u);
+                std::memcpy(out.data(), raw.data(), e.bytes);
+                return out;
+            }
+            std::vector<float> out(e.bytes / 2u);
+            const auto *bf = reinterpret_cast<const uint16_t *>(raw.data());
+            for (size_t i = 0u; i < out.size(); ++i) out[i] = bf2f(bf[i]);
+            return out;
+        };
+
+        const auto &lm_ent = get_ent(bb_idx, "lm_head.weight");
+        vocab_size_ = lm_ent.d0;
+        vocab_chip_ = (num_chips_ == 4u) ? (vocab_size_ / 4u) : vocab_size_;
+
+        is_csa_.assign(num_layers_, 0u);
+        is_moe_.assign(num_layers_, 0u);
+        moe_idx_of_layer_.assign(num_layers_, -1);
+        kda_layers_.clear();
+        csa_layers_.clear();
+        num_kda_layers_ = 0u;
+        num_csa_layers_ = 0u;
+        num_moe_layers_ = 0u;
+        for (uint32_t l = 0u; l < num_layers_; ++l) {
+            const std::string p = "model.layers." + std::to_string(l) + ".";
+            if (bb_idx.count(p + "attention.q_a_proj.weight")) {
+                is_csa_[l] = 1u;
+                csa_layers_.push_back(l);
+                ++num_csa_layers_;
+            } else {
+                kda_layers_.push_back(l);
+                ++num_kda_layers_;
+            }
+            if (bb_idx.count(p + "mlp.gate.weight")) {
+                is_moe_[l] = 1u;
+                moe_idx_of_layer_[l] = int32_t(num_moe_layers_++);
+            }
+        }
+
+        // Check optional DSpark drafter
+        const auto ds_idx = load_tsv(pdir + "/dspark_index.tsv");
+        has_dspark_ = (cfg.enable_dspark != 0u) && !ds_idx.empty();
+        dspark_num_layers_ = 0u;
+        if (has_dspark_) {
+            for (const auto &[k, v] : ds_idx) {
+                if (k.rfind("dspark.layers.", 0) == 0) {
+                    const size_t dot = k.find('.', 14u);
+                    if (dot != std::string::npos) {
+                        const uint32_t li = uint32_t(std::stoul(k.substr(14u, dot - 14u)));
+                        if (li + 1u > dspark_num_layers_) dspark_num_layers_ = li + 1u;
+                    }
+                }
+            }
+            if (dspark_num_layers_ == 0u) has_dspark_ = false;
+        }
+
+        dspark_desc_base_ = num_layers_;
+        lm_head_desc_idx_ = num_layers_ + dspark_num_layers_;
+        if (lm_head_desc_idx_ >= 80u) {
+            ::close(bb_fd);
+            if (err) *err = "Total layer descriptors exceed 80-entry L1 table";
+            return false;
+        }
+        layer_descs_.assign(lm_head_desc_idx_ + 1u, LingLayerDesc{});
+
+        // 3. Monotonic GDDR6 per-channel allocator (starting at 0x01000000)
+        uint32_t dram_cur = 0x01000000u;
+        auto alloc_dram = [&](uint32_t ch_bytes) -> uint32_t {
+            const uint32_t a = dram_cur;
+            dram_cur += align64(ch_bytes);
+            return a;
+        };
+
+        x_dram_addr_ = alloc_dram(LING_FW_DIM * 2u);
+        scratch_dram_addr_ = alloc_dram(std::max<uint32_t>(1u << 20, vocab_chip_ * 4u));
+
+        // Helper: upload BFP8 tensor from packed 4-chip binary file
+        auto upload_packed_bfp8 = [&](int fd, const std::unordered_map<std::string, LingIndexEntry> &idx,
+                                      const std::string &name, uint32_t dram_addr, uint32_t chip_r, uint32_t chip_c) {
+            const auto &e = get_ent(idx, name);
+            const size_t chip_b = size_t(chip_r >> 4u) * size_t(chip_c) * 17u;
+            std::vector<uint8_t> buf(chip_b);
+            const bool repl = (e.kind == "BFP8_REPL");
+            if (repl) {
+                pread_exact(fd, e.offset, buf.data(), chip_b);
+                for (size_t r = 0u; r < num_chips_; ++r) {
+                    upload_bfp8_raw_strips(sess_, r, dram_addr, buf.data(), chip_r, chip_c);
+                }
+            } else {
+                const uint32_t stored_chips = uint32_t(e.bytes / chip_b);
+                for (size_t r = 0u; r < num_chips_; ++r) {
+                    const size_t src_c = (r < stored_chips) ? r : 0u;
+                    pread_exact(fd, e.offset + src_c * chip_b, buf.data(), chip_b);
+                    upload_bfp8_raw_strips(sess_, r, dram_addr, buf.data(), chip_r, chip_c);
+                }
+            }
+        };
+
+        constexpr uint32_t D = LING_FW_DIM;
+        constexpr uint32_t P = LING_FW_KDA_PROJ_CHIP;
+        constexpr uint32_t H = LING_FW_KDA_HEADS_CHIP;
+        constexpr uint32_t HD = LING_FW_KDA_HEAD_DIM;
+        constexpr uint32_t DH = LING_FW_DENSE_HIDDEN_CHIP;
+        constexpr uint32_t MH = LING_FW_MOE_HIDDEN_CHIP;
+        constexpr uint32_t QL = LING_FW_Q_LORA, KVL = LING_FW_KV_LORA, KVD = LING_FW_CSA_KV_DIM;
+        constexpr uint32_t QKD = LING_FW_QK_HEAD_DIM, IH = LING_FW_IDX_HEADS, ID = LING_FW_IDX_DIM;
+
+        std::vector<uint32_t> moe_exp_tbl_addrs;
+        moe_exp_tbl_addrs.reserve(num_moe_layers_);
+
+        // 4. Upload all backbone layers [0 .. num_layers_-1]
+        for (uint32_t l = 0u; l < num_layers_; ++l) {
+            const std::string pref = "model.layers." + std::to_string(l) + ".";
+            LingLayerDesc &ld = layer_descs_[l];
+            ld.layer_idx = l;
+            if (is_csa_[l]) ld.flags |= LING_LAYER_FLAG_CSA;
+            if (is_moe_[l]) ld.flags |= LING_LAYER_FLAG_MOE | LING_LAYER_FLAG_RTR_BF16;
+            if (is_moe_[l] && (l >= 64u || (num_layers_ < 72u && l + 1u == num_layers_))) {
+                ld.flags |= LING_LAYER_FLAG_SWIGLU_CLAMP10;
+            }
+
+            ld.input_norm_addr = alloc_dram(D * 4u);
+            ld.post_norm_addr = alloc_dram(D * 4u);
+            const auto in_nw = read_raw_f32(bb_fd, bb_idx, pref + "input_layernorm.weight");
+            const auto post_nw = read_raw_f32(bb_fd, bb_idx, pref + "post_attention_layernorm.weight");
+            for (size_t r = 0u; r < num_chips_; ++r) {
+                sess_.write_dram(r, 0u, ld.input_norm_addr, in_nw.data(), D * 4u);
+                sess_.write_dram(r, 0u, ld.post_norm_addr, post_nw.data(), D * 4u);
+            }
+
+            if (!is_csa_[l]) {
+                // KDA Attention
+                ld.kda_q_addr = alloc_dram(((P >> 4u) + 7u) / 8u * D * 17u);
+                ld.kda_k_addr = alloc_dram(((P >> 4u) + 7u) / 8u * D * 17u);
+                ld.kda_v_addr = alloc_dram(((P >> 4u) + 7u) / 8u * D * 17u);
+                ld.kda_f_addr = alloc_dram(((P >> 4u) + 7u) / 8u * D * 17u);
+                ld.kda_g_addr = alloc_dram(((P >> 4u) + 7u) / 8u * D * 17u);
+                ld.kda_o_addr = alloc_dram(((D >> 4u) + 7u) / 8u * P * 17u);
+                ld.kda_b_addr = alloc_dram(H * D * 2u);
+                ld.kda_meta_addr = alloc_dram((H + P + HD) * 4u);
+                ld.kda_conv_w_addr = alloc_dram(3u * P * 4u * 4u);
+                ld.kda_conv_st_addr = alloc_dram(3u * 3u * P * 2u);
+                ld.kda_state_addr = alloc_dram(2u * 65536u);
+
+                upload_packed_bfp8(bb_fd, bb_idx, pref + "attention.q_proj.weight", ld.kda_q_addr, P, D);
+                upload_packed_bfp8(bb_fd, bb_idx, pref + "attention.k_proj.weight", ld.kda_k_addr, P, D);
+                upload_packed_bfp8(bb_fd, bb_idx, pref + "attention.v_proj.weight", ld.kda_v_addr, P, D);
+                upload_packed_bfp8(bb_fd, bb_idx, pref + "attention.f_proj.weight", ld.kda_f_addr, P, D);
+                upload_packed_bfp8(bb_fd, bb_idx, pref + "attention.g_proj.weight", ld.kda_g_addr, P, D);
+                upload_packed_bfp8(bb_fd, bb_idx, pref + "attention.o_proj.weight", ld.kda_o_addr, D, P);
+
+                const auto a_log = read_raw_f32(bb_fd, bb_idx, pref + "attention.A_log");
+                const auto dt_b = read_raw_f32(bb_fd, bb_idx, pref + "attention.dt_bias");
+                const auto o_nw = read_raw_f32(bb_fd, bb_idx, pref + "attention.o_norm.weight");
+                const auto q_cw = read_raw_f32(bb_fd, bb_idx, pref + "attention.q_conv1d.weight");
+                const auto k_cw = read_raw_f32(bb_fd, bb_idx, pref + "attention.k_conv1d.weight");
+                const auto v_cw = read_raw_f32(bb_fd, bb_idx, pref + "attention.v_conv1d.weight");
+                const auto &be = get_ent(bb_idx, pref + "attention.b_proj.weight");
+                std::vector<uint16_t> b_bf(be.bytes / 2u);
+                pread_exact(bb_fd, be.offset, b_bf.data(), be.bytes);
+
+                for (size_t r = 0u; r < num_chips_; ++r) {
+                    const size_t hb = (r * H < a_log.size()) ? r * H : 0u;
+                    const size_t pb = (r * P < dt_b.size()) ? r * P : 0u;
+                    sess_.write_dram(r, 0u, ld.kda_b_addr, b_bf.data() + hb * D, H * D * 2u);
+                    std::vector<float> meta;
+                    meta.reserve(H + P + HD);
+                    for (uint32_t h = 0u; h < H; ++h) meta.push_back(std::exp(a_log[hb + h]));
+                    meta.insert(meta.end(), dt_b.begin() + pb, dt_b.begin() + pb + P);
+                    meta.insert(meta.end(), o_nw.begin(), o_nw.end());
+                    sess_.write_dram(r, 0u, ld.kda_meta_addr, meta.data(), meta.size() * 4u);
+
+                    std::vector<float> cw;
+                    cw.reserve(3u * P * 4u);
+                    cw.insert(cw.end(), q_cw.begin() + pb * 4u, q_cw.begin() + (pb + P) * 4u);
+                    cw.insert(cw.end(), k_cw.begin() + pb * 4u, k_cw.begin() + (pb + P) * 4u);
+                    cw.insert(cw.end(), v_cw.begin() + pb * 4u, v_cw.begin() + (pb + P) * 4u);
+                    sess_.write_dram(r, 0u, ld.kda_conv_w_addr, cw.data(), cw.size() * 4u);
+                }
+            } else {
+                // CSA Sparse MLA + 4:1 Gated-Pooling Indexer
+                const uint32_t max_blk = (max_context_ + 3u) >> 2u;
+                ld.csa_qa_addr = alloc_dram(((QL >> 4u) + 7u) / 8u * D * 17u);
+                ld.csa_qb_addr = alloc_dram((((H * QKD) >> 4u) + 7u) / 8u * QL * 17u);
+                ld.csa_kva_addr = alloc_dram(((KVD >> 4u) + 7u) / 8u * D * 17u);
+                ld.csa_dense_addr = alloc_dram(((D >> 4u) + 7u) / 8u * P * 17u);
+                ld.csa_meta_addr = alloc_dram(2848u * 4u);
+                ld.csa_wkc_addr = alloc_dram(2u * 131072u);
+                ld.csa_wvc_addr = alloc_dram(2u * 131072u);
+                ld.csa_gproj_addr = alloc_dram(H * D * 2u);
+                ld.csa_idx_wqb_addr = alloc_dram((((IH * ID) >> 4u) + 7u) / 8u * QL * 17u);
+                ld.csa_idx_wk_addr = alloc_dram(ID * D * 2u);
+                ld.csa_idx_wkg_addr = alloc_dram(ID * D * 2u);
+                ld.csa_idx_wp_addr = alloc_dram(IH * D * 2u);
+                ld.csa_kv_cache_addr = alloc_dram(((max_context_ + 7u) / 8u) * KVD * 2u);
+                ld.csa_idx_blk_addr = alloc_dram(((max_blk + 7u) / 8u) * ID * 2u);
+                ld.csa_idx_ring_addr = alloc_dram(2304u);
+
+                upload_packed_bfp8(bb_fd, bb_idx, pref + "attention.q_a_proj.weight", ld.csa_qa_addr, QL, D);
+                upload_packed_bfp8(bb_fd, bb_idx, pref + "attention.q_b_proj.weight", ld.csa_qb_addr, H * QKD, QL);
+                upload_packed_bfp8(bb_fd, bb_idx, pref + "attention.kv_a_proj_with_mqa.weight", ld.csa_kva_addr, KVD, D);
+                upload_packed_bfp8(bb_fd, bb_idx, pref + "attention.dense.weight", ld.csa_dense_addr, D, P);
+                upload_packed_bfp8(bb_fd, bb_idx, pref + "attention.indexer.wq_b.weight", ld.csa_idx_wqb_addr, IH * ID, QL);
+
+                const auto qa_nw = read_raw_f32(bb_fd, bb_idx, pref + "attention.q_a_layernorm.weight");
+                const auto kva_nw = read_raw_f32(bb_fd, bb_idx, pref + "attention.kv_a_layernorm.weight");
+                const auto kn_w = read_raw_f32(bb_fd, bb_idx, pref + "attention.indexer.k_norm.weight");
+                const auto kn_b = read_raw_f32(bb_fd, bb_idx, pref + "attention.indexer.k_norm.bias");
+                const auto ape = read_raw_f32(bb_fd, bb_idx, pref + "attention.indexer.wk_gate_ape");
+                std::vector<float> meta;
+                meta.reserve(2848u);
+                meta.insert(meta.end(), qa_nw.begin(), qa_nw.end());
+                meta.insert(meta.end(), kva_nw.begin(), kva_nw.end());
+                meta.insert(meta.end(), kn_w.begin(), kn_w.end());
+                meta.insert(meta.end(), kn_b.begin(), kn_b.end());
+                meta.insert(meta.end(), ape.begin(), ape.end());
+                for (uint32_t i = 0u; i < 32u; ++i) {
+                    meta.push_back(float(1.0 / std::pow(LING_ROPE_THETA, double(2u * i) / 64.0)));
+                }
+
+                auto read_bf16_raw = [&](const std::string &nm) {
+                    const auto &e = get_ent(bb_idx, nm);
+                    std::vector<uint16_t> v(e.bytes / 2u);
+                    pread_exact(bb_fd, e.offset, v.data(), e.bytes);
+                    return v;
+                };
+                const auto wkc = read_bf16_raw(pref + "attention.w_kc");
+                const auto wvc = read_bf16_raw(pref + "attention.w_vc");
+                const auto gpr = read_bf16_raw(pref + "attention.g_proj.weight");
+                const auto iwk = read_bf16_raw(pref + "attention.indexer.wk.weight");
+                const auto iwkg = read_bf16_raw(pref + "attention.indexer.wk_gate.weight");
+                const auto iwp = read_bf16_raw(pref + "attention.indexer.weights_proj.weight");
+
+                for (size_t r = 0u; r < num_chips_; ++r) {
+                    const size_t hb = (r * H * 65536u < wkc.size()) ? r * H : 0u;
+                    sess_.write_dram(r, 0u, ld.csa_meta_addr, meta.data(), meta.size() * 4u);
+                    for (uint32_t h = 0u; h < H; ++h) {
+                        sess_.write_dram(r, h & 7u, ld.csa_wkc_addr + (h >> 3u) * 131072u,
+                                         wkc.data() + (hb + h) * 65536u, 131072u);
+                        sess_.write_dram(r, h & 7u, ld.csa_wvc_addr + (h >> 3u) * 131072u,
+                                         wvc.data() + (hb + h) * 65536u, 131072u);
+                    }
+                    sess_.write_dram(r, 0u, ld.csa_gproj_addr, gpr.data() + hb * D, H * D * 2u);
+                    sess_.write_dram(r, 0u, ld.csa_idx_wk_addr, iwk.data(), iwk.size() * 2u);
+                    sess_.write_dram(r, 0u, ld.csa_idx_wkg_addr, iwkg.data(), iwkg.size() * 2u);
+                    sess_.write_dram(r, 0u, ld.csa_idx_wp_addr, iwp.data(), iwp.size() * 2u);
+                }
+            }
+
+            if (!is_moe_[l]) {
+                // Dense FFN (L0..L3)
+                ld.shared_w1_addr = alloc_dram(((DH >> 4u) + 7u) / 8u * D * 17u);
+                ld.shared_w3_addr = alloc_dram(((DH >> 4u) + 7u) / 8u * D * 17u);
+                ld.shared_w2_addr = alloc_dram(((D >> 4u) + 7u) / 8u * DH * 17u);
+                upload_packed_bfp8(bb_fd, bb_idx, pref + "mlp.gate_proj.weight", ld.shared_w1_addr, DH, D);
+                upload_packed_bfp8(bb_fd, bb_idx, pref + "mlp.up_proj.weight", ld.shared_w3_addr, DH, D);
+                upload_packed_bfp8(bb_fd, bb_idx, pref + "mlp.down_proj.weight", ld.shared_w2_addr, D, DH);
+            } else {
+                // 512-Expert MoE + Shared Expert + Lossless BF16 Router
+                ld.router_w_addr = alloc_dram(((LING_FW_NUM_EXPERTS >> 4u) + 7u) / 8u * D * 32u);
+                ld.router_bias_addr = alloc_dram(LING_FW_NUM_EXPERTS * 4u);
+                ld.shared_w1_addr = alloc_dram(3u * D * 17u);
+                ld.shared_w3_addr = alloc_dram(3u * D * 17u);
+                ld.shared_w2_addr = alloc_dram(32u * MH * 17u);
+                ld.exp_table_addr = alloc_dram(LING_FW_NUM_EXPERTS * 4u);
+                moe_exp_tbl_addrs.push_back(ld.exp_table_addr);
+
+                const auto &ge = get_ent(bb_idx, pref + "mlp.gate.weight");
+                std::vector<uint16_t> gw(ge.bytes / 2u);
+                pread_exact(bb_fd, ge.offset, gw.data(), ge.bytes);
+                const auto gb = read_raw_f32(bb_fd, bb_idx, pref + "mlp.gate.expert_bias");
+                for (size_t r = 0u; r < num_chips_; ++r) {
+                    upload_raw_bf16_as_tensix_striped(sess_, r, ld.router_w_addr, gw.data(), LING_FW_NUM_EXPERTS, D);
+                    sess_.write_dram(r, 0u, ld.router_bias_addr, gb.data(), LING_FW_NUM_EXPERTS * 4u);
+                }
+                upload_packed_bfp8(bb_fd, bb_idx, pref + "mlp.shared_experts.gate_proj.weight", ld.shared_w1_addr, MH, D);
+                upload_packed_bfp8(bb_fd, bb_idx, pref + "mlp.shared_experts.up_proj.weight", ld.shared_w3_addr, MH, D);
+                upload_packed_bfp8(bb_fd, bb_idx, pref + "mlp.shared_experts.down_proj.weight", ld.shared_w2_addr, D, MH);
+            }
+        }
+
+        // 5. Final RMSNorm + TP4 LM Head descriptor
+        {
+            LingLayerDesc &lm = layer_descs_[lm_head_desc_idx_];
+            lm.layer_idx = lm_head_desc_idx_;
+            lm.input_norm_addr = alloc_dram(D * 4u);
+            lm.lm_head_rows_chip = vocab_chip_;
+            lm.lm_head_w_addr = alloc_dram(((vocab_chip_ >> 4u) + 7u) / 8u * D * 17u);
+            const auto fnw = read_raw_f32(bb_fd, bb_idx, "model.norm.weight");
+            for (size_t r = 0u; r < num_chips_; ++r) {
+                sess_.write_dram(r, 0u, lm.input_norm_addr, fnw.data(), D * 4u);
+            }
+            upload_packed_bfp8(bb_fd, bb_idx, "lm_head.weight", lm.lm_head_w_addr, vocab_chip_, D);
+        }
+        ::close(bb_fd);
+
+        // 6. Optional Official DSpark 3-Layer MLA + 128E Top-4 Drafter (100% GDDR6-resident!)
+        if (has_dspark_) {
+            const int ds_fd = ::open((pdir + "/dspark_4chip.bin").c_str(), O_RDONLY);
+            if (ds_fd < 0) {
+                has_dspark_ = false;
+            } else {
+                auto read_bf16_ds = [&](const std::string &nm) {
+                    const auto &e = get_ent(ds_idx, nm);
+                    std::vector<uint16_t> v(e.bytes / 2u);
+                    pread_exact(ds_fd, e.offset, v.data(), e.bytes);
+                    return v;
+                };
+                dspark_target_proj_ = read_bf16_ds("dspark.target_proj.weight");
+                dspark_target_norm_ = read_raw_f32(ds_fd, ds_idx, "dspark.target_norm.weight");
+                dspark_final_norm_ = read_raw_f32(ds_fd, ds_idx, "dspark.final_layernorm.weight");
+                dspark_markov_w1_ = read_bf16_ds("dspark.markov_head.markov_w1.weight");
+                dspark_markov_w2_ = read_bf16_ds("dspark.markov_head.markov_w2.weight");
+                dspark_conf_w_ = read_raw_f32(ds_fd, ds_idx, "dspark.confidence_head.proj.weight");
+                const auto cb = read_raw_f32(ds_fd, ds_idx, "dspark.confidence_head.proj.bias");
+                dspark_conf_b_ = cb.empty() ? 0.0f : cb[0];
+
+                if (num_layers_ >= 72u) {
+                    tap_layers_[0] = 55u; tap_layers_[1] = 63u; tap_layers_[2] = 71u;
+                } else {
+                    tap_layers_[0] = (num_layers_ >= 3u) ? (num_layers_ - 3u) : 0u;
+                    tap_layers_[1] = (num_layers_ >= 2u) ? (num_layers_ - 2u) : 0u;
+                    tap_layers_[2] = num_layers_ - 1u;
+                }
+                for (int t = 0; t < 3; ++t) tap_hidden_[t].assign(D, 0.0f);
+
+                std::vector<uint32_t> ds_exp_tbls;
+                for (uint32_t dl = 0u; dl < dspark_num_layers_; ++dl) {
+                    const std::string pref = "dspark.layers." + std::to_string(dl) + ".";
+                    LingLayerDesc &ld = layer_descs_[dspark_desc_base_ + dl];
+                    ld.layer_idx = dspark_desc_base_ + dl;
+                    ld.flags = LING_LAYER_FLAG_CSA | LING_LAYER_FLAG_NO_INDEXER | LING_LAYER_FLAG_MOE |
+                               LING_LAYER_FLAG_RTR_BF16 | LING_LAYER_FLAG_DSPARK_MOE;
+                    ld.swa_window = LING_DSPARK_SWA;
+                    const float ds_scale = 1.0f;
+                    std::memcpy(&ld.router_scale_bits, &ds_scale, 4u);
+
+                    ld.input_norm_addr = alloc_dram(D * 4u);
+                    ld.post_norm_addr = alloc_dram(D * 4u);
+                    ld.csa_qa_addr = alloc_dram(((QL >> 4u) + 7u) / 8u * D * 17u);
+                    ld.csa_qb_addr = alloc_dram((((H * QKD) >> 4u) + 7u) / 8u * QL * 17u);
+                    ld.csa_kva_addr = alloc_dram(((KVD >> 4u) + 7u) / 8u * D * 17u);
+                    ld.csa_dense_addr = alloc_dram(((D >> 4u) + 7u) / 8u * P * 17u);
+                    ld.csa_meta_addr = alloc_dram(2848u * 4u);
+                    ld.csa_wkc_addr = alloc_dram(2u * 131072u);
+                    ld.csa_wvc_addr = alloc_dram(2u * 131072u);
+                    ld.csa_gproj_addr = alloc_dram(H * D * 2u);
+                    ld.csa_kv_cache_addr = alloc_dram(((max_context_ + 7u) / 8u) * KVD * 2u);
+                    ld.router_w_addr = alloc_dram(((128u >> 4u) + 7u) / 8u * D * 32u);
+                    ld.router_bias_addr = alloc_dram(128u * 4u);
+                    ld.shared_w1_addr = alloc_dram(3u * D * 17u);
+                    ld.shared_w3_addr = alloc_dram(3u * D * 17u);
+                    ld.shared_w2_addr = alloc_dram(32u * MH * 17u);
+                    ld.exp_table_addr = alloc_dram(128u * 4u);
+                    ds_exp_tbls.push_back(ld.exp_table_addr);
+
+                    const auto in_nw = read_raw_f32(ds_fd, ds_idx, pref + "input_layernorm.weight");
+                    const auto post_nw = read_raw_f32(ds_fd, ds_idx, pref + "post_attention_layernorm.weight");
+                    const auto qa_nw = read_raw_f32(ds_fd, ds_idx, pref + "attention.q_a_layernorm.weight");
+                    const auto kva_nw = read_raw_f32(ds_fd, ds_idx, pref + "attention.kv_a_layernorm.weight");
+                    std::vector<float> meta(2848u, 0.0f);
+                    std::memcpy(meta.data(), qa_nw.data(), QL * 4u);
+                    std::memcpy(meta.data() + QL, kva_nw.data(), KVL * 4u);
+                    for (uint32_t i = 0u; i < 32u; ++i) {
+                        meta[QL + KVL + 2u * ID + 4u * ID + i] =
+                            float(1.0 / std::pow(LING_ROPE_THETA, double(2u * i) / 64.0));
+                    }
+
+                    upload_packed_bfp8(ds_fd, ds_idx, pref + "attention.q_a_proj.weight", ld.csa_qa_addr, QL, D);
+                    upload_packed_bfp8(ds_fd, ds_idx, pref + "attention.q_b_proj.weight", ld.csa_qb_addr, H * QKD, QL);
+                    upload_packed_bfp8(ds_fd, ds_idx, pref + "attention.kv_a_proj_with_mqa.weight", ld.csa_kva_addr, KVD, D);
+                    upload_packed_bfp8(ds_fd, ds_idx, pref + "attention.dense.weight", ld.csa_dense_addr, D, P);
+                    upload_packed_bfp8(ds_fd, ds_idx, pref + "mlp.shared_experts.gate_proj.weight", ld.shared_w1_addr, MH, D);
+                    upload_packed_bfp8(ds_fd, ds_idx, pref + "mlp.shared_experts.up_proj.weight", ld.shared_w3_addr, MH, D);
+                    upload_packed_bfp8(ds_fd, ds_idx, pref + "mlp.shared_experts.down_proj.weight", ld.shared_w2_addr, D, MH);
+
+                    // Split kv_b_proj [4096/chip, 512] BFP8 into absorbed w_kc[16, 128, 512] & w_vc[16, 512, 128] BF16!
+                    const auto &kvb = get_ent(ds_idx, pref + "attention.kv_b_proj.weight");
+                    const uint32_t kvb_r_chip = H * 256u; // 4096
+                    const size_t kvb_chip_b = size_t(kvb_r_chip >> 4u) * KVL * 17u;
+                    const uint32_t stored_c = uint32_t(kvb.bytes / kvb_chip_b);
+                    std::vector<uint8_t> kvb_raw(kvb_chip_b);
+                    std::vector<float> kvb_f32(size_t(kvb_r_chip) * KVL);
+                    std::vector<uint16_t> wkc_h(128u * KVL), wvc_h(KVL * 128u);
+
+                    const auto gpr = read_bf16_ds(pref + "attention.g_proj.weight");
+                    const auto gw = read_bf16_ds(pref + "mlp.gate.weight");
+                    const auto gb = read_raw_f32(ds_fd, ds_idx, pref + "mlp.gate.expert_bias");
+
+                    for (size_t r = 0u; r < num_chips_; ++r) {
+                        sess_.write_dram(r, 0u, ld.input_norm_addr, in_nw.data(), D * 4u);
+                        sess_.write_dram(r, 0u, ld.post_norm_addr, post_nw.data(), D * 4u);
+                        sess_.write_dram(r, 0u, ld.csa_meta_addr, meta.data(), meta.size() * 4u);
+                        const size_t hb = (r * H * D < gpr.size()) ? r * H : 0u;
+                        sess_.write_dram(r, 0u, ld.csa_gproj_addr, gpr.data() + hb * D, H * D * 2u);
+                        upload_raw_bf16_as_tensix_striped(sess_, r, ld.router_w_addr, gw.data(), 128u, D);
+                        sess_.write_dram(r, 0u, ld.router_bias_addr, gb.data(), 128u * 4u);
+
+                        const size_t sc = (r < stored_c) ? r : 0u;
+                        pread_exact(ds_fd, kvb.offset + sc * kvb_chip_b, kvb_raw.data(), kvb_chip_b);
+                        for (uint32_t s = 0u; s < (kvb_r_chip >> 4u); ++s) {
+                            unpack_bfp8_strip_f32(kvb_raw.data() + size_t(s) * KVL * 17u, KVL,
+                                                  kvb_f32.data() + size_t(s * 16u) * KVL);
+                        }
+                        for (uint32_t h = 0u; h < H; ++h) {
+                            const float *hk = kvb_f32.data() + size_t(h * 256u) * KVL;
+                            const float *hv = kvb_f32.data() + size_t(h * 256u + 128u) * KVL;
+                            for (uint32_t i = 0u; i < 128u * KVL; ++i) wkc_h[i] = f2bf(hk[i]);
+                            for (uint32_t k = 0u; k < KVL; ++k) {
+                                for (uint32_t d = 0u; d < 128u; ++d) wvc_h[k * 128u + d] = f2bf(hv[d * KVL + k]);
+                            }
+                            sess_.write_dram(r, h & 7u, ld.csa_wkc_addr + (h >> 3u) * 131072u, wkc_h.data(), 131072u);
+                            sess_.write_dram(r, h & 7u, ld.csa_wvc_addr + (h >> 3u) * 131072u, wvc_h.data(), 131072u);
+                        }
+                    }
+                }
+                ::close(ds_fd);
+
+                // Pin 100% of DSpark's 128E/layer experts directly in GDDR6!
+                const uint32_t ds_total_exp = dspark_num_layers_ * 128u;
+                const uint32_t ds_stride = LingExpertStore::expert_slot_ch_stride(false);
+                LingExpertStoreConfig dsc{};
+                dsc.experts_bin_path = pdir + "/dspark_experts_kbfp4.bin";
+                dsc.num_chips = num_chips_;
+                dsc.num_moe_layers = dspark_num_layers_;
+                dsc.experts_per_layer = 128u;
+                dsc.dram_pool_base = dram_cur;
+                dsc.pinned_slots = ds_total_exp;
+                dsc.lru_slots = 0u;
+                dram_cur += align64(ds_total_exp * ds_stride);
+                if (!dspark_expert_store_.init(sess_, dsc, ds_exp_tbls, err)) return false;
+            }
+        }
+
+        // 7. Initialize Zero-Swap Hybrid GDDR6 + DDR5 Expert Store for Backbone MoE layers
+        if (num_moe_layers_ > 0u) {
+            const uint32_t stride = LingExpertStore::expert_slot_ch_stride(false);
+            const uint32_t lru_slots = (cfg.lru_expert_slots == 0u) ? 64u : cfg.lru_expert_slots;
+            uint32_t pinned_slots = cfg.pinned_expert_slots;
+            if (pinned_slots == 0u) {
+                // Auto-fit into 3.75 GiB/ch usable GDDR6 (30.0 GiB/chip across 8 ch, keeping 1 GiB safety margin)
+                const uint32_t max_ch_addr = is_silicon_ ? 0xF0000000u : 0x08000000u;
+                const uint32_t avail_ch = (max_ch_addr > dram_cur) ? (max_ch_addr - dram_cur) : 0u;
+                const uint32_t max_slots = avail_ch / stride;
+                pinned_slots = (max_slots > lru_slots) ? std::min(max_slots - lru_slots, num_moe_layers_ * LING_NUM_EXPERTS) : 0u;
+            }
+            LingExpertStoreConfig ec{};
+            ec.experts_bin_path = pdir + "/experts_kbfp4.bin";
+            ec.num_chips = num_chips_;
+            ec.num_moe_layers = num_moe_layers_;
+            ec.experts_per_layer = LING_NUM_EXPERTS;
+            ec.dram_pool_base = dram_cur;
+            ec.pinned_slots = pinned_slots;
+            ec.lru_slots = lru_slots;
+            if (!expert_store_.init(sess_, ec, moe_exp_tbl_addrs, err)) return false;
+        }
+
+        // 8. Boot persistent 5-RISC (+ ERISC1 on 4-chip silicon) overlay across all chips!
+        std::vector<std::vector<uint32_t>> core_coords(num_chips_);
+        std::vector<std::vector<uint8_t>> per_chip_cfgs(num_chips_);
+        sess_.hold_all_brisc();
+        for (size_t r = 0u; r < num_chips_; ++r) {
+            const auto &g = sess_.grid(r);
+            lead_[r] = g.coords[0];
+            core_coords[r] = g.coords;
+            per_chip_cfgs[r].resize(g.coords.size() * sizeof(LingDecodeConfig), 0u);
+            const uint32_t y0 = g.rows.front();
+            const uint32_t y1 = g.rows.back();
+            for (size_t ti = 0u; ti < g.coords.size(); ++ti) {
+                LingDecodeConfig c{};
+                c.core_rank = uint32_t(ti);
+                c.num_cores = uint32_t(g.coords.size());
+                c.chip_rank = uint32_t(r);
+                c.num_chips = num_chips_;
+                c.my_coord = g.coords[ti];
+                c.lead_coord = lead_[r];
+                c.lead_noc1_coord = lead_[r];
+                c.is_silicon = is_silicon_ ? 1u : 0u;
+                for (uint32_t ch = 0u; ch < 8u; ++ch) {
+                    c.dram_noc0[ch] = TtQb2Session::dram_noc0_coord(ch, g.coords[ti] >> 6u);
+                    c.dram_noc1[ch] = TtQb2Session::dram_noc1_coord(ch);
+                }
+                for (uint32_t l = 0u; l < 4u; ++l) c.eth_noc1[l] = g.eth_coords[l];
+                c.num_rects = uint32_t(std::min<size_t>(g.col_runs.size(), 4u));
+                for (uint32_t ri = 0u; ri < c.num_rects; ++ri) {
+                    c.rects[ri][0] = g.col_runs[ri].first;
+                    c.rects[ri][1] = y0;
+                    c.rects[ri][2] = g.col_runs[ri].second;
+                    c.rects[ri][3] = y1;
+                }
+                for (size_t cj = 0u; cj < g.coords.size() && cj < LING_FW_MAX_CORES; ++cj) c.all_coords[cj] = g.coords[cj];
+                c.x_dram_addr = x_dram_addr_;
+                c.scratch_dram_addr = scratch_dram_addr_;
+                std::memcpy(per_chip_cfgs[r].data() + ti * sizeof(LingDecodeConfig), &c, sizeof(c));
+            }
+            sess_.load_l1_all_cores(r, LING_L1_NCRISC_ADDR, kWorkerLingNcriscBin, sizeof(kWorkerLingNcriscBin));
+            sess_.load_l1_all_cores(r, LING_L1_TRISC0_ADDR, kWorkerLingTrisc0Bin, sizeof(kWorkerLingTrisc0Bin));
+            sess_.load_l1_all_cores(r, LING_L1_TRISC1_ADDR, kWorkerLingTrisc1Bin, sizeof(kWorkerLingTrisc1Bin));
+            sess_.load_l1_all_cores(r, LING_L1_TRISC2_ADDR, kWorkerLingTrisc2Bin, sizeof(kWorkerLingTrisc2Bin));
+            sess_.multicast_l1(r, LING_L1_LAYER_DESC_ADDR, layer_descs_.data(),
+                               layer_descs_.size() * sizeof(LingLayerDesc));
+        }
+
+        sess_.fast_boot_image(kBriscLingBin, sizeof(kBriscLingBin), LING_L1_STEP_MB_ADDR, 0x1800u,
+                              LING_L1_CFG_ADDR, sizeof(LingDecodeConfig), core_coords, per_chip_cfgs,
+                              LING_L1_STEP_MB_ADDR, sizeof(LingStepMailbox), 0u,
+                              (is_silicon_ && num_chips_ == 4u) ? lead_ : nullptr, LING_L1_ETH_DONE_ADDR);
+
+        const auto t0 = std::chrono::steady_clock::now();
+        for (;;) {
+            bool all = true;
+            for (size_t r = 0u; r < num_chips_; ++r) {
+                if (sess_.read_l1_u32(r, lead_[r], LING_L1_STEP_MB_ADDR + uint32_t(offsetof(LingStepMailbox, ready_magic))) !=
+                    LING_BOOT_READY_MAGIC) {
+                    all = false;
+                    break;
+                }
+            }
+            if (all) break;
+            if (!is_silicon_) sess_.sim_clock(4096u);
+            else usleep(50);
+            if (std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count() > 30000) {
+                if (err) *err = "Timeout waiting for LING_BOOT_READY_MAGIC";
+                return false;
+            }
+        }
+        booted_ = true;
+        step_seq_ = 0u;
+        reset();
+        return true;
+    } catch (const std::exception &ex) {
+        if (err) *err = ex.what();
+        return false;
+    }
+}
+
+void LingEngine::reset() {
+    std::vector<uint8_t> z_st(2u * 65536u, 0u);
+    std::vector<uint8_t> z_cst(3u * 3u * LING_FW_KDA_PROJ_CHIP * 2u, 0u);
+    std::vector<uint8_t> z_ring(2304u, 0u);
+    for (uint32_t l : kda_layers_) {
+        const auto &ld = layer_descs_[l];
+        for (size_t r = 0u; r < num_chips_; ++r) {
+            sess_.write_dram(r, 0u, ld.kda_conv_st_addr, z_cst.data(), z_cst.size());
+            for (uint32_t ch = 0u; ch < 8u; ++ch) sess_.write_dram(r, ch, ld.kda_state_addr, z_st.data(), z_st.size());
+        }
+    }
+    for (uint32_t l : csa_layers_) {
+        const auto &ld = layer_descs_[l];
+        for (size_t r = 0u; r < num_chips_; ++r) {
+            sess_.write_dram(r, 0u, ld.csa_idx_ring_addr, z_ring.data(), z_ring.size());
+        }
+    }
+    cur_pos_ = 0u;
+    dspark_pos_ = 0u;
+    taps_valid_ = false;
+}
+
+int32_t LingEngine::forward_token_internal(int32_t token_id, uint32_t pos, float *out_logits, size_t logits_cap,
+                                           bool capture_taps) {
+    if (token_id < 0 || uint32_t(token_id) >= vocab_size_) {
+        throw std::runtime_error("token_id out of range");
+    }
+    pread_exact(embed_fd_, uint64_t(token_id) * LING_FW_DIM * 2u, embed_row_buf_.data(), LING_FW_DIM * 2u);
+    for (size_t r = 0u; r < num_chips_; ++r) {
+        sess_.write_dram(r, 0u, x_dram_addr_, embed_row_buf_.data(), LING_FW_DIM * 2u);
+    }
+
+    for (uint32_t l = 0u; l < num_layers_; ++l) {
+        run_op_all(is_csa_[l] ? LING_OP_CSA_LAYER : LING_OP_KDA_LAYER, l, pos);
+        if (!is_moe_[l]) {
+            run_op_all(LING_OP_DENSE_FFN, l, pos);
+        } else {
+            run_op_all(LING_OP_MOE_LAYER, l, pos);
+            const uint32_t need_exp =
+                sess_.read_l1_u32(0u, lead_[0], LING_L1_STEP_MB_ADDR + uint32_t(offsetof(LingStepMailbox, aux0)));
+            if (need_exp != 0u) {
+                LingRouterResult rr{};
+                sess_.read_l1(0u, lead_[0], LING_L1_SCALAR_ADDR, &rr, sizeof(rr));
+                expert_store_.resolve_and_fetch(sess_, uint32_t(moe_idx_of_layer_[l]), rr.picks, rr.num_active,
+                                                rr.exp_slots);
+                rr.miss_mask = 0u;
+                for (size_t r = 0u; r < num_chips_; ++r) {
+                    sess_.write_l1(r, lead_[r], LING_L1_SCALAR_ADDR, &rr, sizeof(rr));
+                }
+                run_op_all(LING_OP_MOE_EXEC, l, pos);
+            }
+        }
+        if (capture_taps && has_dspark_) {
+            for (int t = 0; t < 3; ++t) {
+                if (l == tap_layers_[t]) {
+                    sess_.read_dram(0u, 0u, x_dram_addr_, embed_row_buf_.data(), LING_FW_DIM * 2u);
+                    for (uint32_t i = 0u; i < LING_FW_DIM; ++i) tap_hidden_[t][i] = bf2f(embed_row_buf_[i]);
+                }
+            }
+        }
+    }
+    if (capture_taps && has_dspark_) taps_valid_ = true;
+
+    // Final RMSNorm + TP4 LM Head
+    run_op_all(LING_OP_FINAL_LM_HEAD, lm_head_desc_idx_, pos);
+    int32_t best_tok = 0;
+    float best_val = -1.0e30f;
+    for (size_t r = 0u; r < num_chips_; ++r) {
+        const uint32_t local_i =
+            sess_.read_l1_u32(r, lead_[r], LING_L1_STEP_MB_ADDR + uint32_t(offsetof(LingStepMailbox, aux0)));
+        const uint32_t vb =
+            sess_.read_l1_u32(r, lead_[r], LING_L1_STEP_MB_ADDR + uint32_t(offsetof(LingStepMailbox, aux1)));
+        float fv = -1.0e30f;
+        std::memcpy(&fv, &vb, 4u);
+        if (fv > best_val) {
+            best_val = fv;
+            best_tok = int32_t(r * vocab_chip_ + local_i);
+        }
+        if (out_logits && logits_cap > r * vocab_chip_) {
+            const size_t n_copy = std::min<size_t>(vocab_chip_, logits_cap - r * vocab_chip_);
+            sess_.read_dram(r, 0u, scratch_dram_addr_, out_logits + r * vocab_chip_, n_copy * 4u);
+        }
+    }
+    cur_pos_ = pos + 1u;
+    return best_tok;
+}
+
+int32_t LingEngine::decode_step(int32_t token_id, uint32_t pos, float *out_logits, size_t logits_cap) {
+    const auto t0 = std::chrono::steady_clock::now();
+    const int32_t tok = forward_token_internal(token_id, pos, out_logits, logits_cap, has_dspark_);
+    const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    if (sec > 0.0) last_decode_tps_ = 1.0 / sec;
+    return tok;
+}
+
+int32_t LingEngine::prefill(const int32_t *token_ids, size_t num_tokens, float *out_logits, size_t logits_cap,
+                            uint32_t start_pos) {
+    if (!token_ids || num_tokens == 0u) return -1;
+    const auto t0 = std::chrono::steady_clock::now();
+    int32_t last_tok = -1;
+    for (size_t i = 0u; i < num_tokens; ++i) {
+        const bool is_last = (i + 1u == num_tokens);
+        last_tok = forward_token_internal(token_ids[i], start_pos + uint32_t(i), is_last ? out_logits : nullptr,
+                                          is_last ? logits_cap : 0u, is_last && has_dspark_);
+    }
+    const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    if (sec > 0.0) last_prefill_tps_ = double(num_tokens) / sec;
+    return last_tok;
+}
+
+void LingEngine::capture_kda_rollback_state() {
+    rollback_snap_.kda_states.resize(num_chips_ * num_kda_layers_);
+    rollback_snap_.kda_conv_st.resize(num_chips_ * num_kda_layers_);
+    for (size_t r = 0u; r < num_chips_; ++r) {
+        for (uint32_t ki = 0u; ki < num_kda_layers_; ++ki) {
+            const auto &ld = layer_descs_[kda_layers_[ki]];
+            auto &st = rollback_snap_.kda_states[r * num_kda_layers_ + ki];
+            st.resize(16u * 65536u);
+            for (uint32_t ch = 0u; ch < 8u; ++ch) {
+                sess_.read_dram(r, ch, ld.kda_state_addr, st.data() + ch * 2u * 65536u, 2u * 65536u);
+            }
+            auto &cst = rollback_snap_.kda_conv_st[r * num_kda_layers_ + ki];
+            cst.resize(3u * 3u * LING_FW_KDA_PROJ_CHIP * 2u);
+            sess_.read_dram(r, 0u, ld.kda_conv_st_addr, cst.data(), cst.size());
+        }
+    }
+    rollback_snap_.csa_rings.resize(num_csa_layers_);
+    for (uint32_t ci = 0u; ci < num_csa_layers_; ++ci) {
+        rollback_snap_.csa_rings[ci].resize(2304u);
+        sess_.read_dram(0u, 0u, layer_descs_[csa_layers_[ci]].csa_idx_ring_addr,
+                        rollback_snap_.csa_rings[ci].data(), 2304u);
+    }
+}
+
+void LingEngine::restore_kda_rollback_state() {
+    for (size_t r = 0u; r < num_chips_; ++r) {
+        for (uint32_t ki = 0u; ki < num_kda_layers_; ++ki) {
+            const auto &ld = layer_descs_[kda_layers_[ki]];
+            const auto &st = rollback_snap_.kda_states[r * num_kda_layers_ + ki];
+            for (uint32_t ch = 0u; ch < 8u; ++ch) {
+                sess_.write_dram(r, ch, ld.kda_state_addr, st.data() + ch * 2u * 65536u, 2u * 65536u);
+            }
+            const auto &cst = rollback_snap_.kda_conv_st[r * num_kda_layers_ + ki];
+            sess_.write_dram(r, 0u, ld.kda_conv_st_addr, cst.data(), cst.size());
+        }
+    }
+    for (uint32_t ci = 0u; ci < num_csa_layers_; ++ci) {
+        for (size_t r = 0u; r < num_chips_; ++r) {
+            sess_.write_dram(r, 0u, layer_descs_[csa_layers_[ci]].csa_idx_ring_addr,
+                             rollback_snap_.csa_rings[ci].data(), 2304u);
+        }
+    }
+}
+
+void LingEngine::run_dspark_draft_block(int32_t seed_token, uint32_t pos, float conf_thresh,
+                                        std::vector<int32_t> &drafts_out) {
+    drafts_out.clear();
+    if (!has_dspark_ || !taps_valid_) return;
+    constexpr uint32_t D = LING_FW_DIM;
+    constexpr uint32_t MR = LING_DSPARK_MARKOV_RANK; // 256
+
+    // 1. Fuse target tap hidden states [55, 63, 71] via target_proj [4096, 12288] + target_norm + seed embedding
+    std::vector<float> cat(3u * D);
+    for (int t = 0; t < 3; ++t) std::memcpy(cat.data() + size_t(t) * D, tap_hidden_[t].data(), D * 4u);
+    std::vector<float> fused(D, 0.0f);
+    for (uint32_t r = 0u; r < D; ++r) {
+        const uint16_t *wr = dspark_target_proj_.data() + size_t(r) * (3u * D);
+        float acc = 0.0f;
+        for (uint32_t c = 0u; c < 3u * D; ++c) acc += bf2f(wr[c]) * cat[c];
+        fused[r] = acc;
+    }
+    double sq = 0.0;
+    for (float v : fused) sq += double(v) * double(v);
+    const float inv = float(1.0 / std::sqrt(sq / double(D) + 1e-6));
+    pread_exact(embed_fd_, uint64_t(seed_token) * D * 2u, embed_row_buf_.data(), D * 2u);
+    std::vector<uint16_t> ds_x(D);
+    for (uint32_t i = 0u; i < D; ++i) {
+        ds_x[i] = f2bf(fused[i] * inv * dspark_target_norm_[i] + bf2f(embed_row_buf_[i]));
+    }
+
+    // 2. Run 3 DSpark MLA + 128E top-4 layers (100% resident in GDDR6 -> zero host misses!)
+    for (size_t r = 0u; r < num_chips_; ++r) sess_.write_dram(r, 0u, x_dram_addr_, ds_x.data(), D * 2u);
+    for (uint32_t dl = 0u; dl < dspark_num_layers_; ++dl) {
+        const uint32_t li = dspark_desc_base_ + dl;
+        run_op_all(LING_OP_CSA_LAYER, li, pos);
+        run_op_all(LING_OP_MOE_LAYER, li, pos);
+    }
+    dspark_pos_ = pos + 1u;
+
+    // 3. Read DSpark final hidden state + apply dspark.final_layernorm -> Markov + confidence head!
+    sess_.read_dram(0u, 0u, x_dram_addr_, ds_x.data(), D * 2u);
+    std::vector<float> h(D);
+    double hsq = 0.0;
+    for (uint32_t i = 0u; i < D; ++i) { h[i] = bf2f(ds_x[i]); hsq += double(h[i]) * double(h[i]); }
+    const float hinv = float(1.0 / std::sqrt(hsq / double(D) + 1e-6));
+    for (uint32_t i = 0u; i < D; ++i) h[i] = h[i] * hinv * dspark_final_norm_[i];
+
+    // Confidence gate + Markov rank-256 chain up to LING_DSPARK_BLOCK_SIZE (5) draft tokens
+    int32_t prev_tok = seed_token;
+    for (uint32_t k = 0u; k < LING_DSPARK_BLOCK_SIZE; ++k) {
+        const uint16_t *m1 = dspark_markov_w1_.data() + size_t(prev_tok) * MR;
+        // Confidence score = sigmoid(conf_w[0..4095].h + conf_w[4096..4351].m1 + conf_b)
+        float clogit = dspark_conf_b_;
+        for (uint32_t i = 0u; i < D && i < dspark_conf_w_.size(); ++i) clogit += dspark_conf_w_[i] * h[i];
+        for (uint32_t j = 0u; j < MR && (D + j) < dspark_conf_w_.size(); ++j) clogit += dspark_conf_w_[D + j] * bf2f(m1[j]);
+        const float conf = 1.0f / (1.0f + std::exp(-clogit));
+        if (k > 0u && conf < conf_thresh) break;
+
+        // Top-1 next draft token via Markov rank-256 transition score: argmax_v dot(m1[prev], m2[v])
+        float m1f[MR];
+        for (uint32_t j = 0u; j < MR; ++j) m1f[j] = bf2f(m1[j]);
+        int32_t best_v = 0;
+        float best_s = -1.0e30f;
+        for (uint32_t v = 0u; v < vocab_size_; ++v) {
+            const uint16_t *m2 = dspark_markov_w2_.data() + size_t(v) * MR;
+            float s = 0.0f;
+            for (uint32_t j = 0u; j < MR; ++j) s += m1f[j] * bf2f(m2[j]);
+            if (s > best_s) {
+                best_s = s;
+                best_v = int32_t(v);
+            }
+        }
+        drafts_out.push_back(best_v);
+        prev_tok = best_v;
+    }
+}
+
+bool LingEngine::spec_step(int32_t last_token_id, uint32_t pos, float conf_thresh, int32_t *out_tokens,
+                           size_t max_out_tokens, size_t *out_num_accepted) {
+    if (!out_tokens || max_out_tokens == 0u || !out_num_accepted) return false;
+    const auto t0 = std::chrono::steady_clock::now();
+
+    // 1. Run target model on `last_token_id` at `pos` -> guaranteed exact token #0!
+    const int32_t tok0 = forward_token_internal(last_token_id, pos, nullptr, 0u, has_dspark_);
+    out_tokens[0] = tok0;
+    size_t accepted = 1u;
+
+    // 2. If DSpark is enabled and room remains, draft up to 5 tokens and verify with exact KDA/CSA rollback!
+    if (has_dspark_ && max_out_tokens > 1u) {
+        std::vector<int32_t> drafts;
+        run_dspark_draft_block(tok0, pos, conf_thresh, drafts);
+        const size_t n_try = std::min(drafts.size(), max_out_tokens - 1u);
+        int32_t cur_in = tok0;
+        for (size_t i = 0u; i < n_try; ++i) {
+            const int32_t tgt_next = forward_token_internal(cur_in, pos + 1u + uint32_t(i), nullptr, 0u, true);
+            if (tgt_next == drafts[i]) {
+                out_tokens[accepted++] = tgt_next;
+                cur_in = tgt_next;
+            } else {
+                // State after cur_in at pos+1+i IS already the exact state for bonus token tgt_next!
+                out_tokens[accepted++] = tgt_next;
+                break;
+            }
+        }
+    }
+    *out_num_accepted = accepted;
+    const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    if (sec > 0.0) last_decode_tps_ = double(accepted) / sec;
+    return true;
+}
+
+int LingEngine::kv_save_slot(int slot_id, const int32_t *tokens, int n_tokens) {
+    if (slot_id < 0 || size_t(slot_id) >= kv_slots_.size() || n_tokens < 0 || (n_tokens > 0 && !tokens)) return -1;
+    auto &sl = kv_slots_[size_t(slot_id)];
+    sl.valid = true;
+    sl.tokens.assign(tokens, tokens + n_tokens);
+    sl.next_pos = uint32_t(n_tokens);
+
+    // Save KDA FP32 states + rolling conv states per chip
+    sl.kda_states.resize(num_chips_ * num_kda_layers_);
+    sl.kda_conv_st.resize(num_chips_ * num_kda_layers_);
+    for (size_t r = 0u; r < num_chips_; ++r) {
+        for (uint32_t ki = 0u; ki < num_kda_layers_; ++ki) {
+            const auto &ld = layer_descs_[kda_layers_[ki]];
+            auto &st = sl.kda_states[r * num_kda_layers_ + ki];
+            st.resize(16u * 65536u);
+            for (uint32_t ch = 0u; ch < 8u; ++ch) {
+                sess_.read_dram(r, ch, ld.kda_state_addr, st.data() + ch * 2u * 65536u, 2u * 65536u);
+            }
+            auto &cst = sl.kda_conv_st[r * num_kda_layers_ + ki];
+            cst.resize(3u * 3u * LING_FW_KDA_PROJ_CHIP * 2u);
+            sess_.read_dram(r, 0u, ld.kda_conv_st_addr, cst.data(), cst.size());
+        }
+    }
+
+    // Save active CSA KV cache [0..n_tokens) + indexer blocks [0..n_tokens/4) + idx_ring (replicated -> read chip 0)
+    const uint32_t n_toks = uint32_t(n_tokens);
+    const uint32_t n_blks = n_toks >> 2u;
+    for (uint32_t ch = 0u; ch < 8u; ++ch) {
+        sl.csa_kv_ch[ch].resize(num_csa_layers_);
+        sl.csa_blk_ch[ch].resize(num_csa_layers_);
+    }
+    sl.csa_rings.resize(num_csa_layers_);
+    for (uint32_t ci = 0u; ci < num_csa_layers_; ++ci) {
+        const auto &ld = layer_descs_[csa_layers_[ci]];
+        for (uint32_t ch = 0u; ch < 8u; ++ch) {
+            const uint32_t cnt_kv = (n_toks > ch) ? ((n_toks - 1u - ch) / 8u + 1u) : 0u;
+            sl.csa_kv_ch[ch][ci].resize(size_t(cnt_kv) * LING_FW_CSA_KV_DIM * 2u);
+            if (cnt_kv > 0u) sess_.read_dram(0u, ch, ld.csa_kv_cache_addr, sl.csa_kv_ch[ch][ci].data(), sl.csa_kv_ch[ch][ci].size());
+            const uint32_t cnt_blk = (n_blks > ch) ? ((n_blks - 1u - ch) / 8u + 1u) : 0u;
+            sl.csa_blk_ch[ch][ci].resize(size_t(cnt_blk) * LING_FW_IDX_DIM * 2u);
+            if (cnt_blk > 0u) sess_.read_dram(0u, ch, ld.csa_idx_blk_addr, sl.csa_blk_ch[ch][ci].data(), sl.csa_blk_ch[ch][ci].size());
+        }
+        sl.csa_rings[ci].resize(2304u);
+        sess_.read_dram(0u, 0u, ld.csa_idx_ring_addr, sl.csa_rings[ci].data(), 2304u);
+    }
+    return 0;
+}
+
+int LingEngine::kv_load_slot(int slot_id) {
+    if (slot_id < 0 || size_t(slot_id) >= kv_slots_.size()) return -1;
+    const auto &sl = kv_slots_[size_t(slot_id)];
+    if (!sl.valid) return -2;
+
+    for (size_t r = 0u; r < num_chips_; ++r) {
+        for (uint32_t ki = 0u; ki < num_kda_layers_; ++ki) {
+            const auto &ld = layer_descs_[kda_layers_[ki]];
+            const auto &st = sl.kda_states[r * num_kda_layers_ + ki];
+            for (uint32_t ch = 0u; ch < 8u; ++ch) {
+                sess_.write_dram(r, ch, ld.kda_state_addr, st.data() + ch * 2u * 65536u, 2u * 65536u);
+            }
+            const auto &cst = sl.kda_conv_st[r * num_kda_layers_ + ki];
+            sess_.write_dram(r, 0u, ld.kda_conv_st_addr, cst.data(), cst.size());
+        }
+    }
+    for (uint32_t ci = 0u; ci < num_csa_layers_; ++ci) {
+        const auto &ld = layer_descs_[csa_layers_[ci]];
+        for (size_t r = 0u; r < num_chips_; ++r) {
+            for (uint32_t ch = 0u; ch < 8u; ++ch) {
+                if (!sl.csa_kv_ch[ch][ci].empty()) {
+                    sess_.write_dram(r, ch, ld.csa_kv_cache_addr, sl.csa_kv_ch[ch][ci].data(), sl.csa_kv_ch[ch][ci].size());
+                }
+                if (!sl.csa_blk_ch[ch][ci].empty()) {
+                    sess_.write_dram(r, ch, ld.csa_idx_blk_addr, sl.csa_blk_ch[ch][ci].data(), sl.csa_blk_ch[ch][ci].size());
+                }
+            }
+            sess_.write_dram(r, 0u, ld.csa_idx_ring_addr, sl.csa_rings[ci].data(), 2304u);
+        }
+    }
+    cur_pos_ = sl.next_pos;
+    taps_valid_ = false;
+    return int(sl.tokens.size());
+}
+
+int LingEngine::kv_clear_slot(int slot_id) {
+    if (slot_id < 0) {
+        for (auto &sl : kv_slots_) sl = LingKvSnapshot{};
+        return 0;
+    }
+    if (size_t(slot_id) >= kv_slots_.size()) return -1;
+    kv_slots_[size_t(slot_id)] = LingKvSnapshot{};
+    return 0;
+}
+
+int LingEngine::prefill_cached(int slot_id, const int32_t *tokens, int n_tokens, int save_after,
+                               int *out_cached_tokens, ling_step_stats_t *out_stats) {
+    if (!tokens || n_tokens <= 0) return -1;
+    const auto t0 = std::chrono::steady_clock::now();
+    const uint64_t h0 = expert_store_.stats().hits;
+    const uint64_t m0 = expert_store_.stats().misses;
+
+    int cached = 0;
+    if (slot_id >= 0 && size_t(slot_id) < kv_slots_.size() && kv_slots_[size_t(slot_id)].valid) {
+        const auto &st = kv_slots_[size_t(slot_id)].tokens;
+        if (!st.empty() && int(st.size()) < n_tokens &&
+            std::equal(st.begin(), st.end(), tokens)) {
+            if (kv_load_slot(slot_id) == int(st.size())) {
+                cached = int(st.size());
+            }
+        }
+    }
+    if (cached == 0) reset();
+
+    const int suffix = n_tokens - cached;
+    const int32_t next_tok = prefill(tokens + cached, size_t(suffix), nullptr, 0u, uint32_t(cached));
+    if (save_after != 0 && slot_id >= 0 && size_t(slot_id) < kv_slots_.size()) {
+        kv_save_slot(slot_id, tokens, n_tokens);
+    }
+    if (out_cached_tokens) *out_cached_tokens = cached;
+    if (out_stats) {
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        out_stats->wall_ms = ms;
+        out_stats->tokens_per_sec = (ms > 0.0) ? (double(n_tokens) * 1000.0 / ms) : 0.0;
+        out_stats->cached_tokens = cached;
+        out_stats->computed_tokens = suffix;
+        out_stats->aiclk_mhz = aiclk_mhz_;
+        out_stats->expert_hits = uint32_t(expert_store_.stats().hits - h0);
+        out_stats->expert_misses = uint32_t(expert_store_.stats().misses - m0);
+        out_stats->reserved = 0u;
+    }
+    return int(next_tok);
+}
+
+} // namespace ling

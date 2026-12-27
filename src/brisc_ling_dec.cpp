@@ -533,6 +533,53 @@ static inline void disable_dcache_and_sg() {
     }
 }
 
+// Final RMSNorm + TP4 row-sharded BFP8_b lm_head logits -> c.scratch_dram_addr (ch0) + local chip argmax.
+[[gnu::noinline, gnu::optimize("Os")]] static void ling_run_final_lm_head(uint32_t layer_idx) {
+    const volatile LingDecodeConfig &c = cfg_ro();
+    const volatile LingLayerDesc &ld = layer_desc(layer_idx);
+    const uint32_t rank = c.core_rank;
+    const uint32_t total_rows = ld.lm_head_rows_chip;
+    constexpr uint32_t kChunk = 1024u; // 64 strips = 4 KiB FP32 output buffer (64 % 8 == 0 exact 8-ch stripe!)
+    constexpr uint32_t kStripB = LING_FW_DIM_TILES * 272u; // 69,632 B
+
+    if (rank == 0u) {
+        noc0_read_sync(c.dram_noc0[0], c.x_dram_addr, LING_L1_ACT_ADDR, LING_FW_DIM * 2u);
+        noc0_read_sync(c.dram_noc0[0], ld.input_norm_addr, LING_L1_SCRATCH_ADDR, LING_FW_DIM * 4u);
+        ling_rmsnorm_bf16_o2((const uint16_t *)LING_L1_ACT_ADDR, (const float *)LING_L1_SCRATCH_ADDR,
+                             (uint16_t *)(LING_L1_ACT_ADDR + 0x2000u), LING_FW_DIM, 1.0e-6f);
+        FENCE();
+        noc0_mcast_all(LING_L1_ACT_ADDR + 0x2000u, LING_L1_ACT_ADDR + 0x2000u, LING_FW_DIM * 2u, false);
+    }
+    sync_chip();
+
+    float best_v = -1.0e30f;
+    uint32_t best_i = 0u;
+    for (uint32_t r0 = 0u; r0 < total_rows; r0 += kChunk) {
+        const uint32_t sub = ((total_rows - r0) > kChunk) ? kChunk : (total_rows - r0);
+        const uint32_t ch_off = ((r0 >> 4) >> 3) * kStripB;
+        ling_mvmul_generic(ld.lm_head_w_addr + ch_off, sub, LING_FW_DIM,
+                           LING_L1_ACT_ADDR + 0x2000u, LING_L1_SCRATCH_ADDR, false, false, 0u);
+        if (rank == 0u) {
+            noc0_write_sync(c.dram_noc0[0], c.scratch_dram_addr + r0 * 4u, LING_L1_SCRATCH_ADDR, sub * 4u);
+            const auto *lg = (const float *)LING_L1_SCRATCH_ADDR;
+            for (uint32_t i = 0u; i < sub; ++i) {
+                if (lg[i] > best_v) {
+                    best_v = lg[i];
+                    best_i = r0 + i;
+                }
+            }
+        }
+    }
+    if (rank == 0u) {
+        uint32_t vb = 0u;
+        memcpy(&vb, &best_v, 4u);
+        step_mb().aux0 = best_i;
+        step_mb().aux1 = vb;
+        FENCE();
+    }
+    sync_chip();
+}
+
 } // namespace
 
 #include "ling_kda_brisc.h"
@@ -611,6 +658,10 @@ extern "C" [[gnu::optimize("Os")]] void brisc_main() {
             ling_run_moe_layer(layer_idx);
         } else if (op == LING_OP_DENSE_FFN) {
             ling_run_dense_ffn_layer(layer_idx);
+        } else if (op == LING_OP_MOE_EXEC) {
+            ling_run_moe_exec(layer_idx);
+        } else if (op == LING_OP_FINAL_LM_HEAD) {
+            ling_run_final_lm_head(layer_idx);
         }
 
         sync_chip();

@@ -146,7 +146,8 @@ constexpr uint32_t kCsaL1BlkScr  = LING_L1_ACT_ADDR + 0x1C000u; // 128 KiB [0x1C
 
     // 3. Lead Core 0: q_a_layernorm, kv_a_layernorm, RoPE(pos), write KV cache, update 4:1 CSA indexer cache, head gates
     const uint32_t total_toks = pos + 1u;
-    const bool run_sparse_idx = (total_toks >= (LING_FW_IDX_BUDGET + 1u) * LING_FW_IDX_RATIO);
+    const bool no_indexer = (ld.flags & LING_LAYER_FLAG_NO_INDEXER) != 0u;
+    const bool run_sparse_idx = (!no_indexer) && (total_toks >= (LING_FW_IDX_BUDGET + 1u) * LING_FW_IDX_RATIO);
     if (rank == 0u) {
         const auto *qa_nw = (const float *)kCsaL1Meta;
         const auto *kva_nw = qa_nw + LING_FW_Q_LORA;
@@ -181,8 +182,8 @@ constexpr uint32_t kCsaL1BlkScr  = LING_L1_ACT_ADDR + 0x1C000u; // 128 KiB [0x1C
         auto *gp = (float *)kCsaL1Gates;
         for (uint32_t h = 0u; h < LING_FW_CSA_HEADS_CHIP; ++h) gp[h] = ds_math::fast_sigmoid(gp[h]);
 
-        // 4:1 Gated-Pooling Indexer feature cache (wk [128,4096], wk_gate [128,4096] BF16)
-        // idx_ring layout (2,304 B on ch0): raw_k[4][128] BF16 (1024 B) | raw_g[4][128] BF16 (1024 B) | blk_cs[64] FP32 (256 B)
+        // 4:1 Gated-Pooling Indexer feature cache (skipped when NO_INDEXER is set, e.g. DSpark MLA layers)
+        if (!no_indexer) {
         const uint32_t slot = pos & 3u;
         if (slot > 0u) {
             noc0_read_sync(c.dram_noc0[0], ld.csa_idx_ring_addr, kCsaL1IdxRing, 2304u);
@@ -256,6 +257,7 @@ constexpr uint32_t kCsaL1BlkScr  = LING_L1_ACT_ADDR + 0x1C000u; // 128 KiB [0x1C
                                     wp + r0, 16u, LING_FW_DIM);
             }
         }
+        } // !no_indexer
         FENCE();
         noc0_mcast_all(kCsaL1QLoraB, kCsaL1QLoraB, LING_FW_Q_LORA * 2u, false);
     }
@@ -344,11 +346,13 @@ constexpr uint32_t kCsaL1BlkScr  = LING_L1_ACT_ADDR + 0x1C000u; // 128 KiB [0x1C
         }
         sync_chip();
     } else if (rank == 0u) {
+        const uint32_t start_t = (ld.swa_window > 0u && total_toks > ld.swa_window) ? (total_toks - ld.swa_window) : 0u;
+        const uint32_t n_sel = total_toks - start_t;
         auto *sel = (uint32_t *)kCsaL1SelToks;
-        sel[0] = total_toks;
-        for (uint32_t t = 0u; t < total_toks; ++t) sel[1u + t] = t;
+        sel[0] = n_sel;
+        for (uint32_t i = 0u; i < n_sel; ++i) sel[1u + i] = start_t + i;
         FENCE();
-        noc0_mcast_all(kCsaL1SelToks, kCsaL1SelToks, (1u + total_toks) * 4u, false);
+        noc0_mcast_all(kCsaL1SelToks, kCsaL1SelToks, (1u + n_sel) * 4u, false);
     }
     sync_chip();
 
