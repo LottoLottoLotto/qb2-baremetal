@@ -284,6 +284,8 @@ struct ds_engine {
     ds::DsPackedExpertsFile packed;
     ds::DsExpertStore store;
     ds::DsCpuExperts cpu_experts;
+    ds::DsAdaptivePromoter promoter;
+    bool need_prewarm_step = false;
     EngramTables engram_tables;
 
     const uint16_t *embed_bf16 = nullptr;
@@ -675,9 +677,12 @@ struct ds_engine {
                     const uint16_t eid = rout.unique_experts[u];
                     const uint32_t addr = (eid < ds::DS_NUM_ROUTED_EXPERTS) ? slot_tbl[l][eid] : 0u;
                     sin.slot_addrs[u] = addr;
-                    if (addr == 0u && cpu_experts.is_ready()) {
+                    if (addr != 0u) {
+                        store.touch_lru(uint16_t(l), eid);
+                    } else if (cpu_experts.is_ready()) {
                         ds::DsCpuExpertTask &ct = cold_tasks[num_cold++];
                         ct.expert_id = eid;
+                        uint32_t act_rows = 0u;
                         for (uint32_t r = 0u; r < m_rows; ++r) {
                             float w = 0.0f;
                             for (uint32_t k = 0u; k < DS_TOP_K; ++k) {
@@ -686,8 +691,10 @@ struct ds_engine {
                                     break;
                                 }
                             }
+                            if (w != 0.0f) ++act_rows;
                             ct.weights[r] = w;
                         }
+                        promoter.record_miss(uint16_t(l), eid, act_rows);
                     }
                 }
             } else {
@@ -888,6 +895,7 @@ struct ds_engine {
                     } else if (cpu_experts.is_ready()) {
                         ds::DsCpuExpertTask &ct = pf256_cold_tasks[num_cold++];
                         ct.expert_id = eid;
+                        uint32_t act_rows = 0u;
                         for (uint32_t r = 0u; r < total_rows; ++r) {
                             float w = 0.0f;
                             for (uint32_t k = 0u; k < DS_TOP_K; ++k) {
@@ -896,8 +904,10 @@ struct ds_engine {
                                     break;
                                 }
                             }
+                            if (w != 0.0f) ++act_rows;
                             ct.weights[r] = w;
                         }
+                        promoter.record_miss(uint16_t(l), eid, act_rows);
                     }
                 }
             } else {
@@ -1135,9 +1145,12 @@ struct ds_engine {
                     const uint16_t eid = rtr_mb.unique_expert_ids[u];
                     const uint32_t addr = (eid < ds::DS_NUM_ROUTED_EXPERTS) ? slot_tbl[l][eid] : 0u;
                     slot_addrs[u] = addr;
-                    if (addr == 0u && cpu_experts.is_ready()) {
+                    if (addr != 0u) {
+                        store.touch_lru(uint16_t(l), eid);
+                    } else if (cpu_experts.is_ready()) {
                         ds::DsCpuExpertTask &ct = cold_tasks[num_cold++];
                         ct.expert_id = eid;
+                        uint32_t act_rows = 0u;
                         for (uint32_t r = 0u; r < m_rows; ++r) {
                             float w = 0.0f;
                             for (uint32_t k = 0u; k < DS_TOP_K; ++k) {
@@ -1146,8 +1159,10 @@ struct ds_engine {
                                     break;
                                 }
                             }
+                            if (w != 0.0f) ++act_rows;
                             ct.weights[r] = w;
                         }
+                        promoter.record_miss(uint16_t(l), eid, act_rows);
                     }
                 }
             } else {
@@ -1269,6 +1284,13 @@ struct ds_engine {
         for (size_t r = 0; r < nchips; ++r) {
             sess.write_l1(r, lead[r], DS_L1_STEP_MB_ADDR + 8u, reinterpret_cast<const uint8_t *>(&cmd) + 8u, 56u);
             sess.write_l1_u32(r, lead[r], DS_L1_STEP_MB_ADDR, step_seq);
+        }
+        if (has_weights && sess.is_silicon() && promoter.is_ready() && !promoter.is_disabled()) {
+            (void)promoter.pack_top_candidates_until(
+                store, need_prewarm_step ? 32u : 12u, need_prewarm_step ? 2u : 3u, [&]() {
+                    return sess.read_l1_u32(0u, lead[0],
+                                            DS_L1_STEP_MB_ADDR + uint32_t(offsetof(DsStepMailbox, done))) == step_seq;
+                });
         }
         if (!wait_done(sess, lead, nchips, step_seq, sess.is_silicon() ? 30000 : 120000)) {
             throw DsApiError(DS_ERR_DEVICE, "Timeout waiting for DS_OP_STEP_DSPARK");
@@ -1682,11 +1704,11 @@ ds_status_t ds_engine_create(const ds_engine_config_t *cfg, ds_engine_t **out_en
             }
         }
 
-        // Stage-21B: Unlock 512 least-frequently-used fixed slots into dynamic LRU AFTER warm-load /
-        // cache finalize (preserving DsWeightCacheKey!), matching Stage-20B adaptive LRU pool sizing.
+        // Stage-22: Unlock 3,370 tail fixed slots into dynamic LRU AFTER warm-load / cache finalize
+        // (preserving DsWeightCacheKey!), expanding adaptive GDDR6 working set to 4,394 slots!
         if (card_slots == eng->plan.expert_pool_num_slots && hot_slots == default_hot &&
-            eng->store.fixed_count() > 512u) {
-            uint32_t unlock_tail_fixed = 512u;
+            eng->store.fixed_count() > 1024u) {
+            uint32_t unlock_tail_fixed = 3370u;
             if (const char *uenv = std::getenv("DS_UNLOCK_FIXED"); uenv != nullptr && *uenv != '\0') {
                 unlock_tail_fixed = static_cast<uint32_t>(std::strtoul(uenv, nullptr, 10));
             }
@@ -1698,21 +1720,30 @@ ds_status_t ds_engine_create(const ds_engine_config_t *cfg, ds_engine_t **out_en
         eng->st.release_page_cache();
 
         const auto ranked = ds::ds_rank_experts_by_use(expert_counts);
-        std::vector<std::pair<uint16_t, uint16_t>> cold_order;
-        cold_order.reserve(ranked.size());
-        for (const auto &ek : ranked) {
-            if (!eng->store.is_fixed(ek.layer, ek.expert)) {
-                cold_order.emplace_back(ek.layer, ek.expert);
+        size_t target_ddr5_slots =
+            (cfg->host_expert_slots > 0u) ? size_t(cfg->host_expert_slots) : ds::DS_DEFAULT_DDR5_EXPERT_SLOTS;
+        if (cfg->host_expert_slots == 0u) {
+            if (const char *denv = std::getenv("DS_DDR5_EXPERT_SLOTS"); denv != nullptr && *denv != '\0') {
+                target_ddr5_slots = static_cast<size_t>(std::strtoull(denv, nullptr, 10));
             }
         }
-        const size_t cold_limit =
-            (cfg->host_expert_slots > 0u) ? std::min<size_t>(cfg->host_expert_slots, cold_order.size())
-                                          : cold_order.size();
-        if (cold_limit > 0u) {
-            if (!eng->cpu_experts.pin_cold_experts_in_ram(cold_order, cold_limit, 14u, &err)) {
+        const auto cold_order = ds::ds_build_exclusive_ddr5_pin_order(ranked, eng->store, target_ddr5_slots);
+        if (!cold_order.empty()) {
+            if (!eng->cpu_experts.pin_cold_experts_in_ram(cold_order, cold_order.size(), 14u, &err)) {
                 throw DsApiError(DS_ERR_OOM, "pin_cold_experts_in_ram failed: " + err);
             }
             eng->st.release_page_cache();
+        }
+        DsEngine *eng_raw = eng.get();
+        eng->store.set_evict_prepare_callback([eng_raw](uint16_t vl, uint16_t ve) {
+            (void)eng_raw->cpu_experts.ensure_expert_pinned(vl, ve, eng_raw->store.slot_table());
+        });
+        if (!eng->promoter.init(&eng->cpu_experts, 48u, 8u, &err)) {
+            throw DsApiError(DS_ERR_OOM, "DsAdaptivePromoter::init failed: " + err);
+        }
+        if (const char *dp_env = std::getenv("DS_DISABLE_PREPACKER");
+            dp_env != nullptr && dp_env[0] != '\0' && std::strcmp(dp_env, "0") != 0) {
+            eng->promoter.set_disabled(true);
         }
 
         eng->has_weights = true;
@@ -1738,6 +1769,8 @@ ds_status_t ds_engine_reset(ds_engine_t *engine) {
         engine->history_tokens.clear();
         engine->dspark_rem_pos = 0u;
         engine->cur_pos = 0u;
+        engine->promoter.reset_session();
+        engine->need_prewarm_step = true;
         return DS_OK;
     } catch (...) {
         return DS_ERR_DEVICE;
@@ -1758,6 +1791,8 @@ ds_status_t ds_engine_prefill(ds_engine_t *engine, const int32_t *token_ids, siz
             engine->history_tokens.push_back(uint32_t(token_ids[i]));
         }
         engine->dspark_rem_pos = 0u;
+        engine->promoter.reset_session();
+        engine->need_prewarm_step = true;
 
         const bool want_logits = (out_logits != nullptr && logits_cap > 0u);
         const auto t_pf0 = std::chrono::steady_clock::now();
@@ -1902,6 +1937,15 @@ ds_status_t ds_engine_spec_step(ds_engine_t *engine, int32_t last_token_id, uint
         }
 
         std::array<uint32_t, 6> verified{};
+        if (engine->has_weights && engine->sess.is_silicon() && engine->promoter.is_ready() &&
+            !engine->promoter.is_disabled() && engine->promoter.ready_count() > 0u) {
+            std::string perr;
+            if (!engine->promoter.flush_ready_to_store(engine->store, engine->need_prewarm_step ? 24u : 8u, nullptr,
+                                                       &perr)) {
+                throw DsApiError(DS_ERR_DEVICE, "DsAdaptivePromoter::flush_ready_to_store failed: " + perr);
+            }
+        }
+        engine->need_prewarm_step = false;
         engine->run_verify_multi(ctx_batch, pos, batch, m_rows, true, verified);
 
         // 4. Bit-exact greedy acceptance
@@ -2025,7 +2069,9 @@ int ds_engine_prefill_cached(DsEngine *eng, int slot_id, const int32_t *tokens, 
             eng->history_tokens.clear();
             eng->dspark_rem_pos = 0u;
             eng->cur_pos = 0u;
+            eng->promoter.reset_session();
         }
+        eng->need_prewarm_step = true;
 
         eng->history_tokens.resize(size_t(n_tokens));
         for (int i = 0; i < n_tokens; ++i) {
@@ -2086,6 +2132,7 @@ void ds_engine_destroy(ds_engine_t *engine) {
         if (engine->sess.is_silicon()) {
             engine->sess.stop_erisc1();
         }
+        engine->promoter.shutdown();
         engine->cpu_experts.shutdown();
         engine->sess.close();
     } catch (...) {

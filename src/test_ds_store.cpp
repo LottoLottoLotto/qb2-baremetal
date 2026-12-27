@@ -598,6 +598,136 @@ void test_cpu_experts_avx512(const ds::DsSafetensors &st) {
                     worst_abs_diff, stress_worst, ep7, cp7, ep8, cp8, ep12, cp12);
     }
 
+    // 5c. Stage-22A/22B: Verify DsAdaptivePromoter 8-thread (expert, chip) bank packing bit-exactness,
+    //     stop_pred early exit, ds_build_exclusive_ddr5_pin_order, and dynamic DDR5 slot recycling on GDDR6 eviction!
+    {
+        ds::DsExpertStore astore;
+        if (!astore.init(0u, 6u, 0x10000000ull, ds::DS_EXPERT_BANK_STRIDE, false, &err)) {
+            fail("Stage-22 astore.init failed: " + err);
+        }
+        // Seed 2 fixed + 4 dynamic slots: slot 0 holds pin_list[0]=(0,100) (so it is BOTH GDDR6-resident and DDR5-pinned!),
+        // while slots 1..5 hold unpinned experts (0,1)..(0,5) with (0,2) at the LRU head.
+        const std::vector<ds::DsCachedExpertSlot> seed = {
+            {0u, pin_list[0].second, 0u, 1u}, // fixed, already in cpu's DDR5 arena -> recyclable!
+            {0u, 1u, 1u, 1u},                 // fixed
+            {0u, 2u, 2u, 0u},                 // dynamic LRU head (unpinned!)
+            {0u, 3u, 3u, 0u},                 // dynamic
+            {0u, 4u, 4u, 0u},                 // dynamic
+            {0u, 5u, 5u, 0u},                 // dynamic MRU tail
+        };
+        if (!astore.restore_cached_slots(seed, &err)) {
+            fail("Stage-22 restore_cached_slots failed: " + err);
+        }
+        if (cpu.is_expert_pinned(0u, 2u) || !cpu.is_expert_pinned(0u, pin_list[0].second)) {
+            fail("Stage-22 initial pin state unexpected");
+        }
+
+        // Verify ds_build_exclusive_ddr5_pin_order places all non-resident experts first and coldest dynamic second.
+        std::vector<ds::DsExpertKey> fake_ranked;
+        fake_ranked.reserve(10u);
+        for (uint16_t e = 0u; e < 10u; ++e) {
+            fake_ranked.push_back(ds::DsExpertKey{0u, e});
+        }
+        const auto ex_order = ds::ds_build_exclusive_ddr5_pin_order(fake_ranked, astore, 8u);
+        // Non-resident among 0..9 are: 0, 6, 7, 8, 9 (5 experts). Remaining 3 slots take coldest dynamic: 5, 4, 3!
+        if (ex_order.size() != 8u || ex_order[0].second != 0u || ex_order[4].second != 9u ||
+            ex_order[5].second != 5u || ex_order[6].second != 4u || ex_order[7].second != 3u) {
+            fail("Stage-22 ds_build_exclusive_ddr5_pin_order produced unexpected order");
+        }
+
+        // Capture uploaded bank buffers and wire eviction repin callback!
+        constexpr size_t kAllBanksBytes = size_t(ds::DS_NUM_CHIPS) * ds::DS_EXPERT_CHIP_STAGING_BYTES;
+        std::vector<uint8_t> captured_banks(kAllBanksBytes, 0u);
+        std::vector<uint32_t> uploaded_slots;
+        astore.set_upload_banks_callback([&](uint32_t slot, uint64_t /*addr*/, const uint8_t *banks) {
+            uploaded_slots.push_back(slot);
+            std::memcpy(captured_banks.data(), banks, kAllBanksBytes);
+        });
+        astore.set_evict_prepare_callback([&](uint16_t vl, uint16_t ve) {
+            if (!cpu.ensure_expert_pinned(vl, ve, astore.slot_table())) {
+                fail("Stage-22 ensure_expert_pinned failed during eviction of (" + std::to_string(vl) + "," +
+                     std::to_string(ve) + ")");
+            }
+        });
+
+        ds::DsAdaptivePromoter promoter;
+        if (!promoter.init(&cpu, 8u, 8u, &err)) {
+            fail("Stage-22 DsAdaptivePromoter::init failed: " + err);
+        }
+        // Score 4 cold experts: e5=7 (top), e3=5 (2nd), e4=3 (3rd), e2=1 (below min_score=2)
+        const uint16_t e2 = pin_list[2].second;
+        const uint16_t e3 = pin_list[3].second;
+        const uint16_t e4 = pin_list[4].second;
+        const uint16_t e5 = pin_list[5].second;
+        promoter.record_miss(0u, e2, 1u); // score = 1
+        promoter.record_miss(0u, e3, 2u); // score = 2
+        promoter.record_miss(0u, e3, 1u); // score = 2 + 1 + 2 = 5
+        promoter.record_miss(0u, e4, 3u); // score = 3
+        promoter.record_miss(0u, e5, 7u); // score = 7
+
+        // Poll predicate stops right after 1st micro-batch (2 experts: e5 and e3)!
+        uint32_t poll_calls = 0u;
+        ds::DsAdaptivePromoteStats pstats{};
+        const uint32_t n_packed = promoter.pack_top_candidates_until(
+            astore, 4u, 2u, [&]() { return (poll_calls++ >= 1u); }, &pstats);
+        if (n_packed != 2u || promoter.ready_count() != 2u) {
+            fail("Stage-22 stop_pred micro-batch count mismatch: packed=" + std::to_string(n_packed));
+        }
+
+        // Flush only 1st expert (e5, highest score!) -> evicts (0,2), triggering dynamic DDR5 repin of (0,2)!
+        if (!promoter.flush_ready_to_store(astore, 1u, &pstats, &err)) {
+            fail("Stage-22 flush_ready_to_store failed: " + err);
+        }
+        if (astore.slot_table()[0u][e5] == 0u || astore.slot_table()[0u][2u] != 0u || !promoter.was_promoted(0u, e5)) {
+            fail("Stage-22 flush did not promote highest-scored candidate e5 or evict (0,2)");
+        }
+        if (!cpu.is_expert_pinned(0u, 2u) || cpu.is_expert_pinned(0u, pin_list[0].second) ||
+            cpu.dynamic_repin_count() != 1u) {
+            fail("Stage-22 dynamic DDR5 slot recycle invariant failed");
+        }
+
+        // Verify byte-exact bank staging match vs ds_prepack_expert_all_chips_banks!
+        ds::DsCpuExpertRawPtrs raw_e5{};
+        if (!cpu.get_expert_raw_ptrs(0u, e5, raw_e5)) {
+            fail("Stage-22 get_expert_raw_ptrs(0, e5) failed");
+        }
+        std::vector<uint8_t> ref_banks(kAllBanksBytes, 0u);
+        if (!ds::ds_prepack_expert_all_chips_banks(raw_e5.w1_nib, raw_e5.w1_sc, raw_e5.w3_nib, raw_e5.w3_sc,
+                                                   raw_e5.w2_nib, raw_e5.w2_sc, nullptr, ref_banks.data())) {
+            fail("Stage-22 ds_prepack_expert_all_chips_banks ref failed");
+        }
+        if (std::memcmp(captured_banks.data(), ref_banks.data(), kAllBanksBytes) != 0) {
+            fail("Stage-22 DsAdaptivePromoter 8-thread bank pack mismatch vs reference!");
+        }
+
+        // Verify newly dynamically repinned expert (0,2) computes bit-exact output!
+        ds::DsCpuExpertTask t_ev{};
+        t_ev.expert_id = 2u;
+        t_ev.weights[0] = 0.75f;
+        std::vector<float> out_repin(ds::DS_WIDTH, 0.0f);
+        std::vector<float> ref_repin(ds::DS_WIDTH, 0.0f);
+        cpu.compute_layer(0u, x_bf16.data(), 1u, &t_ev, 1u, out_repin.data());
+        if (!cpu.compute_expert_ref_fp32(0u, 2u, x_bf16.data(), 0.75f, ref_repin.data())) {
+            fail("Stage-22 compute_expert_ref_fp32(0, 2) failed");
+        }
+        double repin_diff = 0.0;
+        for (uint32_t d = 0u; d < ds::DS_WIDTH; ++d) {
+            repin_diff = std::max(repin_diff, std::abs(double(out_repin[d]) - double(ref_repin[d])));
+        }
+        if (repin_diff > 5e-4) {
+            fail("Stage-22 dynamically repinned expert (0,2) accuracy mismatch: max_diff=" +
+                 std::to_string(repin_diff));
+        }
+
+        // Restore pin_list[0] back into cpu arena for downstream Section 6 tests
+        if (!cpu.pin_cold_experts_in_ram(pin_list, kPinCount, 4u, &err)) {
+            fail("Stage-22 restore pin_cold_experts_in_ram failed: " + err);
+        }
+        std::printf("[PASS] Stage-22 DsAdaptivePromoter (8-thread pack=%.2f ms/2exp, memcmp=0, stop_pred OK) + "
+                    "exclusive DDR5 dynamic repin (repin_cnt=1, max_diff=%.2e)\n",
+                    pstats.pack_ms, repin_diff);
+    }
+
     // 6. Stage-7C: Verify ds_pack_expert_from_raw_ptrs is bit-identical to ds_pack_expert_from_safetensors,
     //    and verify DsExpertStore::promote_from_raw_ptrs + touch_lru + is_fixed!
     {

@@ -670,10 +670,36 @@ void execute_job_worker(JobState &job, WorkerScratch &sc) noexcept {
     job.done_workers.fetch_add(1u, std::memory_order_release);
 }
 
+constexpr size_t align64_cpu(size_t n) noexcept {
+    return (n + 63u) & ~size_t(63u);
+}
+
 } // namespace
 
 struct DsCpuExperts::Impl {
+    static constexpr size_t kOffW1Nib = 0u;
+    static constexpr size_t kOffW1Sc = align64_cpu(kOffW1Nib + DS_EXPERT_WEIGHT_BYTES);
+    static constexpr size_t kOffW3Nib = align64_cpu(kOffW1Sc + DS_EXPERT_SCALE_BYTES);
+    static constexpr size_t kOffW3Sc = align64_cpu(kOffW3Nib + DS_EXPERT_WEIGHT_BYTES);
+    static constexpr size_t kOffW2Nib = align64_cpu(kOffW3Sc + DS_EXPERT_SCALE_BYTES);
+    static constexpr size_t kOffW2Sc = align64_cpu(kOffW2Nib + DS_EXPERT_WEIGHT_BYTES);
+    static constexpr size_t kExpertStride = align64_cpu(kOffW2Sc + DS_EXPERT_SCALE_BYTES);
+
+    static void drop_interior_4k(const uint8_t *p, size_t len) noexcept {
+        constexpr uintptr_t kPage = 4096u;
+        const uintptr_t a = (reinterpret_cast<uintptr_t>(p) + kPage - 1u) & ~(kPage - 1u);
+        const uintptr_t b = (reinterpret_cast<uintptr_t>(p) + len) & ~(kPage - 1u);
+        if (b > a) {
+            (void)::madvise(reinterpret_cast<void *>(a), b - a, MADV_DONTNEED);
+        }
+    }
+
     ExpertPtrs experts[DS_NUM_LAYERS][DS_NUM_ROUTED_EXPERTS]{};
+    ExpertPtrs orig_experts[DS_NUM_LAYERS][DS_NUM_ROUTED_EXPERTS]{};
+    int32_t arena_slot_of[DS_NUM_LAYERS][DS_NUM_ROUTED_EXPERTS];
+    std::vector<std::pair<uint16_t, uint16_t>> arena_slot_owner;
+    size_t recycle_cursor = 0u;
+    uint64_t dynamic_repin_count = 0u;
     bool ready = false;
     uint32_t n_threads = 0u;
 
@@ -693,12 +719,27 @@ struct DsCpuExperts::Impl {
     JobState job{};
     std::vector<std::thread> workers;
 
+    Impl() {
+        std::memset(arena_slot_of, -1, sizeof(arena_slot_of));
+    }
+
     ~Impl() {
         stop_pool();
         release_arena();
     }
 
     void release_arena() noexcept {
+        for (uint32_t l = 0u; l < DS_NUM_LAYERS; ++l) {
+            for (uint32_t e = 0u; e < DS_NUM_ROUTED_EXPERTS; ++e) {
+                if (arena_slot_of[l][e] >= 0) {
+                    experts[l][e] = orig_experts[l][e];
+                    arena_slot_of[l][e] = -1;
+                }
+            }
+        }
+        arena_slot_owner.clear();
+        recycle_cursor = 0u;
+        dynamic_repin_count = 0u;
         if (pinned_arena != nullptr && pinned_arena_bytes > 0u) {
             ::munmap(pinned_arena, pinned_arena_bytes);
         }
@@ -922,6 +963,8 @@ bool DsCpuExperts::init(const DsSafetensors &sf, uint32_t num_threads, std::stri
                 }
                 return false;
             }
+            impl_->orig_experts[l][e] = ep;
+            impl_->arena_slot_of[l][e] = -1;
         }
     }
 
@@ -961,16 +1004,11 @@ bool DsCpuExperts::pin_cold_experts_in_ram(const std::vector<std::pair<uint16_t,
         return true;
     }
 
-    constexpr auto align64 = [](size_t n) noexcept -> size_t { return (n + 63u) & ~size_t(63u); };
-    constexpr size_t kOffW1Nib = 0u;
-    constexpr size_t kOffW1Sc = align64(kOffW1Nib + DS_EXPERT_WEIGHT_BYTES);
-    constexpr size_t kOffW3Nib = align64(kOffW1Sc + DS_EXPERT_SCALE_BYTES);
-    constexpr size_t kOffW3Sc = align64(kOffW3Nib + DS_EXPERT_WEIGHT_BYTES);
-    constexpr size_t kOffW2Nib = align64(kOffW3Sc + DS_EXPERT_SCALE_BYTES);
-    constexpr size_t kOffW2Sc = align64(kOffW2Nib + DS_EXPERT_WEIGHT_BYTES);
-    constexpr size_t kExpertStride = align64(kOffW2Sc + DS_EXPERT_SCALE_BYTES);
+    // Release any prior arena FIRST (orig_experts always holds valid immutable safetensors views)
+    // so peak DDR5 footprint never doubles on re-pin.
+    impl_->release_arena();
 
-    const size_t total_bytes = targets.size() * kExpertStride;
+    const size_t total_bytes = targets.size() * Impl::kExpertStride;
     void *mapped = ::mmap(nullptr, total_bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (mapped == MAP_FAILED) {
         if (err) {
@@ -982,42 +1020,32 @@ bool DsCpuExperts::pin_cold_experts_in_ram(const std::vector<std::pair<uint16_t,
     (void)::madvise(mapped, total_bytes, MADV_HUGEPAGE);
 
     auto *arena = static_cast<uint8_t *>(mapped);
+    impl_->arena_slot_owner.assign(targets.size(), {uint16_t(0u), uint16_t(0u)});
     const size_t n_threads = std::min<size_t>(std::max<uint32_t>(1u, copy_threads), targets.size());
     std::atomic<size_t> next_idx{0u};
-
-    auto drop_interior_4k = [](const uint8_t *p, size_t len) noexcept {
-        constexpr uintptr_t kPage = 4096u;
-        const uintptr_t a = (reinterpret_cast<uintptr_t>(p) + kPage - 1u) & ~(kPage - 1u);
-        const uintptr_t b = (reinterpret_cast<uintptr_t>(p) + len) & ~(kPage - 1u);
-        if (b > a) {
-            (void)::madvise(reinterpret_cast<void *>(a), b - a, MADV_DONTNEED);
-        }
-    };
 
     auto worker = [&]() {
         for (;;) {
             const size_t idx = next_idx.fetch_add(1u, std::memory_order_relaxed);
             if (idx >= targets.size()) break;
             const auto [l, e] = targets[idx];
+            const ExpertPtrs &src = impl_->orig_experts[l][e];
             ExpertPtrs &ep = impl_->experts[l][e];
-            const uint8_t *s_w1_nib = ep.w1_nib;
-            const uint8_t *s_w3_nib = ep.w3_nib;
-            const uint8_t *s_w2_nib = ep.w2_nib;
-            uint8_t *base = arena + idx * kExpertStride;
+            uint8_t *base = arena + idx * Impl::kExpertStride;
 
-            uint8_t *d_w1_nib = base + kOffW1Nib;
-            uint8_t *d_w1_sc = base + kOffW1Sc;
-            uint8_t *d_w3_nib = base + kOffW3Nib;
-            uint8_t *d_w3_sc = base + kOffW3Sc;
-            uint8_t *d_w2_nib = base + kOffW2Nib;
-            uint8_t *d_w2_sc = base + kOffW2Sc;
+            uint8_t *d_w1_nib = base + Impl::kOffW1Nib;
+            uint8_t *d_w1_sc = base + Impl::kOffW1Sc;
+            uint8_t *d_w3_nib = base + Impl::kOffW3Nib;
+            uint8_t *d_w3_sc = base + Impl::kOffW3Sc;
+            uint8_t *d_w2_nib = base + Impl::kOffW2Nib;
+            uint8_t *d_w2_sc = base + Impl::kOffW2Sc;
 
-            std::memcpy(d_w1_nib, s_w1_nib, DS_EXPERT_WEIGHT_BYTES);
-            std::memcpy(d_w1_sc, ep.w1_sc, DS_EXPERT_SCALE_BYTES);
-            std::memcpy(d_w3_nib, s_w3_nib, DS_EXPERT_WEIGHT_BYTES);
-            std::memcpy(d_w3_sc, ep.w3_sc, DS_EXPERT_SCALE_BYTES);
-            std::memcpy(d_w2_nib, s_w2_nib, DS_EXPERT_WEIGHT_BYTES);
-            std::memcpy(d_w2_sc, ep.w2_sc, DS_EXPERT_SCALE_BYTES);
+            std::memcpy(d_w1_nib, src.w1_nib, DS_EXPERT_WEIGHT_BYTES);
+            std::memcpy(d_w1_sc, src.w1_sc, DS_EXPERT_SCALE_BYTES);
+            std::memcpy(d_w3_nib, src.w3_nib, DS_EXPERT_WEIGHT_BYTES);
+            std::memcpy(d_w3_sc, src.w3_sc, DS_EXPERT_SCALE_BYTES);
+            std::memcpy(d_w2_nib, src.w2_nib, DS_EXPERT_WEIGHT_BYTES);
+            std::memcpy(d_w2_sc, src.w2_sc, DS_EXPERT_SCALE_BYTES);
 
             ep.w1_nib = d_w1_nib;
             ep.w1_sc = d_w1_sc;
@@ -1025,12 +1053,14 @@ bool DsCpuExperts::pin_cold_experts_in_ram(const std::vector<std::pair<uint16_t,
             ep.w3_sc = d_w3_sc;
             ep.w2_nib = d_w2_nib;
             ep.w2_sc = d_w2_sc;
+            impl_->arena_slot_of[l][e] = static_cast<int32_t>(idx);
+            impl_->arena_slot_owner[idx] = {l, e};
 
             // Stage-20B: Immediately drop interior 4 KiB pages of source safetensors weight tensors
-            // so mmap file page cache never exceeds ~256 MiB during 201 GiB parallel copy (zero swap-outs!).
-            drop_interior_4k(s_w1_nib, DS_EXPERT_WEIGHT_BYTES);
-            drop_interior_4k(s_w3_nib, DS_EXPERT_WEIGHT_BYTES);
-            drop_interior_4k(s_w2_nib, DS_EXPERT_WEIGHT_BYTES);
+            // so mmap file page cache never exceeds ~256 MiB during parallel copy (zero swap-outs!).
+            Impl::drop_interior_4k(src.w1_nib, DS_EXPERT_WEIGHT_BYTES);
+            Impl::drop_interior_4k(src.w3_nib, DS_EXPERT_WEIGHT_BYTES);
+            Impl::drop_interior_4k(src.w2_nib, DS_EXPERT_WEIGHT_BYTES);
         }
     };
 
@@ -1044,11 +1074,11 @@ bool DsCpuExperts::pin_cold_experts_in_ram(const std::vector<std::pair<uint16_t,
         if (th.joinable()) th.join();
     }
 
-    // Release any prior arena ONLY AFTER copying (in case an expert was previously pinned there).
-    impl_->release_arena();
     impl_->pinned_arena = arena;
     impl_->pinned_arena_bytes = total_bytes;
     impl_->pinned_count = targets.size();
+    impl_->recycle_cursor = 0u;
+    impl_->dynamic_repin_count = 0u;
     return true;
 }
 
@@ -1074,6 +1104,88 @@ size_t DsCpuExperts::pinned_expert_count() const noexcept {
 
 size_t DsCpuExperts::pinned_arena_bytes() const noexcept {
     return impl_ ? impl_->pinned_arena_bytes : 0u;
+}
+
+bool DsCpuExperts::is_expert_pinned(uint32_t layer, uint32_t expert_id) const noexcept {
+    if (!impl_ || !impl_->ready || layer >= DS_NUM_LAYERS || expert_id >= DS_NUM_ROUTED_EXPERTS) {
+        return false;
+    }
+    return impl_->arena_slot_of[layer][expert_id] >= 0;
+}
+
+uint64_t DsCpuExperts::dynamic_repin_count() const noexcept {
+    return impl_ ? impl_->dynamic_repin_count : 0u;
+}
+
+bool DsCpuExperts::ensure_expert_pinned(uint16_t layer, uint16_t expert_id,
+                                        const uint32_t slot_table[DS_NUM_LAYERS][DS_NUM_ROUTED_EXPERTS]) noexcept {
+    if (!impl_ || !impl_->ready || layer >= DS_NUM_LAYERS || expert_id >= DS_NUM_ROUTED_EXPERTS) {
+        return false;
+    }
+    if (impl_->pinned_arena == nullptr || impl_->pinned_count == 0u) {
+        return true;
+    }
+    if (impl_->arena_slot_of[layer][expert_id] >= 0) {
+        return true;
+    }
+
+    std::lock_guard<std::mutex> call_lk(impl_->call_mu);
+    if (impl_->arena_slot_of[layer][expert_id] >= 0) {
+        return true;
+    }
+
+    const size_t n = impl_->pinned_count;
+    for (size_t step = 0u; step < n; ++step) {
+        const size_t s = (impl_->recycle_cursor + step) % n;
+        const auto [ol, oe] = impl_->arena_slot_owner[s];
+        if (ol == layer && oe == expert_id) {
+            continue;
+        }
+        if (slot_table != nullptr && slot_table[ol][oe] != 0u) {
+            // Recycle DDR5 slot `s` whose current owner (ol, oe) is resident in GDDR6!
+            impl_->recycle_cursor = (s + 1u) % n;
+            impl_->experts[ol][oe] = impl_->orig_experts[ol][oe];
+            impl_->arena_slot_of[ol][oe] = -1;
+
+            const ExpertPtrs &src = impl_->orig_experts[layer][expert_id];
+            ExpertPtrs &dst = impl_->experts[layer][expert_id];
+            uint8_t *base = impl_->pinned_arena + s * Impl::kExpertStride;
+
+            uint8_t *d_w1_nib = base + Impl::kOffW1Nib;
+            uint8_t *d_w1_sc = base + Impl::kOffW1Sc;
+            uint8_t *d_w3_nib = base + Impl::kOffW3Nib;
+            uint8_t *d_w3_sc = base + Impl::kOffW3Sc;
+            uint8_t *d_w2_nib = base + Impl::kOffW2Nib;
+            uint8_t *d_w2_sc = base + Impl::kOffW2Sc;
+
+            std::memcpy(d_w1_nib, src.w1_nib, DS_EXPERT_WEIGHT_BYTES);
+            std::memcpy(d_w1_sc, src.w1_sc, DS_EXPERT_SCALE_BYTES);
+            std::memcpy(d_w3_nib, src.w3_nib, DS_EXPERT_WEIGHT_BYTES);
+            std::memcpy(d_w3_sc, src.w3_sc, DS_EXPERT_SCALE_BYTES);
+            std::memcpy(d_w2_nib, src.w2_nib, DS_EXPERT_WEIGHT_BYTES);
+            std::memcpy(d_w2_sc, src.w2_sc, DS_EXPERT_SCALE_BYTES);
+
+            dst.w1_nib = d_w1_nib;
+            dst.w1_sc = d_w1_sc;
+            dst.w3_nib = d_w3_nib;
+            dst.w3_sc = d_w3_sc;
+            dst.w2_nib = d_w2_nib;
+            dst.w2_sc = d_w2_sc;
+
+            impl_->arena_slot_of[layer][expert_id] = static_cast<int32_t>(s);
+            impl_->arena_slot_owner[s] = {layer, expert_id};
+            ++impl_->dynamic_repin_count;
+
+            Impl::drop_interior_4k(src.w1_nib, DS_EXPERT_WEIGHT_BYTES);
+            Impl::drop_interior_4k(src.w3_nib, DS_EXPERT_WEIGHT_BYTES);
+            Impl::drop_interior_4k(src.w2_nib, DS_EXPERT_WEIGHT_BYTES);
+            return true;
+        }
+    }
+
+    // Fallback: remain pointing to immutable safetensors mmap view (still 100% lossless).
+    impl_->experts[layer][expert_id] = impl_->orig_experts[layer][expert_id];
+    return false;
 }
 
 bool DsCpuExperts::get_expert_raw_ptrs(uint32_t layer, uint32_t expert_id, DsCpuExpertRawPtrs &out) const noexcept {

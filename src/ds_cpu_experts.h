@@ -60,6 +60,14 @@ class DsCpuExperts {
     uint32_t num_threads() const noexcept;
     size_t pinned_expert_count() const noexcept;
     size_t pinned_arena_bytes() const noexcept;
+    bool is_expert_pinned(uint32_t layer, uint32_t expert_id) const noexcept;
+    uint64_t dynamic_repin_count() const noexcept;
+
+    // Stage-22A: Guarantees (layer, expert_id) is pinned in the DDR5 hugepage arena before GDDR6 eviction.
+    // Fast path is O(1) when already pinned; slow path recycles a DDR5 arena slot whose current owner is
+    // resident in GDDR6 (slot_table[ol][oe] != 0) and copies the victim from safetensors with MADV_DONTNEED.
+    bool ensure_expert_pinned(uint16_t layer, uint16_t expert_id,
+                              const uint32_t slot_table[DS_NUM_LAYERS][DS_NUM_ROUTED_EXPERTS]) noexcept;
 
     // Returns the internal (DDR5-pinned or mmapped) raw MXFP4 pointers for (layer, expert_id) with zero I/O.
     bool get_expert_raw_ptrs(uint32_t layer, uint32_t expert_id, DsCpuExpertRawPtrs &out) const noexcept;

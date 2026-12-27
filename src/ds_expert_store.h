@@ -21,6 +21,7 @@ class TtQb2Session;
 namespace ds {
 
 class DsSafetensors;
+class DsCpuExperts;
 
 // Exact 64-bit checksum matching ttmx/models/deepseek_v41/expert_pack.c:ttmx_sum.
 // `words` must be a multiple of 8 (for one chip shard: DS_EXPERT_PIECE / 8 == 587,520).
@@ -272,6 +273,9 @@ class DsExpertStore {
     using UploadFn = std::function<void(uint32_t, uint64_t, const uint8_t *const[DS_NUM_CHIPS])>;
     // Optional pre-staged banks upload callback: (slot_index, slot_dram_addr, all_chips_banks).
     using UploadBanksFn = std::function<void(uint32_t, uint64_t, const uint8_t *)>;
+    // Stage-22A: Optional pre-eviction callback invoked BEFORE clearing ds_slot_table_[layer][expert] = 0
+    // (e.g. to guarantee the evicted GDDR6 expert is pinned in the exclusive DDR5 hugepage arena).
+    using EvictPrepareFn = std::function<void(uint16_t layer, uint16_t expert)>;
 
     DsExpertStore();
     ~DsExpertStore() = default;
@@ -289,6 +293,7 @@ class DsExpertStore {
     void attach_safetensors(const DsSafetensors *sf) noexcept { sf_ = sf; }
     void set_upload_callback(UploadFn fn) { upload_fn_ = std::move(fn); }
     void set_upload_banks_callback(UploadBanksFn fn) { upload_banks_fn_ = std::move(fn); }
+    void set_evict_prepare_callback(EvictPrepareFn fn) { evict_prepare_fn_ = std::move(fn); }
 
     // Convenience: bind directly to a TtQb2Session via ds_upload_expert_to_slot + ds_upload_prepacked_banks_to_slot.
     template <typename SessionT>
@@ -422,6 +427,7 @@ class DsExpertStore {
     const DsSafetensors *sf_ = nullptr;
     UploadFn upload_fn_;
     UploadBanksFn upload_banks_fn_;
+    EvictPrepareFn evict_prepare_fn_;
 
     uint32_t ds_slot_table_[DS_NUM_LAYERS][DS_NUM_ROUTED_EXPERTS];
     int32_t slot_of_[DS_NUM_LAYERS][DS_NUM_ROUTED_EXPERTS];
@@ -438,6 +444,68 @@ class DsExpertStore {
     int32_t host_lru_tail_ = -1;
 
     DsExpertStoreStats stats_{};
+};
+
+// Stage-22A: Default DDR5 hugepage arena capacity (10,368 experts = 181.54 GiB < 198.9 GiB MemFree => 0 swap!).
+// Covers 100% of the ~9,972 non-resident experts plus a ~396-slot pre-pinned eviction cushion.
+inline constexpr size_t DS_DEFAULT_DDR5_EXPERT_SLOTS = 10368u;
+
+// Builds an exclusive-aware DDR5 pin order:
+//   Pass 1: ALL non-resident experts (store.slot_table()[l][e] == 0) in descending hotness order.
+//   Pass 2: Coldest evictable GDDR6 dynamic experts (reverse ranked order) up to `target_ddr5_slots`.
+std::vector<std::pair<uint16_t, uint16_t>> ds_build_exclusive_ddr5_pin_order(
+    const std::vector<DsExpertKey> &ranked, const DsExpertStore &store,
+    size_t target_ddr5_slots = DS_DEFAULT_DDR5_EXPERT_SLOTS);
+
+// Stage-22B: Zero-Contention Dead-Window Multi-Threaded Adaptive Expert Promoter.
+// Records cold misses lock-free on the main thread, NEVER runs during DsCpuExperts::compute_layer(),
+// and packs top-scored candidates in synchronous 2-expert x 4-chip (8-task) AVX2 micro-batches
+// overlapped inside DSpark draft's 11-59 ms dead DDR5 window!
+struct DsAdaptivePromoteStats {
+    uint64_t packed_count = 0u;
+    uint64_t promoted_count = 0u;
+    double pack_ms = 0.0;
+    double upload_ms = 0.0;
+};
+
+class DsAdaptivePromoter {
+  public:
+    DsAdaptivePromoter();
+    ~DsAdaptivePromoter();
+    DsAdaptivePromoter(const DsAdaptivePromoter &) = delete;
+    DsAdaptivePromoter &operator=(const DsAdaptivePromoter &) = delete;
+
+    bool init(const DsCpuExperts *cpu, uint32_t ready_cap = 48u, uint32_t num_threads = 8u,
+              std::string *err = nullptr);
+    void shutdown() noexcept;
+
+    void set_disabled(bool disabled) noexcept;
+    bool is_disabled() const noexcept;
+    bool is_ready() const noexcept;
+    size_t ready_buf_bytes() const noexcept;
+
+    void reset_session() noexcept;
+    void record_miss(uint16_t layer, uint16_t expert, uint32_t active_rows = 1u) noexcept;
+
+    uint32_t ready_count() const noexcept;
+    uint32_t candidate_count() const noexcept;
+    bool was_promoted(uint16_t layer, uint16_t expert) const noexcept;
+
+    // Packs up to `max_experts` highest-scored non-resident candidates (`miss_score >= min_score`)
+    // in synchronous micro-batches of 2 experts (4 or 8 parallel (expert, chip) tasks across worker pool),
+    // polling `stop_pred()` on the caller thread before each micro-batch so it stops immediately when
+    // DSpark draft finishes on silicon. All workers are parked before returning (0 DDR5 contention!).
+    uint32_t pack_top_candidates_until(const DsExpertStore &store, uint32_t max_experts, uint32_t min_score,
+                                       const std::function<bool()> &stop_pred,
+                                       DsAdaptivePromoteStats *stats_out = nullptr);
+
+    // Uploads up to `max_uploads` ready pre-packed experts into `store` across all 4 PCIe links in parallel.
+    bool flush_ready_to_store(DsExpertStore &store, uint32_t max_uploads,
+                              DsAdaptivePromoteStats *stats_out = nullptr, std::string *err = nullptr);
+
+  private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
 };
 
 } // namespace ds

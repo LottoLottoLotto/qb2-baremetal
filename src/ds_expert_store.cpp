@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "ds_expert_store.h"
+#include "ds_cpu_experts.h"
 #include "ds_safetensors.h"
 
 #include "../third_party/yyjson/yyjson.h"
@@ -755,6 +756,9 @@ bool DsPackedExpertsFile::read_expert(uint16_t layer, uint16_t expert, uint8_t *
         }
         return false;
     }
+    if (!direct_io_) {
+        (void)::posix_fadvise(fd_, offset, static_cast<off_t>(DS_EXPERT_BYTES), POSIX_FADV_DONTNEED);
+    }
 
     if (verify_checksum) {
         static_assert((DS_EXPERT_PIECE % 64u) == 0u, "DS_EXPERT_PIECE must be a multiple of 8 uint64 words");
@@ -1239,6 +1243,12 @@ int32_t DsExpertStore::card_evict_lru() noexcept {
     while (cur >= 0) {
         auto &m = card_meta_[static_cast<size_t>(cur)];
         if (!m.fixed && m.lease_count == 0u) {
+            if (evict_prepare_fn_) {
+                try {
+                    evict_prepare_fn_(m.key.layer, m.key.expert);
+                } catch (...) {
+                }
+            }
             card_lru_remove(static_cast<uint32_t>(cur));
             slot_of_[m.key.layer][m.key.expert] = -1;
             ds_slot_table_[m.key.layer][m.key.expert] = 0u;
@@ -1950,6 +1960,380 @@ bool DsExpertStore::restore_cached_slots(const std::vector<DsCachedExpertSlot> &
         const uint32_t s = i - 1u;
         if (!card_meta_[s].occupied) {
             card_free_.push_back(s);
+        }
+    }
+    return true;
+}
+
+// --- Stage-22A: Exclusive-Aware DDR5 Pin Order Builder ---
+
+std::vector<std::pair<uint16_t, uint16_t>> ds_build_exclusive_ddr5_pin_order(
+    const std::vector<DsExpertKey> &ranked, const DsExpertStore &store, size_t target_ddr5_slots) {
+    const auto &slot_tbl = store.slot_table();
+    std::vector<std::pair<uint16_t, uint16_t>> out;
+    out.reserve(std::max(target_ddr5_slots, size_t(DS_NUM_LAYERS) * DS_NUM_ROUTED_EXPERTS - store.card_slots()));
+
+    // Pass 1: Pin 100% of non-resident experts (slot_table == 0) in descending hotness order.
+    for (const auto &ek : ranked) {
+        if (ek.layer >= DS_NUM_LAYERS || ek.expert >= DS_NUM_ROUTED_EXPERTS) continue;
+        if (slot_tbl[ek.layer][ek.expert] == 0u) {
+            out.emplace_back(ek.layer, ek.expert);
+        }
+    }
+
+    // Pass 2: Pre-pin the coldest evictable GDDR6 dynamic experts as a zero-copy eviction cushion
+    // up to target_ddr5_slots (e.g. 9,972 non-resident + 396 cushion = 10,368 = 181.54 GiB).
+    if (out.size() < target_ddr5_slots) {
+        for (auto it = ranked.rbegin(); it != ranked.rend() && out.size() < target_ddr5_slots; ++it) {
+            if (it->layer >= DS_NUM_LAYERS || it->expert >= DS_NUM_ROUTED_EXPERTS) continue;
+            if (slot_tbl[it->layer][it->expert] != 0u && !store.is_fixed(it->layer, it->expert)) {
+                out.emplace_back(it->layer, it->expert);
+            }
+        }
+    }
+    return out;
+}
+
+// --- Stage-22B: Zero-Contention Dead-Window Multi-Threaded Adaptive Promoter ---
+
+struct DsAdaptivePromoter::Impl {
+    static constexpr size_t kSlotBytes = size_t(DS_NUM_CHIPS) * DS_EXPERT_CHIP_STAGING_BYTES;
+    static constexpr size_t kSlotStride = ((kSlotBytes + 4095u) / 4096u) * 4096u;
+    static constexpr uint32_t kMaxMicroBatch = 2u;
+    static constexpr uint32_t kMaxBatchTasks = kMaxMicroBatch * DS_NUM_CHIPS; // 8 parallel (expert, chip) tasks
+
+    struct PackTask {
+        DsCpuExpertRawPtrs raw{};
+        uint32_t chip = 0u;
+        uint8_t *banks_c = nullptr;
+    };
+
+    const DsCpuExperts *cpu = nullptr;
+    DsHugeBuffer ready_buf;
+    uint32_t ready_cap = 0u;
+    uint32_t n_threads = 0u;
+    bool ready = false;
+    bool disabled = false;
+
+    uint16_t miss_score[DS_NUM_LAYERS][DS_NUM_ROUTED_EXPERTS]{};
+    uint8_t cand_queued[DS_NUM_LAYERS][DS_NUM_ROUTED_EXPERTS]{};
+    uint8_t in_ready[DS_NUM_LAYERS][DS_NUM_ROUTED_EXPERTS]{};
+    uint8_t was_promoted[DS_NUM_LAYERS][DS_NUM_ROUTED_EXPERTS]{};
+    std::vector<DsExpertKey> cand_list;
+
+    std::vector<DsExpertKey> ready_keys;
+    uint32_t ready_head = 0u;
+    uint32_t ready_tail = 0u;
+    uint32_t ready_count = 0u;
+
+    // Synchronous micro-batch worker pool (100% parked outside pack_top_candidates_until!)
+    std::mutex mu;
+    std::condition_variable cv_work;
+    std::condition_variable cv_done;
+    bool stop = false;
+    uint64_t epoch = 0u;
+    PackTask batch_tasks[kMaxBatchTasks]{};
+    uint32_t num_tasks = 0u;
+    std::atomic<uint32_t> next_task{0u};
+    uint32_t pending_workers = 0u;
+    std::vector<std::thread> workers;
+
+    ~Impl() { shutdown(); }
+
+    void shutdown() noexcept {
+        if (!workers.empty()) {
+            {
+                std::lock_guard<std::mutex> lk(mu);
+                stop = true;
+                ++epoch;
+            }
+            cv_work.notify_all();
+            for (auto &t : workers) {
+                if (t.joinable()) t.join();
+            }
+            workers.clear();
+        }
+        ready_buf.release();
+        ready_keys.clear();
+        cand_list.clear();
+        ready_cap = 0u;
+        ready_head = 0u;
+        ready_tail = 0u;
+        ready_count = 0u;
+        n_threads = 0u;
+        ready = false;
+    }
+
+    void run_tasks() noexcept {
+        for (;;) {
+            const uint32_t tid = next_task.fetch_add(1u, std::memory_order_relaxed);
+            if (tid >= num_tasks) break;
+            const PackTask &pt = batch_tasks[tid];
+            pack_expert_chip_to_banks(pt.chip, pt.raw.w1_nib, pt.raw.w1_sc, pt.raw.w3_nib, pt.raw.w3_sc,
+                                      pt.raw.w2_nib, pt.raw.w2_sc, pt.banks_c);
+        }
+    }
+
+    void worker_loop() noexcept {
+        uint64_t seen_epoch = 0u;
+        for (;;) {
+            {
+                std::unique_lock<std::mutex> lk(mu);
+                cv_work.wait(lk, [&]() { return stop || epoch != seen_epoch; });
+                if (stop) return;
+                seen_epoch = epoch;
+            }
+            run_tasks();
+            {
+                std::lock_guard<std::mutex> lk(mu);
+                --pending_workers;
+                if (pending_workers == 0u) {
+                    cv_done.notify_one();
+                }
+            }
+        }
+    }
+
+    void dispatch_batch(uint32_t task_cnt) noexcept {
+        if (task_cnt == 0u) return;
+        if (workers.empty() || task_cnt <= 1u) {
+            num_tasks = task_cnt;
+            next_task.store(0u, std::memory_order_relaxed);
+            run_tasks();
+            return;
+        }
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            num_tasks = task_cnt;
+            next_task.store(0u, std::memory_order_relaxed);
+            pending_workers = static_cast<uint32_t>(workers.size());
+            ++epoch;
+        }
+        cv_work.notify_all();
+        // Caller thread participates as worker 0 (zero wasted core!).
+        run_tasks();
+        std::unique_lock<std::mutex> lk(mu);
+        cv_done.wait(lk, [&]() { return pending_workers == 0u; });
+    }
+};
+
+DsAdaptivePromoter::DsAdaptivePromoter() : impl_(std::make_unique<Impl>()) {}
+DsAdaptivePromoter::~DsAdaptivePromoter() = default;
+
+bool DsAdaptivePromoter::init(const DsCpuExperts *cpu, uint32_t ready_cap, uint32_t num_threads, std::string *err) {
+    shutdown();
+    if (cpu == nullptr || ready_cap == 0u) {
+        if (err) *err = "DsAdaptivePromoter::init: invalid cpu pointer or ready_cap";
+        return false;
+    }
+    if (!impl_->ready_buf.allocate(size_t(ready_cap) * Impl::kSlotStride, false, err)) {
+        return false;
+    }
+    impl_->cpu = cpu;
+    impl_->ready_cap = ready_cap;
+    impl_->ready_keys.assign(ready_cap, DsExpertKey{});
+    impl_->cand_list.reserve(1024u);
+    impl_->stop = false;
+    impl_->epoch = 0u;
+
+    const uint32_t hw = std::max(1u, std::thread::hardware_concurrency());
+    const uint32_t threads = (num_threads == 0u) ? ((hw >= 16u) ? 8u : hw) : std::min(num_threads, 8u);
+    impl_->n_threads = std::max(1u, threads);
+    impl_->workers.reserve(impl_->n_threads > 1u ? (impl_->n_threads - 1u) : 0u);
+    for (uint32_t t = 1u; t < impl_->n_threads; ++t) {
+        impl_->workers.emplace_back([p = impl_.get()]() { p->worker_loop(); });
+    }
+    impl_->ready = true;
+    reset_session();
+    return true;
+}
+
+void DsAdaptivePromoter::shutdown() noexcept {
+    if (impl_) impl_->shutdown();
+}
+
+void DsAdaptivePromoter::set_disabled(bool disabled) noexcept {
+    if (impl_) impl_->disabled = disabled;
+}
+
+bool DsAdaptivePromoter::is_disabled() const noexcept {
+    return !impl_ || impl_->disabled;
+}
+
+bool DsAdaptivePromoter::is_ready() const noexcept {
+    return impl_ && impl_->ready;
+}
+
+size_t DsAdaptivePromoter::ready_buf_bytes() const noexcept {
+    return impl_ ? impl_->ready_buf.size() : 0u;
+}
+
+void DsAdaptivePromoter::reset_session() noexcept {
+    if (!impl_) return;
+    std::memset(impl_->miss_score, 0, sizeof(impl_->miss_score));
+    std::memset(impl_->cand_queued, 0, sizeof(impl_->cand_queued));
+    std::memset(impl_->in_ready, 0, sizeof(impl_->in_ready));
+    std::memset(impl_->was_promoted, 0, sizeof(impl_->was_promoted));
+    impl_->cand_list.clear();
+    impl_->ready_head = 0u;
+    impl_->ready_tail = 0u;
+    impl_->ready_count = 0u;
+}
+
+void DsAdaptivePromoter::record_miss(uint16_t layer, uint16_t expert, uint32_t active_rows) noexcept {
+    if (!impl_ || impl_->disabled || layer >= DS_NUM_LAYERS || expert >= DS_NUM_ROUTED_EXPERTS) return;
+    const uint32_t prev = impl_->miss_score[layer][expert];
+    const uint32_t add = std::max<uint32_t>(1u, active_rows) + ((prev > 0u) ? 2u : 0u);
+    const uint32_t next = prev + add;
+    impl_->miss_score[layer][expert] = (next > 0xFFFFu) ? uint16_t(0xFFFFu) : static_cast<uint16_t>(next);
+    if (impl_->cand_queued[layer][expert] == 0u) {
+        impl_->cand_queued[layer][expert] = 1u;
+        impl_->cand_list.push_back(DsExpertKey{layer, expert});
+    }
+}
+
+uint32_t DsAdaptivePromoter::ready_count() const noexcept {
+    return impl_ ? impl_->ready_count : 0u;
+}
+
+uint32_t DsAdaptivePromoter::candidate_count() const noexcept {
+    return impl_ ? static_cast<uint32_t>(impl_->cand_list.size()) : 0u;
+}
+
+bool DsAdaptivePromoter::was_promoted(uint16_t layer, uint16_t expert) const noexcept {
+    if (!impl_ || layer >= DS_NUM_LAYERS || expert >= DS_NUM_ROUTED_EXPERTS) return false;
+    return impl_->was_promoted[layer][expert] != 0u;
+}
+
+uint32_t DsAdaptivePromoter::pack_top_candidates_until(const DsExpertStore &store, uint32_t max_experts,
+                                                       uint32_t min_score, const std::function<bool()> &stop_pred,
+                                                       DsAdaptivePromoteStats *stats_out) {
+    if (!impl_ || impl_->disabled || !impl_->ready || impl_->cpu == nullptr || max_experts == 0u ||
+        impl_->ready_count >= impl_->ready_cap) {
+        return 0u;
+    }
+
+    const auto t0 = std::chrono::steady_clock::now();
+    const auto &slot_tbl = store.slot_table();
+
+    struct ScoredCand {
+        uint16_t score = 0u;
+        DsExpertKey key{};
+    };
+    std::vector<ScoredCand> eligible;
+    eligible.reserve(impl_->cand_list.size());
+
+    // Compact cand_list (drop entries already resident in GDDR6) and collect eligible candidates.
+    size_t write_pos = 0u;
+    for (size_t i = 0u; i < impl_->cand_list.size(); ++i) {
+        const DsExpertKey ek = impl_->cand_list[i];
+        if (slot_tbl[ek.layer][ek.expert] != 0u) {
+            impl_->cand_queued[ek.layer][ek.expert] = 0u;
+            continue;
+        }
+        impl_->cand_list[write_pos++] = ek;
+        const uint16_t sc = impl_->miss_score[ek.layer][ek.expert];
+        if (sc >= min_score && impl_->in_ready[ek.layer][ek.expert] == 0u) {
+            eligible.push_back(ScoredCand{sc, ek});
+        }
+    }
+    impl_->cand_list.resize(write_pos);
+    if (eligible.empty()) {
+        return 0u;
+    }
+
+    const uint32_t free_slots = impl_->ready_cap - impl_->ready_count;
+    const uint32_t limit = std::min<uint32_t>(std::min<uint32_t>(static_cast<uint32_t>(eligible.size()), max_experts),
+                                              free_slots);
+    auto cmp = [](const ScoredCand &a, const ScoredCand &b) noexcept {
+        if (a.score != b.score) return a.score > b.score;
+        if (a.key.layer != b.key.layer) return a.key.layer < b.key.layer;
+        return a.key.expert < b.key.expert;
+    };
+    std::partial_sort(eligible.begin(), eligible.begin() + static_cast<ptrdiff_t>(limit), eligible.end(), cmp);
+
+    uint32_t packed = 0u;
+    uint32_t idx = 0u;
+    while (idx < limit) {
+        if (stop_pred && stop_pred()) {
+            break;
+        }
+        const uint32_t batch_n = std::min<uint32_t>(Impl::kMaxMicroBatch, limit - idx);
+        DsExpertKey b_keys[Impl::kMaxMicroBatch]{};
+        uint32_t b_slots[Impl::kMaxMicroBatch]{};
+        uint32_t valid_b = 0u;
+        uint32_t task_cnt = 0u;
+
+        for (uint32_t b = 0u; b < batch_n; ++b) {
+            const DsExpertKey ek = eligible[idx + b].key;
+            DsCpuExpertRawPtrs raw{};
+            if (!impl_->cpu->get_expert_raw_ptrs(ek.layer, ek.expert, raw)) {
+                continue;
+            }
+            const uint32_t dst_slot = (impl_->ready_tail + valid_b) % impl_->ready_cap;
+            uint8_t *banks_base = impl_->ready_buf.data() + size_t(dst_slot) * Impl::kSlotStride;
+            for (uint32_t c = 0u; c < DS_NUM_CHIPS; ++c) {
+                impl_->batch_tasks[task_cnt++] =
+                    Impl::PackTask{raw, c, banks_base + size_t(c) * DS_EXPERT_CHIP_STAGING_BYTES};
+            }
+            b_keys[valid_b] = ek;
+            b_slots[valid_b] = dst_slot;
+            ++valid_b;
+        }
+        idx += batch_n;
+
+        if (task_cnt > 0u) {
+            impl_->dispatch_batch(task_cnt);
+            for (uint32_t b = 0u; b < valid_b; ++b) {
+                impl_->ready_keys[b_slots[b]] = b_keys[b];
+                impl_->in_ready[b_keys[b].layer][b_keys[b].expert] = 1u;
+            }
+            impl_->ready_tail = (impl_->ready_tail + valid_b) % impl_->ready_cap;
+            impl_->ready_count += valid_b;
+            packed += valid_b;
+        }
+    }
+
+    if (stats_out != nullptr) {
+        stats_out->packed_count += packed;
+        stats_out->pack_ms +=
+            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    }
+    return packed;
+}
+
+bool DsAdaptivePromoter::flush_ready_to_store(DsExpertStore &store, uint32_t max_uploads,
+                                              DsAdaptivePromoteStats *stats_out, std::string *err) {
+    if (!impl_ || impl_->disabled || !impl_->ready || max_uploads == 0u) {
+        return true;
+    }
+    const auto &slot_tbl = store.slot_table();
+    uint32_t uploaded = 0u;
+    while (uploaded < max_uploads && impl_->ready_count > 0u) {
+        const uint32_t slot = impl_->ready_head;
+        const DsExpertKey key = impl_->ready_keys[slot];
+        impl_->ready_head = (impl_->ready_head + 1u) % impl_->ready_cap;
+        --impl_->ready_count;
+        impl_->in_ready[key.layer][key.expert] = 0u;
+
+        if (slot_tbl[key.layer][key.expert] != 0u) {
+            store.touch_lru(key.layer, key.expert);
+            continue;
+        }
+
+        const uint8_t *banks = impl_->ready_buf.data() + size_t(slot) * Impl::kSlotStride;
+        const auto t_u0 = std::chrono::steady_clock::now();
+        if (!store.upload_prepacked_banks(key.layer, key.expert, banks, err)) {
+            return false;
+        }
+        const double u_ms =
+            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_u0).count();
+        impl_->was_promoted[key.layer][key.expert] = 1u;
+        impl_->miss_score[key.layer][key.expert] >>= 1u;
+        ++uploaded;
+        if (stats_out != nullptr) {
+            stats_out->promoted_count += 1u;
+            stats_out->upload_ms += u_ms;
         }
     }
     return true;

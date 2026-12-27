@@ -1911,38 +1911,42 @@ int main(int argc, char **argv) {
         if (stream_scratch_base == UINT32_MAX) {
             throw std::runtime_error("DsExpertStore::reserve_stream_scratch_slots failed");
         }
-        // Stage-20B: Unlock least-frequently-used 512 fixed slots (ranks 3,882..4,393) into dynamic LRU
-        // AFTER warm-load / cache finalize (zero NVMe cache invalidation!), expanding the adaptive LRU pool
-        // from 994 -> 1,506 slots while keeping pinned DDR5 arena ~201 GiB (zero Linux swap spill!).
-        uint32_t unlock_tail_fixed = 512u;
+        // Stage-22: Unlock 3,370 tail fixed slots (ranks 1,024..4,393) into dynamic LRU AFTER warm-load /
+        // cache finalize (zero NVMe cache invalidation!), expanding the adaptive GDDR6 working set 2.9x
+        // from 1,506 -> 4,364 slots (1,024 core fixed + 4,364 adaptive LRU + 30 PCIe scratch) while keeping
+        // the exclusive DDR5 hugepage arena at 181.54 GiB (< 198.9 GiB MemFree => ZERO Linux swap!).
+        uint32_t unlock_tail_fixed = 3370u;
         if (const char *uenv = std::getenv("DS_UNLOCK_FIXED"); uenv != nullptr && *uenv != '\0') {
             unlock_tail_fixed = static_cast<uint32_t>(std::strtoul(uenv, nullptr, 10));
         }
         const uint32_t unlocked_fixed =
             (store.fixed_count() > unlock_tail_fixed) ? store.unlock_tail_fixed_to_dynamic(unlock_tail_fixed) : 0u;
         std::printf("[PASS] Reserved %u PCIe stream scratch slots [%u..%u] + unlocked %u tail fixed -> "
-                    "%u universal fixed + %u adaptive dynamic LRU (Stage-20B, NVMe cache preserved)\n",
+                    "%u core fixed + %u adaptive dynamic LRU (Stage-22, NVMe cache preserved)\n",
                     DS_PF256_PCIE_MAX_STREAM, stream_scratch_base, plan.expert_pool_num_slots - 1u, unlocked_fixed,
                     store.fixed_count(), stream_scratch_base - store.fixed_count());
 
-        // 5. Stage-5G/7C: Release 476 GB safetensors page cache & pin ALL non-fixed experts (cold + 512 LRU) in DDR5!
+        // 5. Stage-22A: Release 476 GB safetensors page cache & pin 100% of non-resident experts + eviction cushion
+        //    in a zero-swap exclusive DDR5 hugepage arena (~181.54 GiB) with dynamic slot recycling on GDDR6 eviction!
         st.release_page_cache();
         {
-            const auto ranked = ds::ds_rank_experts_by_use(expert_counts);
-            std::vector<std::pair<uint16_t, uint16_t>> cold_order;
-            cold_order.reserve(ranked.size());
-            for (const auto &ek : ranked) {
-                if (!store.is_fixed(ek.layer, ek.expert)) {
-                    cold_order.emplace_back(ek.layer, ek.expert);
-                }
+            size_t target_ddr5_slots = ds::DS_DEFAULT_DDR5_EXPERT_SLOTS;
+            if (const char *denv = std::getenv("DS_DDR5_EXPERT_SLOTS"); denv != nullptr && *denv != '\0') {
+                target_ddr5_slots = static_cast<size_t>(std::strtoull(denv, nullptr, 10));
             }
+            const auto ranked = ds::ds_rank_experts_by_use(expert_counts);
+            const auto cold_order = ds::ds_build_exclusive_ddr5_pin_order(ranked, store, target_ddr5_slots);
             const auto t_pin0 = std::chrono::steady_clock::now();
             if (!cpu_experts.pin_cold_experts_in_ram(cold_order, cold_order.size(), 14u, &err)) {
                 throw std::runtime_error("pin_cold_experts_in_ram failed: " + err);
             }
             st.release_page_cache();
+            store.set_evict_prepare_callback([&](uint16_t vl, uint16_t ve) {
+                (void)cpu_experts.ensure_expert_pinned(vl, ve, store.slot_table());
+            });
             const double pin_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_pin0).count();
-            std::printf("[PASS] Pinned %zu/%zu non-fixed experts in DDR5 hugepage arena (%.2f GiB) in %.1f s (safetensors page cache released)\n",
+            std::printf("[PASS] Pinned %zu/%zu exclusive DDR5 experts (%.2f GiB, zero-swap arena) in %.1f s "
+                        "(safetensors page cache released)\n",
                         cpu_experts.pinned_expert_count(), cold_order.size(),
                         double(cpu_experts.pinned_arena_bytes()) / double(1ull << 30), pin_sec);
         }
@@ -2000,214 +2004,21 @@ int main(int argc, char **argv) {
             }
         };
 
-        // Stage-9B: CPU-only background expert pre-packer (1 lightweight thread + 64-slot ready ring = ~1.28 GiB).
-        // Never contends with Zen-5 cpu_experts.compute_layer() (guarded by cpu_busy atomic) and never touches PCIe!
-        // Main thread flushes ready pre-packed bank buffers strictly after wait_done() when all 4 chips are 100% IDLE.
-        constexpr size_t kBgReqCap = 512u;
-        constexpr size_t kBgReadyCap = 64u;
-        constexpr size_t kBgSlotBytes = size_t(ds::DS_NUM_CHIPS) * ds::DS_EXPERT_CHIP_STAGING_BYTES;
-        constexpr size_t kBgSlotStride = ((kBgSlotBytes + 4095u) / 4096u) * 4096u;
-        struct BgPrepacker {
-            const ds::DsCpuExperts *cpu = nullptr;
-            ds::DsHugeBuffer ready_buf;
-            ds::DsHugeBuffer raw_scratch;
-
-            std::mutex mu;
-            std::condition_variable cv;
-            std::atomic<bool> cpu_busy{false};
-            std::atomic<bool> prefill_active{false};
-            std::atomic<bool> stop{false};
-            bool disabled = false;
-            bool packing = false;
-            uint64_t clear_gen = 0u;
-
-            std::array<ds::DsExpertKey, kBgReqCap> req_ring{};
-            size_t req_head = 0u;
-            size_t req_tail = 0u;
-            size_t req_count = 0u;
-            uint8_t in_req[DS_NUM_LAYERS][ds::DS_NUM_ROUTED_EXPERTS]{};
-            uint16_t session_miss_cnt[DS_NUM_LAYERS][ds::DS_NUM_ROUTED_EXPERTS]{};
-
-            std::array<ds::DsExpertKey, kBgReadyCap> ready_keys{};
-            size_t ready_head = 0u;
-            size_t ready_tail = 0u;
-            size_t ready_count = 0u;
-            uint8_t in_ready[DS_NUM_LAYERS][ds::DS_NUM_ROUTED_EXPERTS]{};
-            uint8_t was_promoted[DS_NUM_LAYERS][ds::DS_NUM_ROUTED_EXPERTS]{};
-
-            std::thread worker;
-
-            BgPrepacker() = default;
-            ~BgPrepacker() { shutdown(); }
-            BgPrepacker(const BgPrepacker &) = delete;
-            BgPrepacker &operator=(const BgPrepacker &) = delete;
-
-            bool init(const ds::DsCpuExperts *cpu_ptr, std::string *err_out) {
-                cpu = cpu_ptr;
-                if (!ready_buf.allocate(kBgReadyCap * kBgSlotStride, false, err_out)) return false;
-                if (!raw_scratch.allocate(size_t(ds::DS_NUM_CHIPS) * ds::DS_EXPERT_STEP, false, err_out)) return false;
-                stop.store(false, std::memory_order_release);
-                worker = std::thread([this]() { worker_loop(); });
-                return true;
-            }
-
-            void shutdown() {
-                stop.store(true, std::memory_order_release);
-                cv.notify_all();
-                if (worker.joinable()) worker.join();
-            }
-
-            void set_cpu_busy(bool busy) noexcept {
-                cpu_busy.store(busy, std::memory_order_release);
-                if (!busy) {
-                    cv.notify_one();
-                }
-            }
-
-            void set_prefill_active(bool active) {
-                prefill_active.store(active, std::memory_order_release);
-                if (active) {
-                    std::unique_lock<std::mutex> lk(mu);
-                    cv.wait(lk, [&]() { return !packing; });
-                } else {
-                    cv.notify_one();
-                }
-            }
-
-            void clear() {
-                std::unique_lock<std::mutex> lk(mu);
-                ++clear_gen;
-                cv.wait(lk, [&]() { return !packing; });
-                req_head = 0u;
-                req_tail = 0u;
-                req_count = 0u;
-                ready_head = 0u;
-                ready_tail = 0u;
-                ready_count = 0u;
-                std::memset(in_req, 0, sizeof(in_req));
-                std::memset(in_ready, 0, sizeof(in_ready));
-                std::memset(session_miss_cnt, 0, sizeof(session_miss_cnt));
-            }
-
-            void record_miss_and_maybe_push(uint16_t l, uint16_t e, uint32_t act_rows = 1u) {
-                if (disabled || l >= DS_NUM_LAYERS || e >= ds::DS_NUM_ROUTED_EXPERTS) return;
-                bool notify = false;
-                {
-                    std::lock_guard<std::mutex> lk(mu);
-                    if (session_miss_cnt[l][e] < 0xFFFFu) ++session_miss_cnt[l][e];
-                    if ((session_miss_cnt[l][e] >= 2u || act_rows >= 2u) &&
-                        in_req[l][e] == 0u && in_ready[l][e] == 0u && req_count < kBgReqCap) {
-                        req_ring[req_tail] = ds::DsExpertKey{l, e};
-                        req_tail = (req_tail + 1u) % kBgReqCap;
-                        ++req_count;
-                        in_req[l][e] = 1u;
-                        notify = true;
-                    }
-                }
-                if (notify) cv.notify_one();
-            }
-
-            void flush_ready(ds::DsExpertStore &store_ref, uint32_t max_count, CpuMissTiming &timing_out,
-                             std::string *err_out) {
-                const auto &slot_tbl = store_ref.slot_table();
-                for (uint32_t i = 0u; i < max_count; ++i) {
-                    size_t slot = 0u;
-                    ds::DsExpertKey key{};
-                    {
-                        std::lock_guard<std::mutex> lk(mu);
-                        if (ready_count == 0u) break;
-                        slot = ready_head;
-                        key = ready_keys[slot];
-                    }
-                    if (slot_tbl[key.layer][key.expert] != 0u) {
-                        store_ref.touch_lru(key.layer, key.expert);
-                    } else {
-                        const uint8_t *banks = ready_buf.data() + slot * kBgSlotStride;
-                        const auto t_p0 = std::chrono::steady_clock::now();
-                        if (!store_ref.upload_prepacked_banks(key.layer, key.expert, banks, err_out)) {
-                            throw std::runtime_error("upload_prepacked_banks failed: " +
-                                                     (err_out ? *err_out : std::string("unknown")));
-                        }
-                        timing_out.promote_ms +=
-                            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_p0).count();
-                        ++timing_out.promoted_count;
-                        was_promoted[key.layer][key.expert] = 1u;
-                    }
-                    {
-                        std::lock_guard<std::mutex> lk(mu);
-                        ready_head = (ready_head + 1u) % kBgReadyCap;
-                        --ready_count;
-                        in_ready[key.layer][key.expert] = 0u;
-                    }
-                    cv.notify_one();
-                }
-            }
-
-            void worker_loop() {
-                for (;;) {
-                    ds::DsExpertKey key{};
-                    size_t dst_slot = 0u;
-                    uint64_t gen = 0u;
-                    {
-                        std::unique_lock<std::mutex> lk(mu);
-                        cv.wait(lk, [&]() {
-                            return stop.load(std::memory_order_acquire) ||
-                                   (!cpu_busy.load(std::memory_order_acquire) &&
-                                    !prefill_active.load(std::memory_order_acquire) && req_count > 0u &&
-                                    ready_count < kBgReadyCap);
-                        });
-                        if (stop.load(std::memory_order_acquire)) return;
-                        if (cpu_busy.load(std::memory_order_acquire) ||
-                            prefill_active.load(std::memory_order_acquire) || req_count == 0u ||
-                            ready_count >= kBgReadyCap) {
-                            continue;
-                        }
-                        key = req_ring[req_head];
-                        req_head = (req_head + 1u) % kBgReqCap;
-                        --req_count;
-                        in_req[key.layer][key.expert] = 0u;
-                        dst_slot = ready_tail;
-                        gen = clear_gen;
-                        packing = true;
-                    }
-
-                    bool ok = false;
-                    if (!stop.load(std::memory_order_acquire)) {
-                        ds::DsCpuExpertRawPtrs raw{};
-                        if (cpu != nullptr && cpu->get_expert_raw_ptrs(key.layer, key.expert, raw)) {
-                            uint8_t *banks_out = ready_buf.data() + dst_slot * kBgSlotStride;
-                            ok = ds::ds_prepack_expert_all_chips_banks(raw.w1_nib, raw.w1_sc, raw.w3_nib, raw.w3_sc,
-                                                                       raw.w2_nib, raw.w2_sc, raw_scratch.data(),
-                                                                       banks_out);
-                        }
-                    }
-
-                    {
-                        std::lock_guard<std::mutex> lk(mu);
-                        packing = false;
-                        if (ok && gen == clear_gen && in_ready[key.layer][key.expert] == 0u && ready_count < kBgReadyCap) {
-                            ready_keys[dst_slot] = key;
-                            ready_tail = (ready_tail + 1u) % kBgReadyCap;
-                            ++ready_count;
-                            in_ready[key.layer][key.expert] = 1u;
-                        }
-                    }
-                    cv.notify_all();
-                }
-            }
-        };
-
-        BgPrepacker prepacker;
+        // Stage-22B: Zero-Contention Dead-Window 8-Thread Adaptive Promoter (48-slot ready ring = ~0.90 GiB).
+        // NEVER runs during DsCpuExperts::compute_layer() or prefill; packs top-scored candidates in 2-expert x 4-chip
+        // (8-task) AVX2 micro-batches overlapped inside DSpark draft's 11-59 ms dead DDR5 window, then flushes
+        // across all 4 PCIe links right BEFORE run_verify_multi() so promoted experts hit on the current step!
+        ds::DsAdaptivePromoter promoter;
+        if (!promoter.init(&cpu_experts, 48u, 8u, &err)) {
+            throw std::runtime_error("DsAdaptivePromoter::init failed: " + err);
+        }
         if (const char *dp_env = std::getenv("DS_DISABLE_PREPACKER");
             dp_env != nullptr && dp_env[0] != '\0' && std::strcmp(dp_env, "0") != 0) {
-            prepacker.disabled = true;
-            std::printf("[ds-stage5-spec] DS_DISABLE_PREPACKER=1: BgPrepacker promotions disabled\n");
+            promoter.set_disabled(true);
+            std::printf("[ds-stage5-spec] DS_DISABLE_PREPACKER=1: DsAdaptivePromoter disabled\n");
         }
-        if (!prepacker.init(&cpu_experts, &err)) {
-            throw std::runtime_error("BgPrepacker::init failed: " + err);
-        }
-        std::printf("[PASS] Stage-9B background CPU pre-packer started (64-slot ready ring = %.2f GiB)\n",
-                    double(kBgReadyCap * kBgSlotStride) / double(1ull << 30));
+        std::printf("[PASS] Stage-22B zero-contention 8-thread DsAdaptivePromoter ready (48-slot ring = %.2f GiB)\n",
+                    double(promoter.ready_buf_bytes()) / double(1ull << 30));
 
         // Stage-13A: Pipelined 8-thread CPU pre-packer + 4-chip parallel PCIe streamer for large prefill (>= 512 rows).
         // Streams cold experts directly into dynamic GDDR6 LRU slots while all 4 chips wait on slots_ready_seq,
@@ -2661,9 +2472,6 @@ int main(int argc, char **argv) {
                     } else {
                         ++cpu_misses_out;
                         ds::DsCpuExpertTask &ct = cold_tasks[num_cold++];
-                        if (num_cold == 1u) {
-                            prepacker.set_cpu_busy(true);
-                        }
                         ct.expert_id = eid;
                         uint32_t act_rows = 0u;
                         for (uint32_t r = 0u; r < m_rows; ++r) {
@@ -2677,7 +2485,7 @@ int main(int argc, char **argv) {
                             if (w != 0.0f) ++act_rows;
                             ct.weights[r] = w;
                         }
-                        prepacker.record_miss_and_maybe_push(uint16_t(l), eid, act_rows);
+                        promoter.record_miss(uint16_t(l), eid, act_rows);
                     }
                 }
 
@@ -2709,10 +2517,8 @@ int main(int argc, char **argv) {
                     }
                     const auto t_c1 = std::chrono::steady_clock::now();
                     check_bf16_finite("dec_hnorm_from_chip", pos_dbg, l, h_norm_cpu.data(), m_rows, DS_DIM, n_uniq, num_cold);
-                    prepacker.set_cpu_busy(true);
                     cpu_experts.compute_layer(l, h_norm_cpu.data(), m_rows, cold_tasks.data(), num_cold,
                                               cpu_out_f32.data());
-                    prepacker.set_cpu_busy(false);
                     check_f32_finite("dec_cpu_out", pos_dbg, l, cpu_out_f32.data(), m_rows, DS_DIM, n_uniq, num_cold);
                     const auto t_c2 = std::chrono::steady_clock::now();
                     const uint32_t out_bytes = m_rows * DS_DIM * uint32_t(sizeof(float));
@@ -2781,7 +2587,7 @@ int main(int argc, char **argv) {
         auto run_dspark_draft = [&](uint32_t pos_base, uint32_t last_tok, uint32_t rem_start, uint32_t rem_cnt,
                                     std::array<uint32_t, DS_DSPARK_BLOCK_SIZE> &draft_out,
                                     std::array<float, DS_DSPARK_BLOCK_SIZE> &conf_out,
-                                    double &ms_out, double &eth_out) {
+                                    double &ms_out, double &eth_out, bool is_first_step = false) {
             ds::ds_upload_replicated_ch0_4chip(sess, plan.embed_in_dram_addr,
                                                embed_bf16 + size_t(last_tok) * DS_DIM, DS_DIM * 2u);
             ++step_seq;
@@ -2795,6 +2601,16 @@ int main(int argc, char **argv) {
             for (size_t r = 0; r < 4; ++r) {
                 sess.write_l1(r, lead[r], DS_L1_STEP_MB_ADDR + 8u, reinterpret_cast<const uint8_t *>(&cmd) + 8u, 56u);
                 sess.write_l1_u32(r, lead[r], DS_L1_STEP_MB_ADDR, step_seq);
+            }
+            // Stage-22B: Overlap 8-thread AVX2 pre-packing of top-scored cold experts inside DSpark's
+            // 11-59 ms dead DDR5 window while all 4 Blackhole chips execute DSpark on-device!
+            if (sess.is_silicon() && !promoter.is_disabled()) {
+                (void)promoter.pack_top_candidates_until(
+                    store, is_first_step ? 32u : 12u, is_first_step ? 2u : 3u, [&]() {
+                        return sess.read_l1_u32(0u, lead[0],
+                                                DS_L1_STEP_MB_ADDR + uint32_t(offsetof(DsStepMailbox, done))) ==
+                               step_seq;
+                    });
             }
             if (!wait_done(sess, lead, 4u, step_seq, 30000)) {
                 throw std::runtime_error("Timeout waiting for DS_OP_STEP_DSPARK at pos=" + std::to_string(pos_base));
@@ -2843,8 +2659,6 @@ int main(int argc, char **argv) {
                 throw std::runtime_error(non_finite_diag);
             }
             read_prof(pm);
-            // Stage-20A: Fast idle-chip flush of pre-packed experts (up to 12 per decode step, ZERO PCIe contention!)
-            prepacker.flush_ready(store, 12u, cpu_timing_out, &err);
             if (!do_lm) return;
             DsStepMailbox out_mb{};
             sess.read_l1(0u, lead[0], DS_L1_STEP_MB_ADDR, &out_mb, sizeof(out_mb));
@@ -2935,7 +2749,8 @@ int main(int argc, char **argv) {
                         }
                         diag_layer_exps[l].push_back(Pf32ExpDiag{
                             eid, addr, act_rows_u, row_mask_u,
-                            (eid < ds::DS_NUM_ROUTED_EXPERTS) ? prepacker.was_promoted[l][eid] : uint8_t(0u)});
+                            (eid < ds::DS_NUM_ROUTED_EXPERTS && promoter.was_promoted(uint16_t(l), eid)) ? uint8_t(1u)
+                                                                                                         : uint8_t(0u)});
                     }
                     if (addr != 0u) {
                         ++hits_out;
@@ -2943,9 +2758,6 @@ int main(int argc, char **argv) {
                     } else {
                         ++cpu_misses_out;
                         ds::DsCpuExpertTask &ct = cold_tasks[num_cold++];
-                        if (num_cold == 1u) {
-                            prepacker.set_cpu_busy(true);
-                        }
                         ct.expert_id = eid;
                         uint32_t act_rows = 0u;
                         for (uint32_t r = 0u; r < m_rows; ++r) {
@@ -2959,7 +2771,7 @@ int main(int argc, char **argv) {
                             if (w != 0.0f) ++act_rows;
                             ct.weights[r] = w;
                         }
-                        prepacker.record_miss_and_maybe_push(uint16_t(l), eid, act_rows);
+                        promoter.record_miss(uint16_t(l), eid, act_rows);
                     }
                 }
 
@@ -3073,10 +2885,8 @@ int main(int argc, char **argv) {
                         }
                         std::fflush(stderr);
                     }
-                    prepacker.set_cpu_busy(true);
                     cpu_experts.compute_layer(l, h_norm_cpu.data(), m_rows, cold_tasks.data(), num_cold,
                                               cpu_out_f32.data());
-                    prepacker.set_cpu_busy(false);
                     check_f32_finite("pf32_cpu_out", pos_dbg, l, cpu_out_f32.data(), m_rows, DS_DIM, n_uniq, num_cold);
                     const auto t_c2 = std::chrono::steady_clock::now();
                     const uint32_t out_bytes = m_rows * DS_DIM * uint32_t(sizeof(float));
@@ -3100,11 +2910,6 @@ int main(int argc, char **argv) {
                                         bool do_lm, StepProfMs &pm, uint32_t &uniq_sum_out, uint64_t &hits_out,
                                         uint64_t &cpu_misses_out, CpuMissTiming &cpu_timing_out,
                                         uint32_t extra_pf_flags = 0u) -> uint32_t {
-            struct PrefillGuard {
-                BgPrepacker &p;
-                explicit PrefillGuard(BgPrepacker &pp) : p(pp) { p.set_prefill_active(true); }
-                ~PrefillGuard() { p.set_prefill_active(false); }
-            } pf_guard(prepacker);
             stage_engram_rows_pf32(sess, st, tables, plan, all_ids, pos_base, m_rows);
             const bool parallel = ds::ds_session_parallel_dram_safe(sess);
             for (uint32_t r = 0u; r < m_rows; ++r) {
@@ -3140,10 +2945,6 @@ int main(int argc, char **argv) {
                 throw std::runtime_error(non_finite_diag);
             }
             read_prof(pm);
-            // Stage-9B: Fast idle-chip flush of pre-packed experts between prefill chunks (up to 48, ZERO PCIe contention!)
-            if (m_rows >= 8u) {
-                prepacker.flush_ready(store, 48u, cpu_timing_out, &err);
-            }
             if (!do_lm) return 0u;
             DsStepMailbox out_mb{};
             sess.read_l1(0u, lead[0], DS_L1_STEP_MB_ADDR, &out_mb, sizeof(out_mb));
@@ -3252,7 +3053,7 @@ int main(int argc, char **argv) {
                         if (w != 0.0f) ++act_rows;
                         ct.weights[r] = w;
                     }
-                    prepacker.record_miss_and_maybe_push(uint16_t(l), eid, act_rows);
+                    promoter.record_miss(uint16_t(l), eid, act_rows);
                 };
                 for (uint32_t u = 0u; u < n_uniq; ++u) {
                     const uint16_t eid = rout.unique_experts[u];
@@ -3281,6 +3082,7 @@ int main(int argc, char **argv) {
                     for (const auto &cand : cold_cands) {
                         if (stream_misses.size() < max_stream && cand.na >= min_na) {
                             stream_misses.push_back(ColdExpertStreamer::MissItem{cand.u_idx, cand.expert_id});
+                            promoter.record_miss(uint16_t(l), cand.expert_id, cand.na);
                         } else {
                             add_cpu_miss_task(cand.expert_id);
                         }
@@ -3317,11 +3119,9 @@ int main(int argc, char **argv) {
                     DsPf256SlotsIn sin_stream{};
                     DsPf256StreamDesc sdesc{};
                     double pack_ms = 0.0;
-                    prepacker.set_cpu_busy(true);
                     const bool pack_ok = cold_streamer.pack_layer_pcie_pull(
                         uint16_t(l), stream_misses, store, stream_scratch_base, pcie_pull_buf, sin_stream, sdesc,
                         pack_ms, &err);
-                    prepacker.set_cpu_busy(false);
                     if (!pack_ok) {
                         throw std::runtime_error("Stage-18A ColdExpertStreamer::pack_layer_pcie_pull failed at layer=" +
                                                  std::to_string(l) + ": " + err);
@@ -3361,10 +3161,8 @@ int main(int argc, char **argv) {
                         auto *cpu_out_dma = reinterpret_cast<float *>(
                             static_cast<uint8_t *>(pcie_pull_buf[0].ptr) + DS_PF256_PCIE_CPU_MISS_OUT_OFF);
                         const auto t_c1 = std::chrono::steady_clock::now();
-                        prepacker.set_cpu_busy(true);
                         cpu_experts.compute_layer(l, h_norm_dma, total_rows, pf256_cold_tasks.data(), num_cold,
                                                   cpu_out_dma);
-                        prepacker.set_cpu_busy(false);
                         const auto t_c2 = std::chrono::steady_clock::now();
                         std::atomic_thread_fence(std::memory_order_release);
                         sess.write_l1_u32(0u, lead[0],
@@ -3388,10 +3186,8 @@ int main(int argc, char **argv) {
                             }
                         }
                         const auto t_c1 = std::chrono::steady_clock::now();
-                        prepacker.set_cpu_busy(true);
                         cpu_experts.compute_layer(l, h_norm_cpu.data(), total_rows, pf256_cold_tasks.data(), num_cold,
                                                   cpu_out_f32.data());
-                        prepacker.set_cpu_busy(false);
                         const auto t_c2 = std::chrono::steady_clock::now();
                         // Stage-12A: Write cpu_miss_out striped across all 8 DRAM channels (ch=r&7, off=(r>>3)*20480)!
                         for (uint32_t ch = 0u; ch < 8u; ++ch) {
@@ -3427,11 +3223,6 @@ int main(int argc, char **argv) {
                                          bool do_lm, StepProfMs &pm, uint32_t &uniq_sum_out, uint64_t &hits_out,
                                          uint64_t &cpu_misses_out, CpuMissTiming &cpu_timing_out,
                                          uint32_t extra_pf_flags = 0u) -> uint32_t {
-            struct PrefillGuard {
-                BgPrepacker &p;
-                explicit PrefillGuard(BgPrepacker &pp) : p(pp) { p.set_prefill_active(true); }
-                ~PrefillGuard() { p.set_prefill_active(false); }
-            } pf_guard(prepacker);
             stage_engram_rows_pf256(sess, st, tables, plan, all_ids, pos_base, total_rows);
             const bool parallel = ds::ds_session_parallel_dram_safe(sess);
             std::vector<uint16_t> ch_emb[8];
@@ -3476,9 +3267,6 @@ int main(int argc, char **argv) {
                                          std::to_string(total_rows) + ") at pos=" + std::to_string(pos_base));
             }
             read_prof(pm);
-            if (total_rows >= 8u) {
-                prepacker.flush_ready(store, 48u, cpu_timing_out, &err);
-            }
             if (!do_lm) return 0u;
             DsStepMailbox out_mb{};
             sess.read_l1(0u, lead[0], DS_L1_STEP_MB_ADDR, &out_mb, sizeof(out_mb));
@@ -3551,7 +3339,7 @@ int main(int argc, char **argv) {
 
         auto run_spec_generation = [&](const char *tag, const std::vector<uint32_t> &prompt_ids,
                                        uint32_t limit_tokens) -> std::vector<uint32_t> {
-            prepacker.clear();
+            promoter.reset_session();
             std::printf("\n====================================================================\n");
             std::printf("[ds-stage5-spec:%s] 6-Row Batched Prefill (%zu prompt tokens, adaptive=%s thresh=%.2f ngram=%s)...\n",
                         tag, prompt_ids.size(), fixed_depth ? "OFF" : "ON", double(conf_thresh),
@@ -3581,6 +3369,7 @@ int main(int argc, char **argv) {
             uint64_t sum_uniq_exp = 0u;
             uint64_t vfy_cpu_miss_count = 0u;
             CpuMissTiming vfy_cpu_timing{};
+            const auto t_dec_wall0 = std::chrono::steady_clock::now();
 
             while (generated.size() < limit_tokens && cur_tok != ds::DS_EOS_TOKEN_ID) {
                 const uint32_t pos_base = uint32_t(all_ids.size() - 1u); // position of cur_tok
@@ -3618,8 +3407,20 @@ int main(int argc, char **argv) {
                         rem_cnt = 128u;
                     }
                     run_dspark_draft(pos_base + 1u, cur_tok, rem_start, rem_cnt, draft, draft_conf, draft_ms,
-                                     draft_eth_ms);
+                                     draft_eth_ms, spec_steps == 0u);
                     dspark_rem_pos = pos_base;
+                }
+
+                // Stage-22B: Flush experts pre-packed during DSpark's dead DDR5 window into GDDR6 BEFORE
+                // run_verify_multi() launches, so promoted experts hit GDDR6 on THIS verify step!
+                CpuMissTiming step_ctiming{};
+                if (sess.is_silicon() && !promoter.is_disabled() && promoter.ready_count() > 0u) {
+                    ds::DsAdaptivePromoteStats ps{};
+                    if (!promoter.flush_ready_to_store(store, (spec_steps == 0u) ? 24u : 8u, &ps, &err)) {
+                        throw std::runtime_error("DsAdaptivePromoter::flush_ready_to_store failed: " + err);
+                    }
+                    step_ctiming.promoted_count += ps.promoted_count;
+                    step_ctiming.promote_ms += ps.upload_ms;
                 }
 
                 // Stage-5I: Confidence-Guided Adaptive Verify Depth (m_rows = 2..6, 100% lossless!)
@@ -3649,7 +3450,6 @@ int main(int argc, char **argv) {
                 StepProfMs vpm{};
                 uint32_t uniq_sum = 0u;
                 uint64_t step_hits = 0u, step_cmiss = 0u;
-                CpuMissTiming step_ctiming{};
                 run_verify_multi(ctx_batch, pos_base, batch, m_rows, true, verified, vpm, uniq_sum, step_hits,
                                  step_cmiss, step_ctiming);
                 dhits += step_hits;
@@ -3703,12 +3503,15 @@ int main(int argc, char **argv) {
                     step_ctiming.rd_ms, step_ctiming.cpu_ms, step_ctiming.wr_ms);
             }
 
+            const double wall_dec_ms =
+                std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_dec_wall0).count();
             const double hit_pct =
                 (dhits + cpu_miss_count > 0u) ? (100.0 * double(dhits) / double(dhits + cpu_miss_count)) : 100.0;
             const double total_ms = sum_draft_ms + sum_vfy.tot;
             const double avg_acc = (spec_steps > 0u) ? (double(total_accepted) / double(spec_steps)) : 0.0;
             const double avg_m = (spec_steps > 0u) ? (double(sum_m_rows) / double(spec_steps)) : 0.0;
             const double eff_tps = (total_ms > 0.0) ? (double(total_accepted) * 1000.0 / total_ms) : 0.0;
+            const double wall_tps = (wall_dec_ms > 0.0) ? (double(total_accepted) * 1000.0 / wall_dec_ms) : 0.0;
 
             std::printf("[%s] Summary (%u spec steps, %u emitted tokens, avg_accepted=%.2f tok/step, avg_m_rows=%.2f, ngram_hits=%u):\n",
                         tag, spec_steps, total_accepted, avg_acc, avg_m, ngram_hits);
@@ -3741,11 +3544,13 @@ int main(int argc, char **argv) {
                             vfy_cpu_timing.rd_ms * inv, vfy_cpu_timing.cpu_ms * inv, vfy_cpu_timing.wr_ms * inv);
             }
             std::printf("  Expert cache (GDDR6 %u fixed + %u LRU): hits=%llu cpu_misses=%llu (%.1f%% GDDR6 hit rate) | "
-                        "promoted=%llu (%.1f ms idle-chip flush)\n",
-                        store.fixed_count(), store.card_slots() - store.fixed_count(),
+                        "promoted=%llu (%.1f ms pre-vfy flush) | ddr5_repins=%llu\n",
+                        store.fixed_count(), stream_scratch_base - store.fixed_count(),
                         static_cast<unsigned long long>(dhits), static_cast<unsigned long long>(cpu_miss_count), hit_pct,
-                        static_cast<unsigned long long>(cpu_miss_timing.promoted_count), cpu_miss_timing.promote_ms);
-            std::printf("  >>> EFFECTIVE THROUGHPUT: %.2f tok/s <<<\n", eff_tps);
+                        static_cast<unsigned long long>(cpu_miss_timing.promoted_count), cpu_miss_timing.promote_ms,
+                        static_cast<unsigned long long>(cpu_experts.dynamic_repin_count()));
+            std::printf("  >>> EFFECTIVE THROUGHPUT: %.2f tok/s (wall: %.2f tok/s, %.1f ms) <<<\n",
+                        eff_tps, wall_tps, wall_dec_ms);
             std::printf("  Generated text: %s\n", tables.decode_tokens(generated).c_str());
             if (generated.empty()) {
                 throw std::runtime_error(std::string(tag) + ": empty generated output!");
@@ -3814,7 +3619,7 @@ int main(int argc, char **argv) {
                 }
                 pf256.push_back(128804u);
                 pf256.push_back(128822u);
-                prepacker.clear();
+                promoter.reset_session();
                 uint64_t pf_hits = 0u, pf_misses = 0u;
                 CpuMissTiming pf_cpu_t{};
                 StepProfMs pf_prof{};
@@ -3847,7 +3652,7 @@ int main(int argc, char **argv) {
                 }
                 pf1024.push_back(128804u);
                 pf1024.push_back(128822u);
-                prepacker.clear();
+                promoter.reset_session();
                 uint64_t pf_hits = 0u, pf_misses = 0u;
                 CpuMissTiming pf_cpu_t{};
                 StepProfMs pf_prof{};
@@ -3893,7 +3698,7 @@ int main(int argc, char **argv) {
                 }
                 pf2048.push_back(128804u);
                 pf2048.push_back(128822u);
-                prepacker.clear();
+                promoter.reset_session();
                 uint64_t pf_hits = 0u, pf_misses = 0u;
                 CpuMissTiming pf_cpu_t{};
                 StepProfMs pf_prof{};
@@ -3939,7 +3744,7 @@ int main(int argc, char **argv) {
                 }
                 pf256.push_back(128804u);
                 pf256.push_back(128822u);
-                prepacker.clear();
+                promoter.reset_session();
                 uint64_t pf_hits = 0u, pf_misses = 0u;
                 CpuMissTiming pf_cpu_t{};
                 StepProfMs pf_prof{};
@@ -3968,7 +3773,7 @@ int main(int argc, char **argv) {
                 }
                 pf1024.push_back(128804u);
                 pf1024.push_back(128822u);
-                prepacker.clear();
+                promoter.reset_session();
                 uint64_t pf_hits = 0u, pf_misses = 0u;
                 CpuMissTiming pf_cpu_t{};
                 StepProfMs pf_prof{};
@@ -4001,7 +3806,7 @@ int main(int argc, char **argv) {
 
         // Clean shutdown
         cold_streamer.shutdown();
-        prepacker.shutdown();
+        promoter.shutdown();
         ++step_seq;
         DsStepMailbox stop_cmd{};
         stop_cmd.op = DS_OP_STOP;
