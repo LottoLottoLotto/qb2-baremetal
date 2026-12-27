@@ -278,6 +278,9 @@ struct FastEngramStager {
     int sc_fd[2]{-1, -1};
     uint64_t w_off[2]{};
     uint64_t sc_off[2]{};
+    size_t sc_nbytes[2]{0u, 0u};
+    uint8_t *sc_pinned[2]{nullptr, nullptr};
+    float fp8_lut[256]{};
     bool ready = false;
     std::vector<uint64_t> cache_tags[2];
     std::vector<uint16_t> cache_vals[2];
@@ -350,6 +353,7 @@ struct FastEngramStager {
             sc_fd[ei] = st.shard_fd(sc->shard_index);
             w_off[ei] = w->file_offset;
             sc_off[ei] = sc->file_offset;
+            sc_nbytes[ei] = sc->nbytes;
             if (w_fd[ei] >= 0) (void)::posix_fadvise(w_fd[ei], 0, 0, POSIX_FADV_RANDOM);
             if (sc_fd[ei] >= 0) (void)::posix_fadvise(sc_fd[ei], 0, 0, POSIX_FADV_RANDOM);
             advise_random(w->data, w->nbytes);
@@ -357,6 +361,9 @@ struct FastEngramStager {
             cache_tags[ei].assign(kCacheSlots, kEmptyRow);
             cache_vals[ei].assign(kCacheSlots * 256u, 0u);
             pos_cache[ei].assign(kPosCacheSlots, PosCacheSlot{});
+        }
+        for (uint32_t b = 0u; b < 256u; ++b) {
+            fp8_lut[b] = ds::DsSafetensors::fp8_e4m3_to_f32(static_cast<uint8_t>(b));
         }
         stage_multi_buf.resize(size_t(DS_MAX_ROWS) * 2u * ds::DS_ENGRAM_ROW_WIDTH);
         misses.reserve(1024u);
@@ -368,6 +375,49 @@ struct FastEngramStager {
             workers.emplace_back([this]() { worker_loop(); });
         }
         ready = true;
+    }
+
+    void pin_scales_in_ram(uint32_t copy_threads = 14u) noexcept {
+        constexpr size_t kChunk = 16u * 1024u * 1024u;
+        const uint32_t n_th = std::max(1u, copy_threads);
+        for (int ei = 0; ei < 2; ++ei) {
+            if (sc_nbytes[ei] == 0u || sc_pinned[ei] != nullptr) continue;
+            void *mapped =
+                ::mmap(nullptr, sc_nbytes[ei], PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            if (mapped == MAP_FAILED) {
+                return;
+            }
+            (void)::madvise(mapped, sc_nbytes[ei], MADV_HUGEPAGE);
+            auto *dst = static_cast<uint8_t *>(mapped);
+            const size_t total = sc_nbytes[ei];
+            const size_t n_chunks = (total + kChunk - 1u) / kChunk;
+            std::atomic<size_t> next_c{0u};
+            auto copy_fn = [&]() {
+                for (;;) {
+                    const size_t c = next_c.fetch_add(1u, std::memory_order_relaxed);
+                    if (c >= n_chunks) break;
+                    const size_t off = c * kChunk;
+                    const size_t len = std::min(kChunk, total - off);
+                    if (!pread_exact(sc_fd[ei], sc_off[ei] + off, dst + off, len)) {
+                        std::memcpy(dst + off, sc_data[ei] + off, len);
+                    }
+                }
+            };
+            std::vector<std::thread> ths;
+            ths.reserve(n_th > 1u ? (n_th - 1u) : 0u);
+            for (uint32_t t = 1u; t < n_th; ++t) {
+                ths.emplace_back(copy_fn);
+            }
+            copy_fn();
+            for (auto &t : ths) {
+                if (t.joinable()) t.join();
+            }
+            if (sc_fd[ei] >= 0) {
+                (void)::posix_fadvise(sc_fd[ei], static_cast<off_t>(sc_off[ei]), static_cast<off_t>(total),
+                                      POSIX_FADV_DONTNEED);
+            }
+            sc_pinned[ei] = dst;
+        }
     }
 
     void shutdown() noexcept {
@@ -384,6 +434,12 @@ struct FastEngramStager {
             }
             workers.clear();
         }
+        for (int ei = 0; ei < 2; ++ei) {
+            if (sc_pinned[ei] != nullptr && sc_nbytes[ei] > 0u) {
+                ::munmap(sc_pinned[ei], sc_nbytes[ei]);
+            }
+            sc_pinned[ei] = nullptr;
+        }
     }
 
     inline void convert_row(uint8_t ei, uint64_t row_id, uint16_t *dst) const noexcept {
@@ -392,14 +448,16 @@ struct FastEngramStager {
         const uint8_t *wr = pread_exact(w_fd[ei], w_off[ei] + row_id * 256u, wr_buf, sizeof(wr_buf))
                                 ? wr_buf
                                 : (w_data[ei] + row_id * 256u);
-        const uint8_t *sr = pread_exact(sc_fd[ei], sc_off[ei] + row_id * 8u, sr_buf, sizeof(sr_buf))
-                                ? sr_buf
-                                : (sc_data[ei] + row_id * 8u);
+        const uint8_t *sr = (sc_pinned[ei] != nullptr && (row_id + 1u) * 8u <= sc_nbytes[ei])
+                                ? (sc_pinned[ei] + row_id * 8u)
+                                : (pread_exact(sc_fd[ei], sc_off[ei] + row_id * 8u, sr_buf, sizeof(sr_buf))
+                                       ? sr_buf
+                                       : (sc_data[ei] + row_id * 8u));
         for (uint32_t b = 0u; b < 8u; ++b) {
             const uint8_t e8 = sr[b];
             const float sf = (e8 == 0u) ? 0.0f : ds_math::u2f(uint32_t(e8) << 23u);
             for (uint32_t j = 0u; j < 32u; ++j) {
-                const float v = ds::DsSafetensors::fp8_e4m3_to_f32(wr[b * 32u + j]) * sf;
+                const float v = fp8_lut[wr[b * 32u + j]] * sf;
                 dst[b * 32u + j] = ds_math::f32_to_bf16(v);
             }
         }
@@ -2088,6 +2146,9 @@ ds_status_t ds_engine_create(const ds_engine_config_t *cfg, ds_engine_t **out_en
                 throw DsApiError(DS_ERR_OOM, "pin_cold_experts failed: " + err);
             }
             eng->st.release_page_cache();
+        }
+        if (eng->sess.is_silicon()) {
+            eng->engram_stager.pin_scales_in_ram(14u);
         }
         DsEngine *eng_raw = eng.get();
         eng->store.set_evict_prepare_callback([eng_raw](uint16_t vl, uint16_t ve) {

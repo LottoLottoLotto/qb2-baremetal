@@ -445,12 +445,15 @@ namespace {
         run_hc_mixes_and_norm_multi(ld.hc_ffn_addr, DS_DSPARK_BLOCK_SIZE, scr + kDspScrXStreams, scr + kDspScrHNorm,
                                     attn_pre, ffn_pre, ffn_post, ffn_comb);
 
-        // 3e. Tile h_norm[0..4] (ALREADY in Lead Core 0's kDspXUntiledL1!) ONCE for router + shared + routed!
+        // 3e. Stage-31: 16-core parallel tile of h_norm[0..4] (ALREADY in Lead Core 0's kDspXUntiledL1!)
         if (rank == 0u) {
-            dspark_tile_x_to_l1((const uint16_t *)kDspXUntiledL1, DS_DSPARK_BLOCK_SIZE, DS_DIM, DS_L1_X_ACT_ADDR);
-            noc0_mcast_all(DS_L1_X_ACT_ADDR, DS_L1_X_ACT_ADDR, DS_DIM * 16u, false);
-            noc0_mcast_all(kDspHNormTiledSave, DS_L1_X_ACT_ADDR, DS_DIM * 16u, true);
             noc0_mcast_all(kDspHNormUntiledSave, kDspXUntiledL1, DS_DSPARK_BLOCK_SIZE * DS_DIM * 2u, true);
+        }
+        sync_chip();
+        dspark_tile_x_strided_parallel(kDspHNormUntiledSave, DS_DIM, DS_DSPARK_BLOCK_SIZE, DS_DIM, DS_L1_X_ACT_ADDR,
+                                       true);
+        if (rank == 0u) {
+            noc0_mcast_all(kDspHNormTiledSave, DS_L1_X_ACT_ADDR, DS_DIM * 16u, true);
         }
         sync_chip();
 
@@ -608,42 +611,52 @@ namespace {
         }
     }
 
-    // 4. Final Collapse -> save collapsed[5][5120] for confidence head -> mtp.2.norm -> Along-K BFP4_b Draft LM Head!
+    // 4. Stage-31: Parallel 5-core Final Collapse -> kDspScrOutCol + mtp.2.norm -> 16-core parallel tile -> BFP4_b Draft LM Head!
     if (rank == 0u) {
         noc0_read_sync(c.dram_noc0[0], c.dspark_markov_dram_addr + DS_DSPARK_META_OFF, DS_L1_NORM_W_ADDR, DS_DIM * 4u);
-        const auto *fnw = (const float *)DS_L1_NORM_W_ADDR;
-        for (uint32_t b = 0u; b < DS_DSPARK_BLOCK_SIZE; ++b) {
-            noc0_read_sync(c.dram_noc0[b], scr + kDspScrXStreams, DS_L1_X_STREAMS_ADDR, 4u * DS_DIM * 2u);
-            const auto *s0 = (const uint16_t *)(DS_L1_X_STREAMS_ADDR + 0u * DS_DIM * 2u);
-            const auto *s1 = (const uint16_t *)(DS_L1_X_STREAMS_ADDR + 1u * DS_DIM * 2u);
-            const auto *s2 = (const uint16_t *)(DS_L1_X_STREAMS_ADDR + 2u * DS_DIM * 2u);
-            const auto *s3 = (const uint16_t *)(DS_L1_X_STREAMS_ADDR + 3u * DS_DIM * 2u);
-            auto *col_bf16 = (uint16_t *)DS_L1_H_NORM_ADDR;
-            auto *tmp_f32 = (float *)DS_L1_FFN_ACC_ADDR;
-            float sum_sq = 0.0f;
-            for (uint32_t d = 0u; d < DS_DIM; ++d) {
-                const float v = cur_pre[b][0] * ds_math::bf16_to_f32(s0[d]) +
-                                cur_pre[b][1] * ds_math::bf16_to_f32(s1[d]) +
-                                cur_pre[b][2] * ds_math::bf16_to_f32(s2[d]) +
-                                cur_pre[b][3] * ds_math::bf16_to_f32(s3[d]);
-                const uint16_t b16 = ds_math::f32_to_bf16(v);
-                col_bf16[d] = b16;
-                const float vb = ds_math::bf16_to_f32(b16);
-                tmp_f32[d] = vb;
-                sum_sq += vb * vb;
-            }
-            FENCE();
-            noc0_write_sync(c.dram_noc0[b], scr + kDspScrOutCol, DS_L1_H_NORM_ADDR, DS_DIM * 2u);
-            const float inv_rms = ds_math::fast_rsqrt(sum_sq * (1.0f / float(DS_DIM)) + 1.0e-20f);
-            auto *hn = (uint16_t *)(kDspXUntiledL1 + b * DS_DIM * 2u);
-            for (uint32_t d = 0u; d < DS_DIM; ++d) {
-                hn[d] = ds_math::f32_to_bf16(tmp_f32[d] * inv_rms * fnw[d]);
-            }
-        }
-        dspark_tile_x_to_l1((const uint16_t *)kDspXUntiledL1, DS_DSPARK_BLOCK_SIZE, DS_DIM, DS_L1_X_ACT_ADDR);
-        noc0_mcast_all(DS_L1_X_ACT_ADDR, DS_L1_X_ACT_ADDR, DS_DIM * 16u, false);
+        memcpy((void *)(DS_L1_NORM_W_ADDR + DS_DIM * 4u), (const void *)cur_pre, sizeof(cur_pre));
+        FENCE();
+        noc0_mcast_all(DS_L1_NORM_W_ADDR, DS_L1_NORM_W_ADDR, DS_DIM * 4u + 128u, false);
     }
     sync_chip();
+    if (rank < DS_DSPARK_BLOCK_SIZE) {
+        const uint32_t b = rank;
+        const auto *fnw = (const float *)DS_L1_NORM_W_ADDR;
+        const auto *pre_b = (const float *)(DS_L1_NORM_W_ADDR + DS_DIM * 4u) + b * 4u;
+        noc0_read_sync(c.dram_noc0[b], scr + kDspScrXStreams, DS_L1_X_STREAMS_ADDR, 4u * DS_DIM * 2u);
+        const auto *s0 = (const uint16_t *)(DS_L1_X_STREAMS_ADDR + 0u * DS_DIM * 2u);
+        const auto *s1 = (const uint16_t *)(DS_L1_X_STREAMS_ADDR + 1u * DS_DIM * 2u);
+        const auto *s2 = (const uint16_t *)(DS_L1_X_STREAMS_ADDR + 2u * DS_DIM * 2u);
+        const auto *s3 = (const uint16_t *)(DS_L1_X_STREAMS_ADDR + 3u * DS_DIM * 2u);
+        auto *col_bf16 = (uint16_t *)DS_L1_H_NORM_ADDR;
+        auto *tmp_f32 = (float *)DS_L1_FFN_ACC_ADDR;
+        float sum_sq = 0.0f;
+        for (uint32_t d = 0u; d < DS_DIM; ++d) {
+            const float v = pre_b[0] * ds_math::bf16_to_f32(s0[d]) + pre_b[1] * ds_math::bf16_to_f32(s1[d]) +
+                            pre_b[2] * ds_math::bf16_to_f32(s2[d]) + pre_b[3] * ds_math::bf16_to_f32(s3[d]);
+            const uint16_t b16 = ds_math::f32_to_bf16(v);
+            col_bf16[d] = b16;
+            const float vb = ds_math::bf16_to_f32(b16);
+            tmp_f32[d] = vb;
+            sum_sq += vb * vb;
+        }
+        FENCE();
+        noc0_write_sync(c.dram_noc0[b], scr + kDspScrOutCol, DS_L1_H_NORM_ADDR, DS_DIM * 2u);
+        const float inv_rms = ds_math::fast_rsqrt(sum_sq * (1.0f / float(DS_DIM)) + 1.0e-20f);
+        auto *hn_local = (uint16_t *)DS_L1_H_NORM_ADDR;
+        for (uint32_t d = 0u; d < DS_DIM; ++d) {
+            hn_local[d] = ds_math::f32_to_bf16(tmp_f32[d] * inv_rms * fnw[d]);
+        }
+        FENCE();
+        const uint32_t dst_lead = kDspXUntiledL1 + b * DS_DIM * 2u;
+        if (rank == 0u) {
+            memcpy((void *)dst_lead, (const void *)hn_local, DS_DIM * 2u);
+        } else {
+            noc0_write_sync(c.lead_coord, dst_lead, DS_L1_H_NORM_ADDR, DS_DIM * 2u);
+        }
+    }
+    sync_chip();
+    dspark_tile_x_strided_parallel(kDspXUntiledL1, DS_DIM, DS_DSPARK_BLOCK_SIZE, DS_DIM, DS_L1_X_ACT_ADDR);
 
     // Along-K MSE-optimal BFP4_b Draft LM Head ([32320, 5120]/chip, m_rows = 5, wfmt = 1, ZERO SFPU unpack!)
     if (rank == 0u) { mb.host_wait_cycles = 70u; FENCE(); }
@@ -822,25 +835,40 @@ namespace {
         sync_chip();
     }
 
-    // 6. Confidence Head on Lead Core 0: sigmoid(dot(collapsed[b], conf_w0) + dot(known[b], conf_w1))
+    // 6. Stage-31: Parallel 5-core Confidence Head: sigmoid(dot(collapsed[b], conf_w0) + dot(known[b], conf_w1))
     if (rank == 0u) {
         const uint32_t conf_addr = c.dspark_markov_dram_addr + DS_DSPARK_META_OFF + DS_DIM * 4u;
         noc0_read_sync(c.dram_noc0[0], conf_addr, DS_L1_SCRATCH_ADDR, (DS_DIM + DS_DSPARK_MARKOV_RANK) * 4u);
+        noc0_mcast_all(DS_L1_SCRATCH_ADDR, DS_L1_SCRATCH_ADDR, (DS_DIM + DS_DSPARK_MARKOV_RANK) * 4u, false);
+        noc0_mcast_all(DS_L1_ATTN_META_ADDR, DS_L1_ATTN_META_ADDR, DS_DSPARK_BLOCK_SIZE * 512u, false);
+    }
+    sync_chip();
+    if (rank < DS_DSPARK_BLOCK_SIZE) {
+        const uint32_t b = rank;
         const auto *cw0 = (const float *)DS_L1_SCRATCH_ADDR;
         const auto *cw1 = cw0 + DS_DIM;
+        noc0_read_sync(c.dram_noc0[b], scr + kDspScrOutCol, DS_L1_H_NORM_ADDR, DS_DIM * 2u);
+        const auto *col = (const uint16_t *)DS_L1_H_NORM_ADDR;
+        const auto *kn = (const uint16_t *)(DS_L1_ATTN_META_ADDR + b * 512u);
+        float acc = 0.0f;
+        for (uint32_t d = 0u; d < DS_DIM; ++d) {
+            acc += ds_math::bf16_to_f32(col[d]) * cw0[d];
+        }
+        for (uint32_t r = 0u; r < DS_DSPARK_MARKOV_RANK; ++r) {
+            acc += ds_math::bf16_to_f32(kn[r]) * cw1[r];
+        }
+        const uint32_t slot_addr = DS_L1_SCALAR_ADDR + b * 16u;
+        *(volatile uint32_t *)slot_addr = ds_math::f2u(ds_math::fast_sigmoid(acc));
+        FENCE();
+        if (rank > 0u) {
+            noc0_write_sync(c.lead_coord, slot_addr, slot_addr, 16u);
+        }
+    }
+    sync_chip();
+    if (rank == 0u) {
         for (uint32_t b = 0u; b < DS_DSPARK_BLOCK_SIZE; ++b) {
-            noc0_read_sync(c.dram_noc0[b], scr + kDspScrOutCol, DS_L1_H_NORM_ADDR, DS_DIM * 2u);
-            const auto *col = (const uint16_t *)DS_L1_H_NORM_ADDR;
-            const auto *kn = (const uint16_t *)(DS_L1_ATTN_META_ADDR + b * 512u);
-            float acc = 0.0f;
-            for (uint32_t d = 0u; d < DS_DIM; ++d) {
-                acc += ds_math::bf16_to_f32(col[d]) * cw0[d];
-            }
-            for (uint32_t r = 0u; r < DS_DSPARK_MARKOV_RANK; ++r) {
-                acc += ds_math::bf16_to_f32(kn[r]) * cw1[r];
-            }
             mb.draft_tokens[b] = draft_toks[b];
-            mb.draft_confidences[b] = ds_math::fast_sigmoid(acc);
+            mb.draft_confidences[b] = ds_math::u2f(*(const volatile uint32_t *)(DS_L1_SCALAR_ADDR + b * 16u));
         }
         const uint32_t tot = wall_clock() - t0;
         mb.total_cycles = tot;

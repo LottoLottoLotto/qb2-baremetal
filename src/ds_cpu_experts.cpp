@@ -12,6 +12,7 @@
 #include <cmath>
 #include <condition_variable>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
 #include <mutex>
@@ -422,10 +423,7 @@ inline void dot_p1_2rows_dispatch(const uint8_t *w1_n0, const uint8_t *w1_s0, co
         case 2u: dot_p1_2rows_n<2u, KBlocks, IsNf2>(w1_n0, w1_s0, w1_n1, w1_s1, w3_n0, w3_s0, w3_n1, w3_s1, xs, g0, g1, u0, u1); break;
         case 3u: dot_p1_2rows_n<3u, KBlocks, IsNf2>(w1_n0, w1_s0, w1_n1, w1_s1, w3_n0, w3_s0, w3_n1, w3_s1, xs, g0, g1, u0, u1); break;
         case 4u: dot_p1_2rows_n<4u, KBlocks, IsNf2>(w1_n0, w1_s0, w1_n1, w1_s1, w3_n0, w3_s0, w3_n1, w3_s1, xs, g0, g1, u0, u1); break;
-        case 5u:
-            dot_p1_1row_n<5u, KBlocks, IsNf2>(w1_n0, w1_s0, w3_n0, w3_s0, xs, g0, u0);
-            dot_p1_1row_n<5u, KBlocks, IsNf2>(w1_n1, w1_s1, w3_n1, w3_s1, xs, g1, u1);
-            break;
+        case 5u: dot_p1_2rows_n<5u, KBlocks, IsNf2>(w1_n0, w1_s0, w1_n1, w1_s1, w3_n0, w3_s0, w3_n1, w3_s1, xs, g0, g1, u0, u1); break;
         case 6u:
             dot_p1_1row_n<6u, KBlocks, IsNf2>(w1_n0, w1_s0, w3_n0, w3_s0, xs, g0, u0);
             dot_p1_1row_n<6u, KBlocks, IsNf2>(w1_n1, w1_s1, w3_n1, w3_s1, xs, g1, u1);
@@ -536,10 +534,7 @@ inline void dot_row4_dispatch(const uint8_t *nib0, const uint8_t *sc0, uint32_t 
         case 2u: dot_row4_n<2u, KBlocks, IsNf2>(nib0, sc0, nib_stride, sc_stride, xs, out0, out1, out2, out3); break;
         case 3u: dot_row4_n<3u, KBlocks, IsNf2>(nib0, sc0, nib_stride, sc_stride, xs, out0, out1, out2, out3); break;
         case 4u: dot_row4_n<4u, KBlocks, IsNf2>(nib0, sc0, nib_stride, sc_stride, xs, out0, out1, out2, out3); break;
-        case 5u:
-            dot_row2_n<5u, KBlocks, IsNf2>(nib0, sc0, nib_stride, sc_stride, xs, out0, out1);
-            dot_row2_n<5u, KBlocks, IsNf2>(nib0 + 2u * nib_stride, sc0 + 2u * sc_stride, nib_stride, sc_stride, xs, out2, out3);
-            break;
+        case 5u: dot_row4_n<5u, KBlocks, IsNf2>(nib0, sc0, nib_stride, sc_stride, xs, out0, out1, out2, out3); break;
         case 6u:
             dot_row2_n<6u, KBlocks, IsNf2>(nib0, sc0, nib_stride, sc_stride, xs, out0, out1);
             dot_row2_n<6u, KBlocks, IsNf2>(nib0 + 2u * nib_stride, sc0 + 2u * sc_stride, nib_stride, sc_stride, xs, out2, out3);
@@ -911,6 +906,7 @@ struct DsCpuExperts::Impl {
     size_t recycle_cursor = 0u;
     uint64_t dynamic_repin_count = 0u;
     bool ready = false;
+    bool auto_threads = false;
     uint32_t n_threads = 0u;
 
     uint8_t *pinned_arena = nullptr;
@@ -1184,6 +1180,7 @@ bool DsCpuExperts::init(const DsSafetensors &sf, uint32_t num_threads, std::stri
     }
 
     uint32_t threads = num_threads;
+    impl_->auto_threads = (num_threads == 0u);
     if (threads == 0u) {
         const uint32_t hw = std::thread::hardware_concurrency();
         // On 8C/16T Zen 5 (Ryzen 7 9700X), 8 physical-core threads saturate DDR5 without SMT L1D/L2 thrash.
@@ -1481,6 +1478,14 @@ bool DsCpuExperts::pin_cold_experts_nf2_in_ram(const std::vector<std::pair<uint1
     impl_->nf2_mode = true;
     impl_->recycle_cursor = 0u;
     impl_->dynamic_repin_count = 0u;
+    // Stage-31: On 8C/16T Zen 5, compact 11.06 MiB K-NF2 experts benefit from 12 SMT threads to hide
+    // VPMULTISHIFTQB+VPERMW+VDPBF16PS instruction latency and saturate DDR5 bandwidth (override via DS_CPU_THREADS).
+    if (impl_->auto_threads && std::thread::hardware_concurrency() >= 16u && impl_->n_threads < 12u) {
+        const char *env_t = std::getenv("DS_CPU_THREADS");
+        if (env_t == nullptr || *env_t == '\0') {
+            impl_->start_pool(12u);
+        }
+    }
     return true;
 }
 

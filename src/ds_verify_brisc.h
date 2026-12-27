@@ -3736,37 +3736,48 @@ struct alignas(16) VfyFpuSplitRow {
         }
     }
 
-    // 10. Optional Final Collapse + Final RMSNorm + 4-Chip 129K LM Head (m_rows in ONE pass!)
+    // 10. Stage-31: Parallel m_rows-core Final Collapse + Final RMSNorm + 4-Chip 129K LM Head (m_rows in ONE pass!)
     if (run_lm_head) {
         const uint32_t ts = wall_clock();
         if (rank == 0u) {
             noc0_read_sync(c.dram_noc0[0], c.final_norm_dram_addr, DS_L1_NORM_W_ADDR, DS_DIM * 4u);
+            memcpy((void *)(DS_L1_NORM_W_ADDR + DS_DIM * 4u), (const void *)cur_pre, m_rows * 16u);
+            FENCE();
+            noc0_mcast_all(DS_L1_NORM_W_ADDR, DS_L1_NORM_W_ADDR, DS_DIM * 4u + 128u, false);
+        }
+        sync_chip();
+        if (rank < m_rows) {
+            const uint32_t r = rank;
             const auto *fnw = (const float *)DS_L1_NORM_W_ADDR;
-            for (uint32_t r = 0u; r < m_rows; ++r) {
-                noc0_read_sync(c.dram_noc0[r], scr + kDspScrXStreams, DS_L1_Y_ADDR, 4u * DS_DIM * 2u);
-                const auto *s0 = (const uint16_t *)(DS_L1_Y_ADDR + 0u * DS_DIM * 2u);
-                const auto *s1 = (const uint16_t *)(DS_L1_Y_ADDR + 1u * DS_DIM * 2u);
-                const auto *s2 = (const uint16_t *)(DS_L1_Y_ADDR + 2u * DS_DIM * 2u);
-                const auto *s3 = (const uint16_t *)(DS_L1_Y_ADDR + 3u * DS_DIM * 2u);
-                auto *tmp_f32 = (float *)DS_L1_SCRATCH_ADDR;
-                float sum_sq = 0.0f;
-                for (uint32_t d = 0u; d < DS_DIM; ++d) {
-                    const float v = cur_pre[r][0] * ds_math::bf16_to_f32(s0[d]) +
-                                    cur_pre[r][1] * ds_math::bf16_to_f32(s1[d]) +
-                                    cur_pre[r][2] * ds_math::bf16_to_f32(s2[d]) +
-                                    cur_pre[r][3] * ds_math::bf16_to_f32(s3[d]);
-                    const float vb = ds_math::bf16_to_f32(ds_math::f32_to_bf16(v));
-                    tmp_f32[d] = vb;
-                    sum_sq += vb * vb;
-                }
-                const float inv_rms = ds_math::fast_rsqrt(sum_sq * (1.0f / float(DS_DIM)) + 1.0e-20f);
-                auto *hn = (uint16_t *)(kDspXUntiledL1 + r * DS_DIM * 2u);
-                for (uint32_t d = 0u; d < DS_DIM; ++d) {
-                    hn[d] = ds_math::f32_to_bf16(tmp_f32[d] * inv_rms * fnw[d]);
-                }
+            const auto *pre_r = (const float *)(DS_L1_NORM_W_ADDR + DS_DIM * 4u) + r * 4u;
+            noc0_read_sync(c.dram_noc0[r], scr + kDspScrXStreams, DS_L1_Y_ADDR, 4u * DS_DIM * 2u);
+            const auto *s0 = (const uint16_t *)(DS_L1_Y_ADDR + 0u * DS_DIM * 2u);
+            const auto *s1 = (const uint16_t *)(DS_L1_Y_ADDR + 1u * DS_DIM * 2u);
+            const auto *s2 = (const uint16_t *)(DS_L1_Y_ADDR + 2u * DS_DIM * 2u);
+            const auto *s3 = (const uint16_t *)(DS_L1_Y_ADDR + 3u * DS_DIM * 2u);
+            auto *tmp_f32 = (float *)DS_L1_SCRATCH_ADDR;
+            float sum_sq = 0.0f;
+            for (uint32_t d = 0u; d < DS_DIM; ++d) {
+                const float v = pre_r[0] * ds_math::bf16_to_f32(s0[d]) + pre_r[1] * ds_math::bf16_to_f32(s1[d]) +
+                                pre_r[2] * ds_math::bf16_to_f32(s2[d]) + pre_r[3] * ds_math::bf16_to_f32(s3[d]);
+                const float vb = ds_math::bf16_to_f32(ds_math::f32_to_bf16(v));
+                tmp_f32[d] = vb;
+                sum_sq += vb * vb;
+            }
+            const float inv_rms = ds_math::fast_rsqrt(sum_sq * (1.0f / float(DS_DIM)) + 1.0e-20f);
+            auto *hn_local = (uint16_t *)DS_L1_H_NORM_ADDR;
+            for (uint32_t d = 0u; d < DS_DIM; ++d) {
+                hn_local[d] = ds_math::f32_to_bf16(tmp_f32[d] * inv_rms * fnw[d]);
             }
             FENCE();
+            const uint32_t dst_lead = kDspXUntiledL1 + r * DS_DIM * 2u;
+            if (rank == 0u) {
+                memcpy((void *)dst_lead, (const void *)hn_local, DS_DIM * 2u);
+            } else {
+                noc0_write_sync(c.lead_coord, dst_lead, DS_L1_H_NORM_ADDR, DS_DIM * 2u);
+            }
         }
+        sync_chip();
         dspark_tile_x_strided_parallel(kDspXUntiledL1, DS_DIM, m_rows, DS_DIM, DS_L1_X_ACT_ADDR);
 
         run_lm_head_multi(m_rows);
