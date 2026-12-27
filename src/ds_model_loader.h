@@ -33,6 +33,7 @@ struct DsDramRegionInfo {
 
 struct DsDramPlanConfig {
     bool include_dspark = true;
+    bool lossy_bfp4_dense = false;            // Stage-32: opt-in BFP4_b main dense (shared/wq_b/wo_a/wo_b/engram_wkv)
     uint32_t far_kv_max_ctx = 32768u;         // 32K ctx (16K pooled for 2:1 sources, 32K for 1:1)
     uint64_t usable_chip_bytes = 31ull << 30; // 31.0 GiB/chip = 3.875 GiB/channel (0xF8000000 B/ch)
     uint32_t scratch_ch_bytes = 64u << 20;    // 64 MiB/ch = 512 MiB/chip (0.50 GiB)
@@ -277,6 +278,12 @@ bool ds_pack_bfp8_strip_4chip(const DsSafetensors &st, std::string_view weight_n
                               std::string_view scale_name, DsShardMode mode,
                               DsStriped4Chip &out, std::string *err = nullptr);
 
+// Packs a 2D safetensors weight into 4-chip 8-channel striped along-K MSE-optimal BFP4_STRIP
+// (16-row strips, 128-tile chunked, 9 B/col = 46,080 B/strip for K=5120, ZERO SFPU unpack on Tensix).
+bool ds_pack_bfp4_mse_strip_4chip(const DsSafetensors &st, std::string_view weight_name,
+                                  std::string_view scale_name, DsShardMode mode,
+                                  DsStriped4Chip &out, std::string *err = nullptr);
+
 // Packs Sinkhorn hyper-connection (row-striped fn[24, 20480] on ch = r & 7 + norm[5120] across
 // ch 0..7 + scale[3]+base[24] on ch 0) for instant 1-read/core execution on BRISC.
 bool ds_pack_hc_and_norm_decode_4chip(const DsSafetensors &st, std::string_view prefix,
@@ -294,19 +301,25 @@ inline bool ds_load_layer_weights_decode(SessionT &session, const DsSafetensors 
     }
     const DsLayerDesc &desc = plan.layers[layer_idx];
     const std::string prefix = "layers." + std::to_string(layer_idx) + ".";
+    const bool bfp4_dense = (desc.flags & DS_LAYER_FLAG_BFP4_DENSE) != 0u;
+    auto pack_dense = [&](std::string_view weight_name, std::string_view scale_name,
+                          DsShardMode mode, DsStriped4Chip &out) -> bool {
+        return bfp4_dense ? ds_pack_bfp4_mse_strip_4chip(st, weight_name, scale_name, mode, out, err)
+                          : ds_pack_bfp8_strip_4chip(st, weight_name, scale_name, mode, out, err);
+    };
 
-    // 1. Shared experts (BFP8_STRIP)
+    // 1. Shared experts (BFP8_STRIP or Stage-32 lossy BFP4_STRIP)
     {
         DsStriped4Chip w1, w3, w2;
-        if (!ds_pack_bfp8_strip_4chip(st, prefix + "ffn.shared_experts.w1.weight",
-                                      prefix + "ffn.shared_experts.w1.scale",
-                                      DsShardMode::ColParallel, w1, err) ||
-            !ds_pack_bfp8_strip_4chip(st, prefix + "ffn.shared_experts.w3.weight",
-                                      prefix + "ffn.shared_experts.w3.scale",
-                                      DsShardMode::ColParallel, w3, err) ||
-            !ds_pack_bfp8_strip_4chip(st, prefix + "ffn.shared_experts.w2.weight",
-                                      prefix + "ffn.shared_experts.w2.scale",
-                                      DsShardMode::RowParallel, w2, err)) {
+        if (!pack_dense(prefix + "ffn.shared_experts.w1.weight",
+                        prefix + "ffn.shared_experts.w1.scale",
+                        DsShardMode::ColParallel, w1) ||
+            !pack_dense(prefix + "ffn.shared_experts.w3.weight",
+                        prefix + "ffn.shared_experts.w3.scale",
+                        DsShardMode::ColParallel, w3) ||
+            !pack_dense(prefix + "ffn.shared_experts.w2.weight",
+                        prefix + "ffn.shared_experts.w2.scale",
+                        DsShardMode::RowParallel, w2)) {
             return false;
         }
         ds_upload_striped_4chip(session, desc.shared_w1_addr, w1.banks);
@@ -341,7 +354,7 @@ inline bool ds_load_layer_weights_decode(SessionT &session, const DsSafetensors 
         ds_upload_replicated_ch0_4chip(session, desc.router_bias_addr, bias->data, bias->nbytes);
     }
 
-    // 4. MLA Attention projections (BFP8_STRIP) + attn_meta (FP32 ch0)
+    // 4. MLA Attention projections (wq_a/wkv always BFP8_STRIP; wq_b/wo_a/wo_b BFP8 or Stage-32 lossy BFP4) + attn_meta
     {
         DsStriped4Chip wq_a, wkv, wq_b, wo_a, wo_b;
         std::vector<float> meta;
@@ -349,12 +362,12 @@ inline bool ds_load_layer_weights_decode(SessionT &session, const DsSafetensors 
                                       DsShardMode::Replicated, wq_a, err) ||
             !ds_pack_bfp8_strip_4chip(st, prefix + "attn.wkv.weight", prefix + "attn.wkv.scale",
                                       DsShardMode::Replicated, wkv, err) ||
-            !ds_pack_bfp8_strip_4chip(st, prefix + "attn.wq_b.weight", prefix + "attn.wq_b.scale",
-                                      DsShardMode::ColParallel, wq_b, err) ||
-            !ds_pack_bfp8_strip_4chip(st, prefix + "attn.wo_a.weight", prefix + "attn.wo_a.scale",
-                                      DsShardMode::ColParallel, wo_a, err) ||
-            !ds_pack_bfp8_strip_4chip(st, prefix + "attn.wo_b.weight", prefix + "attn.wo_b.scale",
-                                      DsShardMode::RowParallel, wo_b, err) ||
+            !pack_dense(prefix + "attn.wq_b.weight", prefix + "attn.wq_b.scale",
+                        DsShardMode::ColParallel, wq_b) ||
+            !pack_dense(prefix + "attn.wo_a.weight", prefix + "attn.wo_a.scale",
+                        DsShardMode::ColParallel, wo_a) ||
+            !pack_dense(prefix + "attn.wo_b.weight", prefix + "attn.wo_b.scale",
+                        DsShardMode::RowParallel, wo_b) ||
             !ds_pack_attn_meta(st, prefix, meta, err)) {
             return false;
         }
@@ -394,11 +407,11 @@ inline bool ds_load_layer_weights_decode(SessionT &session, const DsSafetensors 
                                        cnorm.size() * sizeof(float));
     }
 
-    // 6. Optional Engram wkv (BFP8_STRIP [25600, 6144]) + q_weight * k_weight (FP32 [4, 5120] ch0)
+    // 6. Optional Engram wkv (BFP8_STRIP or Stage-32 lossy BFP4_STRIP [25600, 6144]) + q_weight * k_weight (FP32 [4, 5120] ch0)
     if (ds_is_engram_layer(layer_idx)) {
         DsStriped4Chip ewkv;
-        if (!ds_pack_bfp8_strip_4chip(st, prefix + "engram.wkv.weight", prefix + "engram.wkv.scale",
-                                      DsShardMode::Replicated, ewkv, err)) {
+        if (!pack_dense(prefix + "engram.wkv.weight", prefix + "engram.wkv.scale",
+                        DsShardMode::Replicated, ewkv)) {
             return false;
         }
         ds_upload_striped_4chip(session, desc.engram_wkv_addr, ewkv.banks);

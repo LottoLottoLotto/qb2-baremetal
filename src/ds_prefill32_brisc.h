@@ -197,11 +197,12 @@ static float g_pf32_engram_gates[DS_PF32_MAX_ROWS][4];
 [[gnu::noinline, gnu::optimize("Os")]] static void pf32_mvmul_core(uint32_t w_dram_base, uint32_t n_out, uint32_t k_in,
                                                                    uint32_t m_rows, uint32_t x_l1_addr,
                                                                    uint32_t out_base, uint32_t local_rank,
-                                                                   uint32_t group_cores, bool out_to_dram) {
+                                                                   uint32_t group_cores, bool out_to_dram,
+                                                                   uint32_t wfmt = 0u) {
     const volatile DsDecodeConfig &c = cfg_ro();
     const uint32_t n_strips = n_out >> 4;
     const uint32_t k_tiles = k_in >> 4;
-    const uint32_t strip_b = k_tiles * 272u;
+    const uint32_t strip_b = k_tiles * ((wfmt == 1u) ? 144u : 272u);
     const uint32_t my_strips = (n_strips > local_rank) ? ((n_strips - 1u - local_rank) / group_cores + 1u) : 0u;
     if (my_strips == 0u) {
         return;
@@ -210,7 +211,7 @@ static float g_pf32_engram_gates[DS_PF32_MAX_ROWS][4];
     const uint32_t rg = (m_rows <= 1u) ? 1u : ((m_rows + 7u) >> 3);
     const uint32_t x_grp_b = (m_rows <= 1u) ? 0u : (k_tiles * 256u);
 
-    setup_mvmul_cfg(0u, m_rows);
+    setup_mvmul_cfg(wfmt, m_rows);
     const uint32_t w_slots = (strip_b <= 57344u) ? 4u : 2u;
     const uint32_t w_stride = (strip_b <= 57344u) ? 57344u : 114688u;
     const uint32_t w_mask = w_slots - 1u;
@@ -227,7 +228,7 @@ static float g_pf32_engram_gates[DS_PF32_MAX_ROWS][4];
     md.out_ring_stride = 4096u; // >= 4 * 512 = 2,048 B
     md.preloaded_w = 0u;
     md.m_rows = m_rows;
-    md.wfmt = 0u;
+    md.wfmt = wfmt;
     md.row_groups = rg;
     md.x_grp_bytes = x_grp_b;
     FENCE();
@@ -1668,7 +1669,8 @@ static inline uint32_t mx_kick_ncrisc_helper(uint32_t cmd, uint32_t ptr0, uint32
     const uint32_t eng_dram =
         scr + ((engram_off_override != 0u) ? engram_off_override
                                            : ((layer_idx == 14u) ? DS_PF32_ENGRAM_L14_OFF : DS_PF32_ENGRAM_L1_OFF));
-    constexpr uint32_t kPartChStride = 40u * (6144u / 16u) * 272u;
+    const uint32_t dense_wfmt = (ld.flags & DS_LAYER_FLAG_BFP4_DENSE) ? 1u : 0u;
+    const uint32_t part_ch_stride = 40u * (6144u / 16u) * ((dense_wfmt == 1u) ? 144u : 272u);
     constexpr uint32_t kStreamRowBytes = 4u * DS_DIM * 2u;
     constexpr uint32_t kRedPackBytes = 3u * DS_PF32_MAX_ROWS * 4u; // 384 B
 
@@ -1680,8 +1682,8 @@ static inline uint32_t mx_kick_ncrisc_helper(uint32_t cmd, uint32_t ptr0, uint32
     const uint32_t vc = rank & 3u;
 
     for (uint32_t s = 0u; s < 4u; ++s) {
-        pf32_mvmul_core(ld.engram_wkv_addr + s * kPartChStride, DS_DIM, 6144u, m_rows, DS_L1_X_ACT_ADDR,
-                        scr + DS_PF32_MVMUL_OUT_OFF, rank, nc, true);
+        pf32_mvmul_core(ld.engram_wkv_addr + s * part_ch_stride, DS_DIM, 6144u, m_rows, DS_L1_X_ACT_ADDR,
+                        scr + DS_PF32_MVMUL_OUT_OFF, rank, nc, true, dense_wfmt);
         sync_chip();
 
         if (rank < active_hc) {
@@ -1769,8 +1771,8 @@ static inline uint32_t mx_kick_ncrisc_helper(uint32_t cmd, uint32_t ptr0, uint32
     }
 
     // Part 4 (value projection) -> parallel 80-core injection into DRAM x_streams!
-    pf32_mvmul_core(ld.engram_wkv_addr + 4u * kPartChStride, DS_DIM, 6144u, m_rows, DS_L1_X_ACT_ADDR,
-                    scr + DS_PF32_MVMUL_OUT_OFF, rank, nc, true);
+    pf32_mvmul_core(ld.engram_wkv_addr + 4u * part_ch_stride, DS_DIM, 6144u, m_rows, DS_L1_X_ACT_ADDR,
+                    scr + DS_PF32_MVMUL_OUT_OFF, rank, nc, true, dense_wfmt);
     sync_chip();
 
     if (rank < active_hc) {
@@ -2370,9 +2372,11 @@ static_assert(sizeof(Pf32AttnMeta) <= 16384u, "Pf32AttnMeta fits in DS_L1_HC4_ST
     sync_chip();
 
     // 5. wq_b ([8192, 1280]/chip) for all m_rows <= 32 -> strip-major DRAM DS_PF32_MVMUL_OUT_OFF!
+    const uint32_t dense_wfmt = (ld.flags & DS_LAYER_FLAG_BFP4_DENSE) ? 1u : 0u;
+    const uint32_t dense_tile_b = (dense_wfmt == 1u) ? 144u : 272u;
     pf32_tile_x_rg_from_dram(scr + DS_PF32_AUX_OFF, 16384u, 0u, m_rows, 1280u, DS_L1_X_ACT_ADDR);
     pf32_mvmul_core(ld.attn_wq_b_addr, 8192u, 1280u, m_rows, DS_L1_X_ACT_ADDR, scr + DS_PF32_MVMUL_OUT_OFF, rank, nc,
-                    true);
+                    true, dense_wfmt);
     sync_chip();
 
     // 6. Parallel Causal MLA Attention (shared FPU Flash-MLA + Dual-RISC scalar fallback)
@@ -2384,21 +2388,23 @@ static_assert(sizeof(Pf32AttnMeta) <= 16384u, "Pf32AttnMeta fits in DS_L1_HC4_ST
     pf32_tile_x_rg_from_dram(scr + DS_PF32_O_ALL_OFF, 16384u, 0u, m_rows, 4096u, DS_L1_X_ACT_ADDR);
     pf32_tile_x_rg_from_dram(scr + DS_PF32_O_ALL_OFF, 16384u, 8192u, m_rows, 4096u, DS_L1_X_ACT_ADDR + grp1_x_off);
 
+    const uint32_t wo_a_grp1_off = 8u * (256u * dense_tile_b);
     if (nc >= 120u) {
         if (rank < 60u) {
             pf32_mvmul_core(ld.attn_wo_a_addr, 1024u, 4096u, m_rows, DS_L1_X_ACT_ADDR, scr + DS_PF32_MVMUL_OUT_OFF,
-                            rank, 60u, true);
+                            rank, 60u, true, dense_wfmt);
         } else if (rank < 120u) {
-            pf32_mvmul_core(ld.attn_wo_a_addr + 8u * (4096u * 17u), 1024u, 4096u, m_rows,
-                            DS_L1_X_ACT_ADDR + grp1_x_off, scr + DS_PF32_MVMUL_OUT2_OFF, rank - 60u, 60u, true);
+            pf32_mvmul_core(ld.attn_wo_a_addr + wo_a_grp1_off, 1024u, 4096u, m_rows,
+                            DS_L1_X_ACT_ADDR + grp1_x_off, scr + DS_PF32_MVMUL_OUT2_OFF, rank - 60u, 60u, true,
+                            dense_wfmt);
         }
         sync_chip();
     } else {
         pf32_mvmul_core(ld.attn_wo_a_addr, 1024u, 4096u, m_rows, DS_L1_X_ACT_ADDR, scr + DS_PF32_MVMUL_OUT_OFF, rank,
-                        nc, true);
+                        nc, true, dense_wfmt);
         sync_chip();
-        pf32_mvmul_core(ld.attn_wo_a_addr + 8u * (4096u * 17u), 1024u, 4096u, m_rows, DS_L1_X_ACT_ADDR + grp1_x_off,
-                        scr + DS_PF32_MVMUL_OUT2_OFF, rank, nc, true);
+        pf32_mvmul_core(ld.attn_wo_a_addr + wo_a_grp1_off, 1024u, 4096u, m_rows, DS_L1_X_ACT_ADDR + grp1_x_off,
+                        scr + DS_PF32_MVMUL_OUT2_OFF, rank, nc, true, dense_wfmt);
         sync_chip();
     }
 
@@ -2455,7 +2461,7 @@ static_assert(sizeof(Pf32AttnMeta) <= 16384u, "Pf32AttnMeta fits in DS_L1_HC4_ST
     // 8. wo_b ([5120, 2048] RowParallel) -> strip-major DRAM DS_PF32_MVMUL_OUT_OFF + 4-chip ERISC1 All-Reduce!
     pf32_tile_x_rg_from_dram(scr + DS_PF32_AUX_OFF, 16384u, 0u, m_rows, 2048u, DS_L1_X_ACT_ADDR);
     pf32_mvmul_core(ld.attn_wo_b_addr, DS_DIM, 2048u, m_rows, DS_L1_X_ACT_ADDR, scr + DS_PF32_MVMUL_OUT_OFF, rank, nc,
-                    true);
+                    true, dense_wfmt);
     sync_chip();
     pf32_all_reduce_strip_dram(scr + DS_PF32_MVMUL_OUT_OFF, DS_DIM >> 4, m_rows);
 }
@@ -3226,17 +3232,20 @@ static_assert(kPf256Attn64WTiledBase + 262144u <= DS_L1_OUT_RING_ADDR, "Stage-21
     }
     if (rank == 0u) g_attn_qa_cycles += uint64_t(wall_clock() - t_qa0);
 
+    const uint32_t dense_wfmt = (ld.flags & DS_LAYER_FLAG_BFP4_DENSE) ? 1u : 0u;
+    const uint32_t dense_tile_b = (dense_wfmt == 1u) ? 144u : 272u;
+
     // ------------------------------------------------------------------------
     // Stage 2a: Load-Once wq_b ([8192, 1280], 512 strips) across ALL n_chunks (Dual-NOC)!
-    //   On 120c: <= 5 strips/core = 108.8 KiB <= 224 KiB -> 1 SINGLE WAVE!
+    //   On 120c: <= 5 strips/core = 108.8 KiB (BFP8) / 57.6 KiB (BFP4) <= 224 KiB -> 1 SINGLE WAVE!
     //   On 8c sim: <= 10 strips/wave (7 waves), exact same preloaded_w=1 path!
     // ------------------------------------------------------------------------
     const uint32_t t_qb0 = wall_clock();
     {
         constexpr uint32_t kQbStrips = 512u;
         constexpr uint32_t kQbKTiles = 80u;
-        constexpr uint32_t kQbStripB = kQbKTiles * 272u; // 21,760 B
-        constexpr uint32_t kMaxWaveStrips = 10u;         // 10 * 21,760 = 217,600 B <= 224 KiB
+        const uint32_t qb_strip_b = kQbKTiles * dense_tile_b;
+        constexpr uint32_t kMaxWaveStrips = 10u; // 10 * 21,760 = 217,600 B <= 224 KiB
         const uint32_t my_total = (kQbStrips > rank) ? ((kQbStrips - 1u - rank) / nc + 1u) : 0u;
         const uint32_t max_total = (kQbStrips + nc - 1u) / nc;
 
@@ -3248,12 +3257,12 @@ static_assert(kPf256Attn64WTiledBase + 262144u <= DS_L1_OUT_RING_ADDR, "Stage-21
                 uint32_t rd1 = PHYS_RD32(kNoc1RdResp);
                 for (uint32_t s = 0u; s < my_n; ++s) {
                     const uint32_t gs = rank + (w0 + s) * nc;
-                    const uint32_t src_a = ld.attn_wq_b_addr + (gs >> 3) * kQbStripB;
-                    const uint32_t dst_a = DS_L1_MXFP4_EXP_ADDR + s * kQbStripB;
+                    const uint32_t src_a = ld.attn_wq_b_addr + (gs >> 3) * qb_strip_b;
+                    const uint32_t dst_a = DS_L1_MXFP4_EXP_ADDR + s * qb_strip_b;
                     if ((s & 1u) == 0u) {
-                        noc0_read_chunked(c.dram_noc0[gs & 7u], src_a, dst_a, kQbStripB, 0u, vc, rd0);
+                        noc0_read_chunked(c.dram_noc0[gs & 7u], src_a, dst_a, qb_strip_b, 0u, vc, rd0);
                     } else {
-                        noc1_read_chunked(c.dram_noc1[gs & 7u], src_a, dst_a, kQbStripB, 0u, vc, rd1);
+                        noc1_read_chunked(c.dram_noc1[gs & 7u], src_a, dst_a, qb_strip_b, 0u, vc, rd1);
                     }
                 }
                 while ((int32_t)(PHYS_RD32(kNoc0RdResp) - rd0) < 0 || !noc_id_idle(kNoc0, 0u) ||
@@ -3274,20 +3283,20 @@ static_assert(kPf256Attn64WTiledBase + 262144u <= DS_L1_OUT_RING_ADDR, "Stage-21
                                          DS_L1_X_ACT_ADDR);
 
                 if (my_n > 0u) {
-                    setup_mvmul_cfg(0u, cm);
+                    setup_mvmul_cfg(dense_wfmt, cm);
                     volatile DsBfp8MvmulDesc &md = mm_desc();
                     md.num_strips = my_n;
                     md.k_tiles = kQbKTiles;
                     md.chunk_tiles = 128u;
                     md.x_l1_addr = DS_L1_X_ACT_ADDR;
                     md.w_ring_base = DS_L1_MXFP4_EXP_ADDR;
-                    md.w_ring_stride = kQbStripB;
+                    md.w_ring_stride = qb_strip_b;
                     md.w_ring_mask = 0xFFFFFFFFu;
                     md.out_ring_base = DS_L1_OUT_RING_ADDR;
                     md.out_ring_stride = 2048u;
                     md.preloaded_w = 1u;
                     md.m_rows = cm;
-                    md.wfmt = 0u;
+                    md.wfmt = dense_wfmt;
                     md.row_groups = rg;
                     md.x_grp_bytes = x_grp_b;
                     FENCE();
@@ -3398,8 +3407,8 @@ static_assert(kPf256Attn64WTiledBase + 262144u <= DS_L1_OUT_RING_ADDR, "Stage-21
     const uint32_t e_wo0 = g_eth_cycles;
     {
         constexpr uint32_t kWoAKTiles = 256u;
-        constexpr uint32_t kWoAStripB = kWoAKTiles * 272u; // 69,632 B (2 strips = 139,264 B <= 224 KiB)
-        constexpr uint32_t kWoAGrp1Off = 8u * (4096u * 17u);
+        const uint32_t woa_strip_b = kWoAKTiles * dense_tile_b; // 69,632 B (BFP8) or 36,864 B (BFP4)
+        const uint32_t woa_grp1_off = 8u * woa_strip_b;
         const bool coalesce_wo_a = (nc >= 64u) || ((nc & 7u) == 0u);
         for (uint32_t w_base = 0u; w_base < 64u; w_base += nc) {
             const uint32_t task = w_base + rank;
@@ -3411,15 +3420,15 @@ static_assert(kPf256Attn64WTiledBase + 262144u <= DS_L1_OUT_RING_ADDR, "Stage-21
             const bool need_grp1 = (w_end > 32u);
 
             if (active) {
-                const uint32_t w_dram = ld.attn_wo_a_addr + (grp ? kWoAGrp1Off : 0u);
+                const uint32_t w_dram = ld.attn_wo_a_addr + (grp ? woa_grp1_off : 0u);
                 const uint32_t s0 = blk * 2u;
                 const uint32_t s1 = s0 + 1u;
                 uint32_t rd0 = PHYS_RD32(kNoc0RdResp);
                 uint32_t rd1 = PHYS_RD32(kNoc1RdResp);
-                noc0_read_chunked(c.dram_noc0[s0 & 7u], w_dram + (s0 >> 3) * kWoAStripB, DS_L1_MXFP4_EXP_ADDR,
-                                  kWoAStripB, 0u, vc, rd0);
-                noc1_read_chunked(c.dram_noc1[s1 & 7u], w_dram + (s1 >> 3) * kWoAStripB,
-                                  DS_L1_MXFP4_EXP_ADDR + kWoAStripB, kWoAStripB, 0u, vc, rd1);
+                noc0_read_chunked(c.dram_noc0[s0 & 7u], w_dram + (s0 >> 3) * woa_strip_b, DS_L1_MXFP4_EXP_ADDR,
+                                  woa_strip_b, 0u, vc, rd0);
+                noc1_read_chunked(c.dram_noc1[s1 & 7u], w_dram + (s1 >> 3) * woa_strip_b,
+                                  DS_L1_MXFP4_EXP_ADDR + woa_strip_b, woa_strip_b, 0u, vc, rd1);
                 while ((int32_t)(PHYS_RD32(kNoc0RdResp) - rd0) < 0 || !noc_id_idle(kNoc0, 0u) ||
                        (int32_t)(PHYS_RD32(kNoc1RdResp) - rd1) < 0 || !noc_id_idle(kNoc1, 0u)) {
                 }
@@ -3443,20 +3452,20 @@ static_assert(kPf256Attn64WTiledBase + 262144u <= DS_L1_OUT_RING_ADDR, "Stage-21
                 }
 
                 if (active) {
-                    setup_mvmul_cfg(0u, cm);
+                    setup_mvmul_cfg(dense_wfmt, cm);
                     volatile DsBfp8MvmulDesc &md = mm_desc();
                     md.num_strips = 2u;
                     md.k_tiles = kWoAKTiles;
                     md.chunk_tiles = 128u;
                     md.x_l1_addr = grp ? (DS_L1_X_ACT_ADDR + grp1_x_off) : DS_L1_X_ACT_ADDR;
                     md.w_ring_base = DS_L1_MXFP4_EXP_ADDR;
-                    md.w_ring_stride = kWoAStripB;
+                    md.w_ring_stride = woa_strip_b;
                     md.w_ring_mask = 0xFFFFFFFFu;
                     md.out_ring_base = DS_L1_OUT_RING_ADDR;
                     md.out_ring_stride = 2048u;
                     md.preloaded_w = 1u;
                     md.m_rows = cm;
-                    md.wfmt = 0u;
+                    md.wfmt = dense_wfmt;
                     md.row_groups = rg;
                     md.x_grp_bytes = x_grp_b;
                     FENCE();
@@ -3568,8 +3577,8 @@ static_assert(kPf256Attn64WTiledBase + 262144u <= DS_L1_OUT_RING_ADDR, "Stage-21
     {
         constexpr uint32_t kWoBStrips = DS_DIM >> 4;       // 320
         constexpr uint32_t kWoBKTiles = 128u;              // 2048 / 16
-        constexpr uint32_t kWoBStripB = kWoBKTiles * 272u; // 34,816 B
-        constexpr uint32_t kMaxWaveStrips = 6u;            // 6 * 34,816 = 208,896 B <= 224 KiB
+        const uint32_t wob_strip_b = kWoBKTiles * dense_tile_b; // 34,816 B (BFP8) or 18,432 B (BFP4)
+        constexpr uint32_t kMaxWaveStrips = 6u;            // 6 * 34,816 = 208,896 B <= 224 KiB; keep 6 (8c mult-of-16)
         const uint32_t my_total = (kWoBStrips > rank) ? ((kWoBStrips - 1u - rank) / nc + 1u) : 0u;
         const uint32_t max_total = (kWoBStrips + nc - 1u) / nc;
         const bool coalesce_wo_b = (nc >= 40u && max_total <= kMaxWaveStrips) || (nc == 8u);
@@ -3582,12 +3591,12 @@ static_assert(kPf256Attn64WTiledBase + 262144u <= DS_L1_OUT_RING_ADDR, "Stage-21
                 uint32_t rd1 = PHYS_RD32(kNoc1RdResp);
                 for (uint32_t s = 0u; s < my_n; ++s) {
                     const uint32_t gs = rank + (w0 + s) * nc;
-                    const uint32_t src_a = ld.attn_wo_b_addr + (gs >> 3) * kWoBStripB;
-                    const uint32_t dst_a = DS_L1_MXFP4_EXP_ADDR + s * kWoBStripB;
+                    const uint32_t src_a = ld.attn_wo_b_addr + (gs >> 3) * wob_strip_b;
+                    const uint32_t dst_a = DS_L1_MXFP4_EXP_ADDR + s * wob_strip_b;
                     if ((s & 1u) == 0u) {
-                        noc0_read_chunked(c.dram_noc0[gs & 7u], src_a, dst_a, kWoBStripB, 0u, vc, rd0);
+                        noc0_read_chunked(c.dram_noc0[gs & 7u], src_a, dst_a, wob_strip_b, 0u, vc, rd0);
                     } else {
-                        noc1_read_chunked(c.dram_noc1[gs & 7u], src_a, dst_a, kWoBStripB, 0u, vc, rd1);
+                        noc1_read_chunked(c.dram_noc1[gs & 7u], src_a, dst_a, wob_strip_b, 0u, vc, rd1);
                     }
                 }
                 while ((int32_t)(PHYS_RD32(kNoc0RdResp) - rd0) < 0 || !noc_id_idle(kNoc0, 0u) ||
@@ -3614,20 +3623,20 @@ static_assert(kPf256Attn64WTiledBase + 262144u <= DS_L1_OUT_RING_ADDR, "Stage-21
                                          DS_L1_X_ACT_ADDR);
 
                 if (my_n > 0u) {
-                    setup_mvmul_cfg(0u, cm);
+                    setup_mvmul_cfg(dense_wfmt, cm);
                     volatile DsBfp8MvmulDesc &md = mm_desc();
                     md.num_strips = my_n;
                     md.k_tiles = kWoBKTiles;
                     md.chunk_tiles = 128u;
                     md.x_l1_addr = DS_L1_X_ACT_ADDR;
                     md.w_ring_base = DS_L1_MXFP4_EXP_ADDR;
-                    md.w_ring_stride = kWoBStripB;
+                    md.w_ring_stride = wob_strip_b;
                     md.w_ring_mask = 0xFFFFFFFFu;
                     md.out_ring_base = DS_L1_OUT_RING_ADDR;
                     md.out_ring_stride = 2048u;
                     md.preloaded_w = 1u;
                     md.m_rows = cm;
-                    md.wfmt = 0u;
+                    md.wfmt = dense_wfmt;
                     md.row_groups = rg;
                     md.x_grp_bytes = x_grp_b;
                     FENCE();
@@ -4352,21 +4361,22 @@ static_assert(sizeof(Pf32BatchPlan) == 1024u, "Pf32BatchPlan must be 1,024 B (64
         //    Overlapped with host slot lookup + Zen-5 AVX-512 cold experts!
         {
             const uint32_t ts = wall_clock();
+            const uint32_t dense_wfmt = (ld.flags & DS_LAYER_FLAG_BFP4_DENSE) ? 1u : 0u;
             if (nc >= 72u) {
                 if (rank < 36u) {
                     pf32_mvmul_core(ld.shared_w1_addr, DS_MOE_HIDDEN_CHIP, DS_DIM, m_rows, DS_L1_X_ACT_ADDR,
-                                    DS_L1_SCRATCH_ADDR, rank, 36u, false);
+                                    DS_L1_SCRATCH_ADDR, rank, 36u, false, dense_wfmt);
                 } else if (rank < 72u) {
                     pf32_mvmul_core(ld.shared_w3_addr, DS_MOE_HIDDEN_CHIP, DS_DIM, m_rows, DS_L1_X_ACT_ADDR,
-                                    DS_L1_SCRATCH_ADDR + 0x14000u, rank - 36u, 36u, false);
+                                    DS_L1_SCRATCH_ADDR + 0x14000u, rank - 36u, 36u, false, dense_wfmt);
                 }
                 sync_chip();
             } else {
                 pf32_mvmul_core(ld.shared_w1_addr, DS_MOE_HIDDEN_CHIP, DS_DIM, m_rows, DS_L1_X_ACT_ADDR,
-                                DS_L1_SCRATCH_ADDR, rank, nc, false);
+                                DS_L1_SCRATCH_ADDR, rank, nc, false, dense_wfmt);
                 sync_chip();
                 pf32_mvmul_core(ld.shared_w3_addr, DS_MOE_HIDDEN_CHIP, DS_DIM, m_rows, DS_L1_X_ACT_ADDR,
-                                DS_L1_SCRATCH_ADDR + 0x14000u, rank, nc, false);
+                                DS_L1_SCRATCH_ADDR + 0x14000u, rank, nc, false, dense_wfmt);
                 sync_chip();
             }
             if (rank == 0u) {
@@ -4386,7 +4396,7 @@ static_assert(sizeof(Pf32BatchPlan) == 1024u, "Pf32BatchPlan must be 1,024 B (64
 
             pf32_tile_x_rg_from_dram(scr + DS_PF32_AUX_OFF, 16384u, 0u, m_rows, DS_MOE_HIDDEN_CHIP, DS_L1_X_ACT_ADDR);
             pf32_mvmul_core(ld.shared_w2_addr, DS_DIM, DS_MOE_HIDDEN_CHIP, m_rows, DS_L1_X_ACT_ADDR,
-                            scr + DS_PF32_MVMUL_OUT_OFF, rank, nc, true);
+                            scr + DS_PF32_MVMUL_OUT_OFF, rank, nc, true, dense_wfmt);
             sync_chip();
 
             // Initialize FFN accumulator from strip-major shared_w2 (in-L1 on cores 0..19 if nc>=20, else DRAM)
@@ -6285,11 +6295,15 @@ pf256_build_and_run_mxfp4_slots(uint32_t slots_in_off, uint32_t n_uniq_layer, ui
             }
         }
 
+        const uint32_t dense_wfmt = (ld.flags & DS_LAYER_FLAG_BFP4_DENSE) ? 1u : 0u;
+        const uint32_t dense_tile_b = (dense_wfmt == 1u) ? 144u : 272u;
+
         // Stage-12B: Fused 96-Core Single-Pass router (24) + shared_w1 (36) + shared_w3 (36) across all chunks!
         // Reads all 3 weight matrices ONCE from GDDR6 instead of 32x, and computes SwiGLU directly in L1 -> B8 h_sh!
         if (use_fused_rtr_sh) {
             const uint32_t ts = wall_clock();
-            constexpr uint32_t kStripB5120 = 320u * 272u; // 87,040 B (<= 224 KiB DS_L1_MXFP4_EXP_ADDR)
+            const uint32_t my_wfmt = (rank >= 24u) ? dense_wfmt : 0u;
+            const uint32_t my_strip_b = 320u * ((my_wfmt == 1u) ? 144u : 272u); // 46,080 B or 87,040 B <= 224 KiB
             const uint32_t vc = rank & 3u;
             if (rank < 96u) {
                 uint32_t w_base = ld.router_gate_addr;
@@ -6302,8 +6316,8 @@ pf256_build_and_run_mxfp4_slots(uint32_t slots_in_off, uint32_t n_uniq_layer, ui
                     s = rank - 24u;
                 }
                 uint32_t rd_i = PHYS_RD32(kNoc0RdResp);
-                noc0_read_chunked(c.dram_noc0[s & 7u], w_base + (s >> 3) * kStripB5120, DS_L1_MXFP4_EXP_ADDR,
-                                  kStripB5120, 0u, vc, rd_i);
+                noc0_read_chunked(c.dram_noc0[s & 7u], w_base + (s >> 3) * my_strip_b, DS_L1_MXFP4_EXP_ADDR,
+                                  my_strip_b, 0u, vc, rd_i);
                 while ((int32_t)(PHYS_RD32(kNoc0RdResp) - rd_i) < 0 || !noc_id_idle(kNoc0, 0u)) {
                 }
                 FENCE();
@@ -6327,20 +6341,20 @@ pf256_build_and_run_mxfp4_slots(uint32_t slots_in_off, uint32_t n_uniq_layer, ui
                 pf32_tile_x_rg_from_dram(scr + ch_hn_off, DS_DIM * 2u, 0u, cm, DS_DIM, DS_L1_X_ACT_ADDR);
 
                 if (rank < 96u) {
-                    setup_mvmul_cfg(0u, cm);
+                    setup_mvmul_cfg(my_wfmt, cm);
                     volatile DsBfp8MvmulDesc &md = mm_desc();
                     md.num_strips = 1u;
                     md.k_tiles = 320u;
                     md.chunk_tiles = 128u;
                     md.x_l1_addr = DS_L1_X_ACT_ADDR;
                     md.w_ring_base = DS_L1_MXFP4_EXP_ADDR;
-                    md.w_ring_stride = kStripB5120;
+                    md.w_ring_stride = my_strip_b;
                     md.w_ring_mask = 0xFFFFFFFFu;
                     md.out_ring_base = DS_L1_OUT_RING_ADDR;
                     md.out_ring_stride = 4096u;
                     md.preloaded_w = 1u;
                     md.m_rows = cm;
-                    md.wfmt = 0u;
+                    md.wfmt = my_wfmt;
                     md.row_groups = rg;
                     md.x_grp_bytes = x_grp_b;
                     FENCE();
@@ -6472,15 +6486,15 @@ pf256_build_and_run_mxfp4_slots(uint32_t slots_in_off, uint32_t n_uniq_layer, ui
             const uint32_t ts = wall_clock();
             if (use_fused_rtr_sh) {
                 constexpr uint32_t kW2Strips = DS_DIM >> 4; // 320
-                constexpr uint32_t kW2StripB = 36u * 272u;  // 9,792 B (64B-aligned)
+                const uint32_t w2_strip_b = 36u * dense_tile_b; // 9,792 B (BFP8) or 5,184 B (BFP4, 64B-aligned)
                 const uint32_t my_strips = (kW2Strips > rank) ? ((kW2Strips - 1u - rank) / nc + 1u) : 0u;
                 const uint32_t vc = rank & 3u;
                 if (my_strips > 0u) {
                     uint32_t rd_i = PHYS_RD32(kNoc0RdResp);
                     for (uint32_t s = 0u; s < my_strips; ++s) {
                         const uint32_t gs = rank + s * nc;
-                        noc0_read_chunked(c.dram_noc0[gs & 7u], ld.shared_w2_addr + (gs >> 3) * kW2StripB,
-                                          DS_L1_MXFP4_EXP_ADDR + s * kW2StripB, kW2StripB, 0u, vc, rd_i);
+                        noc0_read_chunked(c.dram_noc0[gs & 7u], ld.shared_w2_addr + (gs >> 3) * w2_strip_b,
+                                          DS_L1_MXFP4_EXP_ADDR + s * w2_strip_b, w2_strip_b, 0u, vc, rd_i);
                     }
                     while ((int32_t)(PHYS_RD32(kNoc0RdResp) - rd_i) < 0 || !noc_id_idle(kNoc0, 0u)) {
                     }
@@ -6508,20 +6522,20 @@ pf256_build_and_run_mxfp4_slots(uint32_t slots_in_off, uint32_t n_uniq_layer, ui
                     sync_chip();
 
                     if (my_strips > 0u) {
-                        setup_mvmul_cfg(0u, m_eff_sh);
+                        setup_mvmul_cfg(dense_wfmt, m_eff_sh);
                         volatile DsBfp8MvmulDesc &md = mm_desc();
                         md.num_strips = my_strips;
                         md.k_tiles = 36u;
                         md.chunk_tiles = 128u;
                         md.x_l1_addr = DS_L1_X_ACT_ADDR;
                         md.w_ring_base = DS_L1_MXFP4_EXP_ADDR;
-                        md.w_ring_stride = kW2StripB;
+                        md.w_ring_stride = w2_strip_b;
                         md.w_ring_mask = 0xFFFFFFFFu;
                         md.out_ring_base = DS_L1_OUT_RING_ADDR;
                         md.out_ring_stride = 2048u;
                         md.preloaded_w = 1u;
                         md.m_rows = m_eff_sh;
-                        md.wfmt = 0u;
+                        md.wfmt = dense_wfmt;
                         md.row_groups = rg_sh;
                         md.x_grp_bytes = 9216u;
                         FENCE();
@@ -6555,18 +6569,18 @@ pf256_build_and_run_mxfp4_slots(uint32_t slots_in_off, uint32_t n_uniq_layer, ui
                     if (nc >= 72u) {
                         if (rank < 36u) {
                             pf32_mvmul_core(ld.shared_w1_addr, DS_MOE_HIDDEN_CHIP, DS_DIM, cm, DS_L1_X_ACT_ADDR,
-                                            DS_L1_SCRATCH_ADDR, rank, 36u, false);
+                                            DS_L1_SCRATCH_ADDR, rank, 36u, false, dense_wfmt);
                         } else if (rank < 72u) {
                             pf32_mvmul_core(ld.shared_w3_addr, DS_MOE_HIDDEN_CHIP, DS_DIM, cm, DS_L1_X_ACT_ADDR,
-                                            DS_L1_SCRATCH_ADDR + 0x14000u, rank - 36u, 36u, false);
+                                            DS_L1_SCRATCH_ADDR + 0x14000u, rank - 36u, 36u, false, dense_wfmt);
                         }
                         sync_chip();
                     } else {
                         pf32_mvmul_core(ld.shared_w1_addr, DS_MOE_HIDDEN_CHIP, DS_DIM, cm, DS_L1_X_ACT_ADDR,
-                                        DS_L1_SCRATCH_ADDR, rank, nc, false);
+                                        DS_L1_SCRATCH_ADDR, rank, nc, false, dense_wfmt);
                         sync_chip();
                         pf32_mvmul_core(ld.shared_w3_addr, DS_MOE_HIDDEN_CHIP, DS_DIM, cm, DS_L1_X_ACT_ADDR,
-                                        DS_L1_SCRATCH_ADDR + 0x14000u, rank, nc, false);
+                                        DS_L1_SCRATCH_ADDR + 0x14000u, rank, nc, false, dense_wfmt);
                         sync_chip();
                     }
                     if (rank == 0u) {
@@ -6587,7 +6601,7 @@ pf256_build_and_run_mxfp4_slots(uint32_t slots_in_off, uint32_t n_uniq_layer, ui
                     pf32_tile_x_rg_from_dram(scr + DS_PF32_AUX_OFF, 16384u, 0u, cm, DS_MOE_HIDDEN_CHIP,
                                              DS_L1_X_ACT_ADDR);
                     pf32_mvmul_core(ld.shared_w2_addr, DS_DIM, DS_MOE_HIDDEN_CHIP, cm, DS_L1_X_ACT_ADDR,
-                                    scr + DS_PF32_MVMUL_OUT_OFF, rank, nc, true);
+                                    scr + DS_PF32_MVMUL_OUT_OFF, rank, nc, true, dense_wfmt);
                     sync_chip();
 
                     const uint32_t strip_b = cm * 64u;

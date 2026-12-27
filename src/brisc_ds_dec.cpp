@@ -1042,10 +1042,6 @@ static inline void noc_drain_all() {
     g_tensix_mode = mode;
 }
 
-[[gnu::noinline, gnu::optimize("Os")]] static void setup_bfp8_mvmul_cfg() {
-    setup_mvmul_cfg(0u, 1u);
-}
-
 [[gnu::noinline, gnu::optimize("Os")]] static void setup_mxfp4_expand_cfg() {
     if (g_tensix_mode == 2u) {
         return;
@@ -1069,21 +1065,21 @@ static inline void noc_drain_all() {
     g_tensix_mode = 2u;
 }
 
-// Per-core async multi-slot BFP8 MVMUL kernel (shared by generic & fused dual-matrix passes).
+// Per-core async multi-slot BFP8/BFP4 MVMUL kernel (shared by generic & fused dual-matrix passes).
 [[gnu::noinline, gnu::optimize("Os")]] static void run_bfp8_mvmul_core(uint32_t w_dram_base, uint32_t n_out,
                                                                         uint32_t k_in, uint32_t x_l1_addr,
                                                                         uint32_t out_lead_l1, uint32_t local_rank,
-                                                                        uint32_t group_cores) {
+                                                                        uint32_t group_cores, uint32_t wfmt = 0u) {
     const volatile DsDecodeConfig &c = cfg_ro();
     const uint32_t n_strips = n_out >> 4;
     const uint32_t k_tiles = k_in >> 4;
-    const uint32_t strip_b = k_tiles * 272u;
+    const uint32_t strip_b = k_tiles * ((wfmt == 1u) ? 144u : 272u);
     const uint32_t my_strips = (n_strips > local_rank) ? ((n_strips - 1u - local_rank) / group_cores + 1u) : 0u;
     if (my_strips == 0u) {
         return;
     }
 
-    setup_bfp8_mvmul_cfg();
+    setup_mvmul_cfg(wfmt, 1u);
     const uint32_t w_slots = (strip_b <= 57344u) ? 4u : 2u;
     const uint32_t w_stride = (strip_b <= 57344u) ? 57344u : 114688u;
     const uint32_t w_mask = w_slots - 1u;
@@ -1101,7 +1097,7 @@ static inline void noc_drain_all() {
     md.out_ring_stride = 4096u;
     md.preloaded_w = 0u;
     md.m_rows = 1u;
-    md.wfmt = 0u;
+    md.wfmt = wfmt;
     md.row_groups = 1u;
     md.x_grp_bytes = 0u;
     FENCE();
@@ -1170,7 +1166,7 @@ static inline void noc_drain_all() {
 [[gnu::noinline, gnu::optimize("Os")]] static void run_bfp8_mvmul_generic(uint32_t w_dram_base, uint32_t n_out,
                                                                            uint32_t k_in, uint32_t x_l1_addr,
                                                                            uint32_t out_lead_l1, bool do_ar,
-                                                                           bool bcast_x = true) {
+                                                                           bool bcast_x = true, uint32_t wfmt = 0u) {
     const volatile DsDecodeConfig &c = cfg_ro();
     const uint32_t rank = c.core_rank;
 
@@ -1181,7 +1177,7 @@ static inline void noc_drain_all() {
         sync_chip();
     }
 
-    run_bfp8_mvmul_core(w_dram_base, n_out, k_in, x_l1_addr, out_lead_l1, rank, c.num_cores);
+    run_bfp8_mvmul_core(w_dram_base, n_out, k_in, x_l1_addr, out_lead_l1, rank, c.num_cores, wfmt);
     sync_chip();
 
     const bool direct_out = (out_lead_l1 != DS_L1_OUT_RING_ADDR);
@@ -2128,13 +2124,14 @@ static inline void apply_rope_64(float *vec64, const float cos32[32], const floa
     }
     sync_chip();
 
-    constexpr uint32_t kPartChStride = 40u * (6144u / 16u) * 272u; // 40 strips/ch * 104,448 B
+    const uint32_t dense_wfmt = (ld.flags & DS_LAYER_FLAG_BFP4_DENSE) ? 1u : 0u;
+    const uint32_t part_ch_stride = 40u * (6144u / 16u) * ((dense_wfmt == 1u) ? 144u : 272u);
     constexpr float kInvSqrtDim = 0.013975424859373686f;           // 5120^-0.5
     float gates[4] = {};
 
     for (uint32_t s = 0u; s < 4u; ++s) {
-        run_bfp8_mvmul_generic(ld.engram_wkv_addr + s * kPartChStride, DS_DIM, 6144u, DS_L1_ATTN_ACT_ADDR,
-                               DS_L1_FFN_ACC_ADDR, false, (s == 0u));
+        run_bfp8_mvmul_generic(ld.engram_wkv_addr + s * part_ch_stride, DS_DIM, 6144u, DS_L1_ATTN_ACT_ADDR,
+                               DS_L1_FFN_ACC_ADDR, false, (s == 0u), dense_wfmt);
         if (rank == 0u) {
             noc0_read_sync(c.dram_noc0[0], ld.engram_gate_addr + s * DS_DIM * 4u, DS_L1_NORM_W_ADDR, DS_DIM * 4u);
             const auto *xs = (const uint16_t *)(DS_L1_X_STREAMS_ADDR + s * DS_DIM * 2u);
@@ -2162,8 +2159,8 @@ static inline void apply_rope_64(float *vec64, const float cos32[32], const floa
     }
 
     // Value projection (part 4) -> add gate[s] * value to all 4 streams
-    run_bfp8_mvmul_generic(ld.engram_wkv_addr + 4u * kPartChStride, DS_DIM, 6144u, DS_L1_ATTN_ACT_ADDR,
-                           DS_L1_FFN_ACC_ADDR, false, false);
+    run_bfp8_mvmul_generic(ld.engram_wkv_addr + 4u * part_ch_stride, DS_DIM, 6144u, DS_L1_ATTN_ACT_ADDR,
+                           DS_L1_FFN_ACC_ADDR, false, false, dense_wfmt);
     if (rank == 0u) {
         const auto *val = (const float *)DS_L1_FFN_ACC_ADDR;
         for (uint32_t s = 0u; s < 4u; ++s) {
@@ -2190,6 +2187,8 @@ static inline uint32_t far_kv_half_ring_addr(uint32_t scratch_dram_addr, uint32_
     const bool use_far_rope = (layer_idx >= 2u);
     const bool is_far_src = (ld.flags & DS_LAYER_FLAG_HAS_FAR_SRC) != 0u;
     const bool is_ratio2 = (ld.flags & DS_LAYER_FLAG_FAR_RATIO2) != 0u;
+    const uint32_t dense_wfmt = (ld.flags & DS_LAYER_FLAG_BFP4_DENSE) ? 1u : 0u;
+    const uint32_t dense_tile_b = (dense_wfmt == 1u) ? 144u : 272u;
 
     // 0. Optional Far-KV Compressor (layers 2, 8, 14, 20)
     if (is_far_src) {
@@ -2394,7 +2393,8 @@ static inline uint32_t far_kv_half_ring_addr(uint32_t scratch_dram_addr, uint32_
     sync_chip();
 
     // 3. q_b = qr @ wq_b^T ([8192, 1280]/chip -> 16 heads x 512) -> DS_L1_Q_F32_ADDR (32 KiB)
-    run_bfp8_mvmul_generic(ld.attn_wq_b_addr, 8192u, 1280u, DS_L1_ATTN_ACT_ADDR, DS_L1_Q_F32_ADDR, false, false);
+    run_bfp8_mvmul_generic(ld.attn_wq_b_addr, 8192u, 1280u, DS_L1_ATTN_ACT_ADDR, DS_L1_Q_F32_ADDR, false, false,
+                           dense_wfmt);
     if (rank == 0u) {
         noc0_mcast_all(DS_L1_Q_F32_ADDR, DS_L1_Q_F32_ADDR, 32768u, false);
     }
@@ -2603,16 +2603,18 @@ static inline uint32_t far_kv_half_ring_addr(uint32_t scratch_dram_addr, uint32_
     }
 
     // 5. Fused Block-diagonal wo_a (2 groups/chip: [1024, 4096] each -> 60+60=120 cores in ONE pass!)
+    const uint32_t wo_a_grp1_off = 8u * (256u * dense_tile_b);
     if (c.num_cores >= 120u) {
         if (rank == 0u) {
             noc0_mcast_all(DS_L1_ATTN_ACT_ADDR, DS_L1_ATTN_ACT_ADDR, 16384u, false);
         }
         sync_chip();
         if (rank < 60u) {
-            run_bfp8_mvmul_core(ld.attn_wo_a_addr, 1024u, 4096u, DS_L1_ATTN_ACT_ADDR, DS_L1_SCRATCH_ADDR, rank, 60u);
+            run_bfp8_mvmul_core(ld.attn_wo_a_addr, 1024u, 4096u, DS_L1_ATTN_ACT_ADDR, DS_L1_SCRATCH_ADDR, rank, 60u,
+                                dense_wfmt);
         } else if (rank < 120u) {
-            run_bfp8_mvmul_core(ld.attn_wo_a_addr + 8u * (4096u * 17u), 1024u, 4096u, DS_L1_ATTN_ACT_ADDR + 8192u,
-                                DS_L1_SCRATCH_ADDR + 4096u, rank - 60u, 60u);
+            run_bfp8_mvmul_core(ld.attn_wo_a_addr + wo_a_grp1_off, 1024u, 4096u, DS_L1_ATTN_ACT_ADDR + 8192u,
+                                DS_L1_SCRATCH_ADDR + 4096u, rank - 60u, 60u, dense_wfmt);
         }
         sync_chip();
         if (rank == 0u) {
@@ -2626,7 +2628,8 @@ static inline uint32_t far_kv_half_ring_addr(uint32_t scratch_dram_addr, uint32_
         }
         sync_chip();
     } else {
-        run_bfp8_mvmul_generic(ld.attn_wo_a_addr, 1024u, 4096u, DS_L1_ATTN_ACT_ADDR, DS_L1_SCRATCH_ADDR, false, true);
+        run_bfp8_mvmul_generic(ld.attn_wo_a_addr, 1024u, 4096u, DS_L1_ATTN_ACT_ADDR, DS_L1_SCRATCH_ADDR, false, true,
+                               dense_wfmt);
         if (rank == 0u) {
             const auto *src = (const float *)DS_L1_SCRATCH_ADDR;
             auto *dst = (uint16_t *)DS_L1_H_NORM_ADDR;
@@ -2637,8 +2640,8 @@ static inline uint32_t far_kv_half_ring_addr(uint32_t scratch_dram_addr, uint32_
         }
         sync_chip();
 
-        run_bfp8_mvmul_generic(ld.attn_wo_a_addr + 8u * (4096u * 17u), 1024u, 4096u, DS_L1_ATTN_ACT_ADDR + 8192u,
-                               DS_L1_SCRATCH_ADDR, false, true);
+        run_bfp8_mvmul_generic(ld.attn_wo_a_addr + wo_a_grp1_off, 1024u, 4096u, DS_L1_ATTN_ACT_ADDR + 8192u,
+                               DS_L1_SCRATCH_ADDR, false, true, dense_wfmt);
         if (rank == 0u) {
             const auto *src = (const float *)DS_L1_SCRATCH_ADDR;
             auto *dst = (uint16_t *)(DS_L1_H_NORM_ADDR + 1024u * 2u);
@@ -2652,7 +2655,7 @@ static inline uint32_t far_kv_half_ring_addr(uint32_t scratch_dram_addr, uint32_
 
     // 6. wo_b ([5120, 2048] RowParallel) + 4-chip ERISC1 All-Reduce -> DS_L1_OUT_RING_ADDR
     run_bfp8_mvmul_generic(ld.attn_wo_b_addr, DS_DIM, 2048u, DS_L1_H_NORM_ADDR, DS_L1_OUT_RING_ADDR, true,
-                           (c.num_cores < 120u));
+                           (c.num_cores < 120u), dense_wfmt);
 }
 
 // Unified 1..40-Layer Real DeepSeek-V4.1-Flash Decode Engine (used by both DS_OP_UNIT_LAYER0_DECODE & DS_OP_STEP_DECODE_40L)
@@ -2831,20 +2834,21 @@ static inline uint32_t far_kv_half_ring_addr(uint32_t scratch_dram_addr, uint32_
         // 6. Fused Shared Expert (w1 36 cores + w3 36 cores in ONE 72-core pass! H_NORM already broadcast!)
         {
             const uint32_t ts = wall_clock();
+            const uint32_t dense_wfmt = (ld.flags & DS_LAYER_FLAG_BFP4_DENSE) ? 1u : 0u;
             if (c.num_cores >= 72u) {
                 if (rank < 36u) {
                     run_bfp8_mvmul_core(ld.shared_w1_addr, DS_MOE_HIDDEN_CHIP, DS_DIM, DS_L1_H_NORM_ADDR,
-                                        DS_L1_Q_F32_ADDR, rank, 36u);
+                                        DS_L1_Q_F32_ADDR, rank, 36u, dense_wfmt);
                 } else if (rank < 72u) {
                     run_bfp8_mvmul_core(ld.shared_w3_addr, DS_MOE_HIDDEN_CHIP, DS_DIM, DS_L1_H_NORM_ADDR,
-                                        DS_L1_SCRATCH_ADDR, rank - 36u, 36u);
+                                        DS_L1_SCRATCH_ADDR, rank - 36u, 36u, dense_wfmt);
                 }
                 sync_chip();
             } else {
                 run_bfp8_mvmul_generic(ld.shared_w1_addr, DS_MOE_HIDDEN_CHIP, DS_DIM, DS_L1_H_NORM_ADDR,
-                                       DS_L1_Q_F32_ADDR, false, false);
+                                       DS_L1_Q_F32_ADDR, false, false, dense_wfmt);
                 run_bfp8_mvmul_generic(ld.shared_w3_addr, DS_MOE_HIDDEN_CHIP, DS_DIM, DS_L1_H_NORM_ADDR,
-                                       DS_L1_SCRATCH_ADDR, false, false);
+                                       DS_L1_SCRATCH_ADDR, false, false, dense_wfmt);
             }
             if (rank == 0u) {
                 const auto *g = (const float *)DS_L1_Q_F32_ADDR;
@@ -2868,7 +2872,7 @@ static inline uint32_t far_kv_half_ring_addr(uint32_t scratch_dram_addr, uint32_
             }
             sync_chip();
             run_bfp8_mvmul_generic(ld.shared_w2_addr, DS_DIM, DS_MOE_HIDDEN_CHIP, DS_L1_ATTN_ACT_ADDR,
-                                   DS_L1_FFN_ACC_ADDR, false, false);
+                                   DS_L1_FFN_ACC_ADDR, false, false, dense_wfmt);
             if (rank == 0u) shared_cyc += uint64_t(wall_clock() - ts);
         }
 

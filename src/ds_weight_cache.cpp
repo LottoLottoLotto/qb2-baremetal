@@ -150,6 +150,10 @@ uint64_t DsWeightCacheKey::hash() const noexcept {
         h = fnv1a_pod(h, nf2_page);
         h = fnv1a_pod(h, nf2_stride);
     }
+    if (lossy_bfp4_dense) {
+        const uint64_t bfp4_dense_tag = 0x42465034444E5331ull; // "BFP4DNS1"
+        h = fnv1a_pod(h, bfp4_dense_tag);
+    }
     return h;
 }
 

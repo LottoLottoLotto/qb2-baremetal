@@ -26,12 +26,6 @@ struct DsDsparkDraftOut {
     std::array<float, DS_DSPARK_BLOCK_SIZE> confidences{};
 };
 
-// Packs a 2D safetensors weight into 4-chip 8-channel striped along-K MSE-optimal BFP4_STRIP
-// (16-row strips, 128-tile chunked, 9 B/col = 46,080 B/strip for K=5120, ZERO SFPU unpack on Tensix).
-bool ds_pack_bfp4_mse_strip_4chip(const DsSafetensors &st, std::string_view weight_name,
-                                  std::string_view scale_name, DsShardMode mode,
-                                  DsStriped4Chip &out, std::string *err = nullptr);
-
 // Packs a column slice [col_start, col_start + slice_cols) of a 2D safetensors weight into
 // 4-chip 8-channel striped BFP8_STRIP (used to split mtp.0.main_proj [5120, 15360] into 3 x [5120, 5120]).
 bool ds_pack_bfp8_strip_col_slice_4chip(const DsSafetensors &st, std::string_view weight_name,

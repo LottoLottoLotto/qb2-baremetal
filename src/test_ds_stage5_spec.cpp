@@ -811,6 +811,7 @@ int main(int argc, char **argv) {
         std::string err;
         ds::DsDramPlanConfig pcfg{};
         pcfg.include_dspark = true;
+        pcfg.lossy_bfp4_dense = lossy_nf2;
         const ds::DsDramPlan plan = ds::compute_dram_plan(pcfg);
         if (!plan.verify(&err)) {
             throw std::runtime_error("plan.verify failed: " + err);
@@ -2273,6 +2274,366 @@ int main(int argc, char **argv) {
                                                  std::to_string(mix_pcc) + ")");
                     }
                 }
+
+                // Stage-32: Verify DS_LAYER_FLAG_BFP4_DENSE (shared_w1/w3/w2, attn_wq_b/wo_a/wo_b, L1 engram_wkv
+                // in BFP4_STRIP wfmt=1) across ALL 4 execution engines (B=1 decode, m_rows=6 verify, PREFILL_32, PREFILL_256)
+                // on 2 layers (L0 + Engram L1) in 8-core libttsim!
+                {
+                    std::printf("[ds-stage5-spec:SIM] Testing Stage-32 DS_LAYER_FLAG_BFP4_DENSE (2L: L0 + Engram L1) "
+                                "across B=1, Verify-6, PREFILL_32, and PREFILL_256...\n");
+                    std::array<DsLayerDesc, DS_TOTAL_LAYERS> bfp4_layers = plan.layers;
+                    bfp4_layers[0].flags |= DS_LAYER_FLAG_BFP4_DENSE;
+                    bfp4_layers[1].flags |= DS_LAYER_FLAG_BFP4_DENSE;
+                    sess.multicast_l1(0u, DS_L1_LAYERS_ADDR, bfp4_layers.data(),
+                                      DS_TOTAL_LAYERS * sizeof(DsLayerDesc));
+
+                    auto seed_bfp4_strips = [&](uint32_t dram_base, uint32_t n_strips_total, uint32_t n_nonzero,
+                                                uint32_t K, uint32_t seed_mul) {
+                        const uint32_t strip_b = (K >> 4) * 144u;
+                        std::vector<float> rows16(size_t(16u) * K);
+                        std::vector<uint8_t> strip(strip_b, 0u);
+                        std::vector<uint8_t> zero_strip(strip_b, 0u);
+                        for (uint32_t s = 0u; s < n_strips_total; ++s) {
+                            if (s < n_nonzero) {
+                                for (uint32_t r = 0u; r < 16u; ++r) {
+                                    const uint32_t gr = s * 16u + r;
+                                    for (uint32_t k = 0u; k < K; ++k) {
+                                        rows16[size_t(r) * K + k] =
+                                            0.06f * std::sin(float((gr + 1u) * seed_mul + (k + 1u) * 17u) * 0.019f);
+                                    }
+                                }
+                                nc::pack_bfp4_strip_chunked(rows16.data(), K, strip.data());
+                                sess.write_dram(0u, s & 7u, dram_base + (s >> 3) * strip_b, strip.data(), strip.size());
+                            } else {
+                                sess.write_dram(0u, s & 7u, dram_base + (s >> 3) * strip_b, zero_strip.data(),
+                                                zero_strip.size());
+                            }
+                        }
+                    };
+                    auto seed_bfp8_strips = [&](uint32_t dram_base, uint32_t n_strips_total, uint32_t n_nonzero,
+                                                uint32_t K, uint32_t seed_mul) {
+                        const uint32_t strip_b = (K >> 4) * 272u;
+                        std::vector<float> rows16(size_t(16u) * K);
+                        std::vector<uint8_t> strip(strip_b, 0u);
+                        std::vector<uint8_t> zero_strip(strip_b, 0u);
+                        for (uint32_t s = 0u; s < n_strips_total; ++s) {
+                            if (s < n_nonzero) {
+                                for (uint32_t r = 0u; r < 16u; ++r) {
+                                    const uint32_t gr = s * 16u + r;
+                                    for (uint32_t k = 0u; k < K; ++k) {
+                                        rows16[size_t(r) * K + k] =
+                                            0.06f * std::sin(float((gr + 1u) * seed_mul + (k + 1u) * 13u) * 0.017f);
+                                    }
+                                }
+                                nc::pack_bfp8_strip_chunked(rows16.data(), K, strip.data());
+                                sess.write_dram(0u, s & 7u, dram_base + (s >> 3) * strip_b, strip.data(), strip.size());
+                            } else {
+                                sess.write_dram(0u, s & 7u, dram_base + (s >> 3) * strip_b, zero_strip.data(),
+                                                zero_strip.size());
+                            }
+                        }
+                    };
+
+                    // Seed L0 & L1 non-zero BFP8 (wq_a, wkv, router) + BFP4_DENSE (shared, wq_b, wo_a grp0+grp1, wo_b) + L1 Engram!
+                    for (uint32_t l = 0u; l < 2u; ++l) {
+                        const DsLayerDesc &ldl = bfp4_layers[l];
+                        std::vector<float> norm_w(640u, 1.0f);
+                        constexpr uint32_t kFnChBytes = 3u * 20480u * 4u;
+                        for (uint32_t ch = 0u; ch < 8u; ++ch) {
+                            sess.write_dram(0u, ch, ldl.hc_attn_addr + kFnChBytes, norm_w.data(),
+                                            norm_w.size() * sizeof(float));
+                            sess.write_dram(0u, ch, ldl.hc_ffn_addr + kFnChBytes, norm_w.data(),
+                                            norm_w.size() * sizeof(float));
+                        }
+                        std::vector<float> ameta(1280u + 512u + 64u, 1.0f);
+                        for (uint32_t h = 0u; h < 64u; ++h) ameta[1280u + 512u + h] = -0.25f + 0.01f * float(h);
+                        sess.write_dram(0u, 0u, ldl.attn_meta_addr, ameta.data(), ameta.size() * sizeof(float));
+                        if (l == 1u) {
+                            seed_bfp8_strips(ldl.attn_wq_a_addr, 80u, 16u, DS_DIM, 7u + l);
+                            seed_bfp8_strips(ldl.attn_wkv_addr, 32u, 16u, DS_DIM, 11u + l);
+                            seed_bfp8_strips(ldl.router_gate_addr, 24u, 24u, DS_DIM, 13u + l);
+                        }
+                        seed_bfp4_strips(ldl.attn_wq_b_addr, 512u, 64u, 1280u, 19u + l);
+                        seed_bfp4_strips(ldl.attn_wo_a_addr, 64u, 16u, 4096u, 23u + l);
+                        seed_bfp4_strips(ldl.attn_wo_a_addr + 8u * (256u * 144u), 64u, 16u, 4096u, 29u + l);
+                        seed_bfp4_strips(ldl.attn_wo_b_addr, 320u, 32u, 2048u, 31u + l);
+                        seed_bfp4_strips(ldl.shared_w1_addr, 36u, 16u, DS_DIM, 37u + l);
+                        seed_bfp4_strips(ldl.shared_w3_addr, 36u, 16u, DS_DIM, 41u + l);
+                        seed_bfp4_strips(ldl.shared_w2_addr, 320u, 32u, DS_MOE_HIDDEN_CHIP, 43u + l);
+                    }
+                    // Seed L1 Engram wkv (all 5 parts in BFP4_STRIP at +s * 40 * 384 * 144) + engram_gate!
+                    {
+                        const DsLayerDesc &ld1 = bfp4_layers[1];
+                        constexpr uint32_t kEngBfp4PartCh = 40u * (6144u / 16u) * 144u;
+                        for (uint32_t s = 0u; s < 5u; ++s) {
+                            seed_bfp4_strips(ld1.engram_wkv_addr + s * kEngBfp4PartCh, 320u, 16u, 6144u, 53u + s * 7u);
+                        }
+                        std::vector<float> egate(ds::DS_COPIES * DS_DIM, 1.0f);
+                        sess.write_dram(0u, 0u, ld1.engram_gate_addr, egate.data(), egate.size() * sizeof(float));
+                    }
+
+                    uint32_t cur_rseq = 0u;
+                    sess.read_l1(0, lead[0], DS_L1_STEP_MB_ADDR + uint32_t(offsetof(DsStepMailbox, router_seq)),
+                                 &cur_rseq, sizeof(cur_rseq));
+
+                    auto calc_bf16_pcc = [](const std::vector<uint16_t> &a_v, const std::vector<uint16_t> &b_v,
+                                            uint32_t &n_diff) -> double {
+                        double p_sa = 0.0, p_sb = 0.0, p_sab = 0.0, p_sa2 = 0.0, p_sb2 = 0.0;
+                        n_diff = 0u;
+                        for (size_t i = 0; i < a_v.size(); ++i) {
+                            if (a_v[i] != b_v[i]) ++n_diff;
+                            const double av = double(ds_math::bf16_to_f32(a_v[i]));
+                            const double bv = double(ds_math::bf16_to_f32(b_v[i]));
+                            p_sa += av; p_sb += bv; p_sab += av * bv; p_sa2 += av * av; p_sb2 += bv * bv;
+                        }
+                        const double p_n = double(a_v.size());
+                        const double p_den = std::sqrt((p_n * p_sa2 - p_sa * p_sa) * (p_n * p_sb2 - p_sb * p_sb));
+                        return (p_den > 0.0) ? ((p_n * p_sab - p_sa * p_sb) / p_den) : ((n_diff == 0u) ? 1.0 : 0.0);
+                    };
+
+                    auto run_pf32_2l = [&](const std::vector<uint16_t> &emb_rows, const std::vector<uint16_t> &eng_rows,
+                                           uint32_t r_off, uint32_t mr, uint32_t start_p,
+                                           std::vector<uint16_t> &out_x) {
+                        for (uint32_t lr = 0u; lr < mr; ++lr) {
+                            sess.write_dram(0u, lr & 7u,
+                                            plan.scratch_dram_addr + DS_PF32_EMBED_IN_OFF + (lr >> 3) * (DS_DIM * 2u),
+                                            emb_rows.data() + size_t(r_off + lr) * DS_DIM, DS_DIM * sizeof(uint16_t));
+                            sess.write_dram(0u, lr & 7u,
+                                            plan.scratch_dram_addr + DS_PF32_ENGRAM_L1_OFF + (lr >> 3) * 12288u,
+                                            eng_rows.data() + size_t(r_off + lr) * 6144u, 6144u * sizeof(uint16_t));
+                        }
+                        ++step_seq;
+                        DsStepMailbox cmd{};
+                        cmd.op = DS_OP_STEP_PREFILL_32;
+                        cmd.m_rows = mr;
+                        cmd.start_pos = start_p;
+                        cmd.max_layers = 2u;
+                        cmd.flags = 0u;
+                        sess.write_l1(0, lead[0], DS_L1_STEP_MB_ADDR + 8u,
+                                      reinterpret_cast<const uint8_t *>(&cmd) + 8u, 56u);
+                        sess.write_l1_u32(0, lead[0], DS_L1_STEP_MB_ADDR, step_seq);
+                        for (uint32_t l = 0u; l < 2u; ++l) {
+                            ++cur_rseq;
+                            if (!wait_router_seq(sess, lead, 1u, cur_rseq, 180000)) {
+                                throw std::runtime_error("SIM Stage-32 timeout waiting for pf32 router_seq");
+                            }
+                            DsPf32RouterOut rout{};
+                            sess.read_dram(0u, 0u, plan.scratch_dram_addr + DS_PF32_EXCHANGE_OFF, &rout, sizeof(rout));
+                            DsPf32SlotsIn sin{};
+                            for (uint32_t u = 0u; u < rout.num_unique_experts; ++u) {
+                                sin.slot_addrs[u] = nf2_slot_raw | DS_SLOT_ADDR_FLAG_NF2;
+                            }
+                            sess.write_dram(0u, 0u, plan.scratch_dram_addr + DS_PF32_SLOTS_IN_OFF, &sin, sizeof(sin));
+                            sess.write_l1_u32(0, lead[0],
+                                              DS_L1_STEP_MB_ADDR + uint32_t(offsetof(DsStepMailbox, cpu_miss_active)),
+                                              0u);
+                            sess.write_l1_u32(0, lead[0],
+                                              DS_L1_STEP_MB_ADDR + uint32_t(offsetof(DsStepMailbox, cpu_miss_seq)),
+                                              cur_rseq);
+                            sess.write_l1_u32(0, lead[0],
+                                              DS_L1_STEP_MB_ADDR + uint32_t(offsetof(DsStepMailbox, slots_ready_seq)),
+                                              cur_rseq);
+                        }
+                        if (!wait_done(sess, lead, 1u, step_seq, 240000)) {
+                            throw std::runtime_error("SIM Stage-32 timeout waiting for pf32 done");
+                        }
+                        out_x.resize(size_t(mr) * 4u * DS_DIM);
+                        for (uint32_t r = 0u; r < mr; ++r) {
+                            sess.read_dram(0u, r & 7u,
+                                           plan.scratch_dram_addr + DS_PF32_X_STREAMS_OFF + (r >> 3) * (4u * DS_DIM * 2u),
+                                           out_x.data() + size_t(r) * 4u * DS_DIM, 4u * DS_DIM * sizeof(uint16_t));
+                        }
+                    };
+
+                    constexpr uint32_t kTotalBfp4Rows = 40u;
+                    std::vector<uint16_t> b4_emb(size_t(kTotalBfp4Rows) * DS_DIM);
+                    std::vector<uint16_t> b4_eng(size_t(kTotalBfp4Rows) * 6144u);
+                    for (uint32_t r = 0u; r < kTotalBfp4Rows; ++r) {
+                        for (uint32_t d = 0u; d < DS_DIM; ++d) {
+                            b4_emb[size_t(r) * DS_DIM + d] =
+                                ds_math::f32_to_bf16(0.22f * std::sin(float((r + 1u) * 37u + (d + 1u) * 11u) * 0.015f));
+                        }
+                        for (uint32_t d = 0u; d < 6144u; ++d) {
+                            b4_eng[size_t(r) * 6144u + d] =
+                                ds_math::f32_to_bf16(0.18f * std::cos(float((r + 1u) * 23u + (d + 1u) * 7u) * 0.013f));
+                        }
+                    }
+
+                    // 1. PREFILL_32 (m_rows=6, 2L) vs DECODE_40L (m_rows=6, 2L) at pos=0 (exact attention match!)
+                    {
+                        constexpr uint32_t kM6 = 6u;
+                        constexpr uint32_t kPos6 = 0u;
+                        std::vector<uint16_t> ref_x;
+                        run_pf32_2l(b4_emb, b4_eng, 0u, kM6, kPos6, ref_x);
+
+                        for (uint32_t r = 0u; r < kM6; ++r) {
+                            sess.write_dram(0u, r, plan.embed_in_dram_addr, b4_eng.data() + size_t(r) * 6144u,
+                                            6144u * sizeof(uint16_t));
+                        }
+                        sess.write_l1(0, lead[0], DS_L1_X_ACT_ADDR, b4_emb.data(),
+                                      size_t(kM6) * DS_DIM * sizeof(uint16_t));
+                        ++step_seq;
+                        DsStepMailbox cmd_dec{};
+                        cmd_dec.op = DS_OP_STEP_DECODE_40L;
+                        cmd_dec.m_rows = kM6;
+                        cmd_dec.start_pos = kPos6;
+                        cmd_dec.max_layers = 2u;
+                        cmd_dec.flags = 0u;
+                        sess.write_l1(0, lead[0], DS_L1_STEP_MB_ADDR + 8u,
+                                      reinterpret_cast<const uint8_t *>(&cmd_dec) + 8u, 56u);
+                        sess.write_l1_u32(0, lead[0], DS_L1_STEP_MB_ADDR, step_seq);
+                        for (uint32_t l = 0u; l < 2u; ++l) {
+                            ++cur_rseq;
+                            if (!wait_router_seq(sess, lead, 1u, cur_rseq, 180000)) {
+                                throw std::runtime_error("SIM Stage-32 timeout waiting for decode-6 router_seq");
+                            }
+                            DsStepMailbox rmb{};
+                            sess.read_l1(0, lead[0], DS_L1_STEP_MB_ADDR, &rmb, sizeof(rmb));
+                            std::vector<uint32_t> saddr(rmb.num_unique_experts, nf2_slot_raw | DS_SLOT_ADDR_FLAG_NF2);
+                            sess.write_l1(0, lead[0], DS_L1_STEP_MB_ADDR + uint32_t(offsetof(DsStepMailbox, slot_addrs)),
+                                          saddr.data(), saddr.size() * sizeof(uint32_t));
+                            sess.write_l1_u32(0, lead[0], DS_L1_STEP_MB_ADDR + uint32_t(offsetof(DsStepMailbox, missing_mask)), 0u);
+                            sess.write_l1_u32(0, lead[0], DS_L1_STEP_MB_ADDR + uint32_t(offsetof(DsStepMailbox, missing_mask_hi)), 0u);
+                            sess.write_l1_u32(0, lead[0], DS_L1_STEP_MB_ADDR + uint32_t(offsetof(DsStepMailbox, cpu_miss_active)), 0u);
+                            sess.write_l1_u32(0, lead[0], DS_L1_STEP_MB_ADDR + uint32_t(offsetof(DsStepMailbox, cpu_miss_seq)), cur_rseq);
+                            sess.write_l1_u32(0, lead[0], DS_L1_STEP_MB_ADDR + uint32_t(offsetof(DsStepMailbox, slots_ready_seq)), cur_rseq);
+                        }
+                        if (!wait_done(sess, lead, 1u, step_seq, 240000)) {
+                            throw std::runtime_error("SIM Stage-32 timeout waiting for decode-6 done");
+                        }
+                        std::vector<uint16_t> dec_x(size_t(kM6) * 4u * DS_DIM);
+                        for (uint32_t r = 0u; r < kM6; ++r) {
+                            sess.read_dram(0u, r, plan.scratch_dram_addr + 0x000000u,
+                                           dec_x.data() + size_t(r) * 4u * DS_DIM, 4u * DS_DIM * sizeof(uint16_t));
+                        }
+                        uint32_t nd = 0u;
+                        const double pcc = calc_bf16_pcc(ref_x, dec_x, nd);
+                        std::printf("[PASS:SIM] Stage-32 BFP4_DENSE (2L+Engram, m_rows=6) PREFILL_32 vs DECODE_40L: "
+                                    "x_pcc=%.6f diff_bf16=%u/%zu\n",
+                                    pcc, nd, ref_x.size());
+                        if (pcc < 0.99999) {
+                            throw std::runtime_error("SIM Stage-32 BFP4_DENSE m_rows=6 parity FAILED (x_pcc=" +
+                                                     std::to_string(pcc) + ")");
+                        }
+                    }
+
+                    // 2. PREFILL_32 (m_rows=1, 2L) vs DECODE_40L (m_rows=1 B=1, 2L) at pos=6
+                    {
+                        constexpr uint32_t kPos1 = 6u;
+                        std::vector<uint16_t> ref_x;
+                        run_pf32_2l(b4_emb, b4_eng, 0u, 1u, kPos1, ref_x);
+
+                        sess.write_dram(0u, 0u, plan.embed_in_dram_addr, b4_eng.data(), 6144u * sizeof(uint16_t));
+                        std::vector<uint16_t> x4(4u * DS_DIM);
+                        for (uint32_t s = 0u; s < 4u; ++s) {
+                            std::memcpy(x4.data() + size_t(s) * DS_DIM, b4_emb.data(), DS_DIM * sizeof(uint16_t));
+                        }
+                        sess.write_l1(0, lead[0], DS_L1_X_STREAMS_ADDR, x4.data(), x4.size() * sizeof(uint16_t));
+                        ++step_seq;
+                        DsStepMailbox cmd_b1{};
+                        cmd_b1.op = DS_OP_STEP_DECODE_40L;
+                        cmd_b1.m_rows = 1u;
+                        cmd_b1.start_pos = kPos1;
+                        cmd_b1.max_layers = 2u;
+                        cmd_b1.flags = 0u;
+                        sess.write_l1(0, lead[0], DS_L1_STEP_MB_ADDR + 8u,
+                                      reinterpret_cast<const uint8_t *>(&cmd_b1) + 8u, 56u);
+                        sess.write_l1_u32(0, lead[0], DS_L1_STEP_MB_ADDR, step_seq);
+                        for (uint32_t l = 0u; l < 2u; ++l) {
+                            ++cur_rseq;
+                            if (!wait_router_seq(sess, lead, 1u, cur_rseq, 180000)) {
+                                throw std::runtime_error("SIM Stage-32 timeout waiting for decode-1 router_seq");
+                            }
+                            DsStepMailbox rmb{};
+                            sess.read_l1(0, lead[0], DS_L1_STEP_MB_ADDR, &rmb, sizeof(rmb));
+                            std::vector<uint32_t> saddr(rmb.num_unique_experts, nf2_slot_raw | DS_SLOT_ADDR_FLAG_NF2);
+                            sess.write_l1(0, lead[0], DS_L1_STEP_MB_ADDR + uint32_t(offsetof(DsStepMailbox, slot_addrs)),
+                                          saddr.data(), saddr.size() * sizeof(uint32_t));
+                            sess.write_l1_u32(0, lead[0], DS_L1_STEP_MB_ADDR + uint32_t(offsetof(DsStepMailbox, missing_mask)), 0u);
+                            sess.write_l1_u32(0, lead[0], DS_L1_STEP_MB_ADDR + uint32_t(offsetof(DsStepMailbox, missing_mask_hi)), 0u);
+                            sess.write_l1_u32(0, lead[0], DS_L1_STEP_MB_ADDR + uint32_t(offsetof(DsStepMailbox, cpu_miss_active)), 0u);
+                            sess.write_l1_u32(0, lead[0], DS_L1_STEP_MB_ADDR + uint32_t(offsetof(DsStepMailbox, cpu_miss_seq)), cur_rseq);
+                            sess.write_l1_u32(0, lead[0], DS_L1_STEP_MB_ADDR + uint32_t(offsetof(DsStepMailbox, slots_ready_seq)), cur_rseq);
+                        }
+                        if (!wait_done(sess, lead, 1u, step_seq, 240000)) {
+                            throw std::runtime_error("SIM Stage-32 timeout waiting for decode-1 done");
+                        }
+                        std::vector<uint16_t> b1_x(4u * DS_DIM);
+                        sess.read_l1(0, lead[0], DS_L1_X_STREAMS_ADDR, b1_x.data(), b1_x.size() * sizeof(uint16_t));
+                        uint32_t nd = 0u;
+                        const double pcc = calc_bf16_pcc(ref_x, b1_x, nd);
+                        std::printf("[PASS:SIM] Stage-32 BFP4_DENSE (2L+Engram, m_rows=1 B=1) PREFILL_32 vs DECODE_40L: "
+                                    "x_pcc=%.6f diff_bf16=%u/%zu\n",
+                                    pcc, nd, ref_x.size());
+                        if (pcc < 0.99999) {
+                            throw std::runtime_error("SIM Stage-32 BFP4_DENSE m_rows=1 parity FAILED (x_pcc=" +
+                                                     std::to_string(pcc) + ")");
+                        }
+                    }
+
+                    // 3. PREFILL_256 (m_rows=40, 2L) vs PREFILL_32 (32 + 8, 2L)
+                    {
+                        std::vector<uint16_t> pf32_a, pf32_b;
+                        run_pf32_2l(b4_emb, b4_eng, 0u, 32u, 0u, pf32_a);
+                        run_pf32_2l(b4_emb, b4_eng, 32u, 8u, 32u, pf32_b);
+                        std::vector<uint16_t> pf32_last(pf32_b.begin() + 7u * 4u * DS_DIM, pf32_b.end());
+
+                        for (uint32_t r = 0u; r < kTotalBfp4Rows; ++r) {
+                            sess.write_dram(0u, r & 7u,
+                                            plan.scratch_dram_addr + DS_PF256_EMBED_IN_OFF + (r >> 3) * (DS_DIM * 2u),
+                                            b4_emb.data() + size_t(r) * DS_DIM, DS_DIM * sizeof(uint16_t));
+                            sess.write_dram(0u, r & 7u,
+                                            plan.scratch_dram_addr + DS_PF256_ENGRAM_L1_OFF + (r >> 3) * 12288u,
+                                            b4_eng.data() + size_t(r) * 6144u, 6144u * sizeof(uint16_t));
+                        }
+                        ++step_seq;
+                        DsStepMailbox cmd256{};
+                        cmd256.op = DS_OP_STEP_PREFILL_256;
+                        cmd256.m_rows = kTotalBfp4Rows;
+                        cmd256.start_pos = 0u;
+                        cmd256.max_layers = 2u;
+                        cmd256.flags = 0u;
+                        sess.write_l1(0, lead[0], DS_L1_STEP_MB_ADDR + 8u,
+                                      reinterpret_cast<const uint8_t *>(&cmd256) + 8u, 56u);
+                        sess.write_l1_u32(0, lead[0], DS_L1_STEP_MB_ADDR, step_seq);
+                        for (uint32_t l = 0u; l < 2u; ++l) {
+                            ++cur_rseq;
+                            if (!wait_router_seq(sess, lead, 1u, cur_rseq, 240000)) {
+                                throw std::runtime_error("SIM Stage-32 timeout waiting for pf256 router_seq");
+                            }
+                            DsPf256RouterOut rout{};
+                            sess.read_dram(0u, 0u, plan.scratch_dram_addr + DS_PF256_EXCHANGE_OFF, &rout, sizeof(rout));
+                            DsPf256SlotsIn sin{};
+                            for (uint32_t u = 0u; u < rout.num_unique_experts; ++u) {
+                                sin.slot_addrs[u] = nf2_slot_raw | DS_SLOT_ADDR_FLAG_NF2;
+                            }
+                            sess.write_dram(0u, 0u, plan.scratch_dram_addr + DS_PF256_SLOTS_IN_OFF, &sin, sizeof(sin));
+                            sess.write_l1_u32(0, lead[0], DS_L1_STEP_MB_ADDR + uint32_t(offsetof(DsStepMailbox, cpu_miss_active)), 0u);
+                            sess.write_l1_u32(0, lead[0], DS_L1_STEP_MB_ADDR + uint32_t(offsetof(DsStepMailbox, cpu_miss_seq)), cur_rseq);
+                            sess.write_l1_u32(0, lead[0], DS_L1_STEP_MB_ADDR + uint32_t(offsetof(DsStepMailbox, slots_ready_seq)), cur_rseq);
+                        }
+                        if (!wait_done(sess, lead, 1u, step_seq, 300000)) {
+                            throw std::runtime_error("SIM Stage-32 timeout waiting for pf256 done");
+                        }
+                        std::vector<uint16_t> pf256_last(4u * DS_DIM);
+                        sess.read_dram(0u, 39u & 7u,
+                                       plan.scratch_dram_addr + DS_PF256_X_STREAMS_OFF + (39u >> 3) * (4u * DS_DIM * 2u),
+                                       pf256_last.data(), pf256_last.size() * sizeof(uint16_t));
+                        uint32_t nd = 0u;
+                        const double pcc = calc_bf16_pcc(pf32_last, pf256_last, nd);
+                        std::printf("[PASS:SIM] Stage-32 BFP4_DENSE (2L+Engram, m_rows=40) PREFILL_256 vs PREFILL_32: "
+                                    "x_pcc=%.6f diff_bf16=%u/%zu\n",
+                                    pcc, nd, pf32_last.size());
+                        if (pcc < 0.99999) {
+                            throw std::runtime_error("SIM Stage-32 BFP4_DENSE PREFILL_256 parity FAILED (x_pcc=" +
+                                                     std::to_string(pcc) + ")");
+                        }
+                    }
+
+                    // Restore original plan.layers
+                    sess.multicast_l1(0u, DS_L1_LAYERS_ADDR, plan.layers.data(),
+                                      DS_TOTAL_LAYERS * sizeof(DsLayerDesc));
+                }
             }
 
             // Clean stop in SIM
@@ -2371,6 +2732,7 @@ int main(int argc, char **argv) {
         wckey.fixed_count = uint32_t(hot_pinned);
         wckey.dynamic_slots = uint32_t(dynamic_slots);
         wckey.hybrid_nf2 = lossy_nf2;
+        wckey.lossy_bfp4_dense = lossy_nf2;
 
         bool warm_loaded = false;
         if (!weight_cache_dir.empty()) {

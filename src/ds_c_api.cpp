@@ -1761,9 +1761,18 @@ ds_status_t ds_engine_create(const ds_engine_config_t *cfg, ds_engine_t **out_en
         eng->engram_row_bf16.resize(ds::DS_ENGRAM_ROW_WIDTH, 0u);
         eng->sim_embed_row_buf.resize(DS_DIM, 0u);
 
+        eng->lossy_nf2 = (cfg->expert_mode == DS_EXPERT_MODE_LOSSY_NF2);
+        if (!eng->lossy_nf2 && cfg->expert_mode == DS_EXPERT_MODE_LOSSLESS) {
+            if (const char *em_env = std::getenv("DS_EXPERT_MODE");
+                em_env != nullptr && (std::strcmp(em_env, "lossy") == 0 || std::strcmp(em_env, "nf2") == 0)) {
+                eng->lossy_nf2 = true;
+            }
+        }
+
         std::string err;
         ds::DsDramPlanConfig pcfg{};
         pcfg.include_dspark = eng->enable_dspark;
+        pcfg.lossy_bfp4_dense = eng->lossy_nf2;
         if (cfg->max_context > 32768u) {
             pcfg.far_kv_max_ctx = cfg->max_context;
         }
@@ -1930,14 +1939,6 @@ ds_status_t ds_engine_create(const ds_engine_config_t *cfg, ds_engine_t **out_en
             throw DsApiError(DS_ERR_DEVICE, "DsCpuExperts::init failed: " + err);
         }
 
-        eng->lossy_nf2 = (cfg->expert_mode == DS_EXPERT_MODE_LOSSY_NF2);
-        if (!eng->lossy_nf2 && cfg->expert_mode == DS_EXPERT_MODE_LOSSLESS) {
-            if (const char *em_env = std::getenv("DS_EXPERT_MODE");
-                em_env != nullptr && (std::strcmp(em_env, "lossy") == 0 || std::strcmp(em_env, "nf2") == 0)) {
-                eng->lossy_nf2 = true;
-            }
-        }
-
         uint32_t card_slots = 0u;
         uint32_t default_hot = 0u;
         uint32_t hot_slots = 0u;
@@ -2011,6 +2012,7 @@ ds_status_t ds_engine_create(const ds_engine_config_t *cfg, ds_engine_t **out_en
         wckey.fixed_count = hot_slots;
         wckey.dynamic_slots = dynamic_slots;
         wckey.hybrid_nf2 = eng->lossy_nf2;
+        wckey.lossy_bfp4_dense = eng->lossy_nf2;
 
         bool warm_loaded = false;
         if (!weight_cache_dir.empty()) {

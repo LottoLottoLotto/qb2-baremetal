@@ -16,6 +16,10 @@
 #include <cstring>
 #include <fcntl.h>
 #include <mutex>
+#ifdef __linux__
+#include <pthread.h>
+#include <sched.h>
+#endif
 #include <sys/mman.h>
 #include <thread>
 #include <unistd.h>
@@ -559,6 +563,7 @@ struct JobState {
     float *out_f32 = nullptr;
     uint32_t m_rows = 0u;
     uint32_t num_active = 0u;
+    uint32_t active_workers = 1u;  // Stage-32B: <=8 physical cores for small decode, all n_threads for prefill/heavy
     uint32_t num_ep = 0u;          // Stage-20A: experts [0 .. num_ep) run expert-parallel (zero P1->P2 barrier)
     uint32_t num_cp = 0u;          // experts [num_ep .. num_active) run chunk-parallel
     uint32_t total_p1_chunks = 0u; // num_cp * kP1ChunksPerExpert
@@ -920,9 +925,13 @@ struct DsCpuExperts::Impl {
     std::mutex call_mu;
     std::mutex mu;
     std::condition_variable cv;
+    std::mutex mu_smt;
+    std::condition_variable cv_smt;
     std::atomic<bool> stop{false};
     alignas(64) std::atomic<uint64_t> epoch{0u};
     alignas(64) std::atomic<uint32_t> sleeping_workers{0u};
+    alignas(64) std::atomic<uint64_t> smt_epoch{0u};
+    alignas(64) std::atomic<uint32_t> sleeping_smt_workers{0u};
     JobState job{};
     std::vector<std::thread> workers;
 
@@ -963,6 +972,9 @@ struct DsCpuExperts::Impl {
         worker_scratches.resize(n_threads);
         stop.store(false, std::memory_order_relaxed);
         epoch.store(0u, std::memory_order_relaxed);
+        sleeping_workers.store(0u, std::memory_order_relaxed);
+        smt_epoch.store(0u, std::memory_order_relaxed);
+        sleeping_smt_workers.store(0u, std::memory_order_relaxed);
         // Spawn (n_threads - 1) background workers; caller thread also participates (scratch index 0)!
         workers.reserve(n_threads > 1u ? (n_threads - 1u) : 0u);
         for (uint32_t t = 1u; t < n_threads; ++t) {
@@ -974,10 +986,13 @@ struct DsCpuExperts::Impl {
         if (workers.empty()) return;
         {
             std::lock_guard<std::mutex> lk(mu);
+            std::lock_guard<std::mutex> lk_smt(mu_smt);
             stop.store(true, std::memory_order_release);
             epoch.fetch_add(1u, std::memory_order_release);
+            smt_epoch.fetch_add(1u, std::memory_order_release);
         }
         cv.notify_all();
+        cv_smt.notify_all();
         for (auto &w : workers) {
             if (w.joinable()) w.join();
         }
@@ -985,23 +1000,57 @@ struct DsCpuExperts::Impl {
     }
 
     void worker_loop(uint32_t worker_id) {
+#ifdef __linux__
+        // Stage-32B: On 8C/16T Zen 5 (CPU 0..7 = physical cores, CPU 8..15 = SMT siblings),
+        // pin primary workers 1..7 to physical cores 1..7 (leaving CPU 0 free for caller) and
+        // on-demand SMT workers 8..11 to CPU 8..11.
+        if (auto_threads && std::thread::hardware_concurrency() >= 16u && worker_id < 16u) {
+            cpu_set_t cpuset;
+            CPU_ZERO(&cpuset);
+            CPU_SET(static_cast<int>(worker_id), &cpuset);
+            (void)::pthread_setaffinity_np(::pthread_self(), sizeof(cpuset), &cpuset);
+        }
+#endif
+        const bool is_smt = (worker_id >= 8u);
         uint64_t next_epoch = 1u;
         for (;;) {
-            // Brief spin (~9 ms on Zen 5) to stay hot across all 40 layers (even across 0-miss layers) with zero futex wakeups.
-            for (int spin = 0;
-                 spin < 700000 && !stop.load(std::memory_order_acquire) &&
-                 epoch.load(std::memory_order_acquire) < next_epoch;
-                 ++spin) {
-                _mm_pause();
-            }
-            if (!stop.load(std::memory_order_acquire) && epoch.load(std::memory_order_acquire) < next_epoch) {
-                std::unique_lock<std::mutex> lk(mu);
-                sleeping_workers.fetch_add(1u, std::memory_order_seq_cst);
-                cv.wait(lk, [&]() {
-                    return stop.load(std::memory_order_acquire) ||
-                           epoch.load(std::memory_order_acquire) >= next_epoch;
-                });
-                sleeping_workers.fetch_sub(1u, std::memory_order_relaxed);
+            if (!is_smt) {
+                // Brief spin (~9 ms on Zen 5) to stay hot across all 40 layers with zero futex wakeups.
+                for (int spin = 0;
+                     spin < 700000 && !stop.load(std::memory_order_acquire) &&
+                     epoch.load(std::memory_order_acquire) < next_epoch;
+                     ++spin) {
+                    _mm_pause();
+                }
+                if (!stop.load(std::memory_order_acquire) && epoch.load(std::memory_order_acquire) < next_epoch) {
+                    std::unique_lock<std::mutex> lk(mu);
+                    sleeping_workers.fetch_add(1u, std::memory_order_seq_cst);
+                    cv.wait(lk, [&]() {
+                        return stop.load(std::memory_order_acquire) ||
+                               epoch.load(std::memory_order_acquire) >= next_epoch;
+                    });
+                    sleeping_workers.fetch_sub(1u, std::memory_order_relaxed);
+                }
+            } else {
+                // Stage-32B: On-demand SMT workers stay in HLT (cv_smt.wait) during small decode bursts
+                // so Zen-5 physical cores 0..3 remain in full-width ST mode; once woken for prefill or
+                // heavy (>8 expert) batches, spin briefly (~2 ms) across consecutive layers then re-park.
+                const int max_spin = (next_epoch > 1u) ? 150000 : 0;
+                for (int spin = 0;
+                     spin < max_spin && !stop.load(std::memory_order_acquire) &&
+                     smt_epoch.load(std::memory_order_acquire) < next_epoch;
+                     ++spin) {
+                    _mm_pause();
+                }
+                if (!stop.load(std::memory_order_acquire) && smt_epoch.load(std::memory_order_acquire) < next_epoch) {
+                    std::unique_lock<std::mutex> lk(mu_smt);
+                    sleeping_smt_workers.fetch_add(1u, std::memory_order_seq_cst);
+                    cv_smt.wait(lk, [&]() {
+                        return stop.load(std::memory_order_acquire) ||
+                               smt_epoch.load(std::memory_order_acquire) >= next_epoch;
+                    });
+                    sleeping_smt_workers.fetch_sub(1u, std::memory_order_relaxed);
+                }
             }
             if (stop.load(std::memory_order_acquire)) return;
             execute_job_worker(job, worker_scratches[worker_id]);
@@ -1052,13 +1101,18 @@ struct DsCpuExperts::Impl {
             return;
         }
 
+        // Stage-32B: Use <=8 physical Zen-5 cores on small decode batches (zero SMT ROB split!)
+        // and wake on-demand SMT workers (8..n_threads-1) only for heavy decode (>8 misses) or prefill.
+        const uint32_t active_workers =
+            (m_rows <= kDecodeMaxRows && n_act <= 8u) ? std::min(n_threads, 8u) : n_threads;
+
         // Stage-20A: Choose hybrid expert-parallel / chunk-parallel split for decode (m_rows <= kDecodeMaxRows).
         // When n_act >= 4: run full waves expert-parallel (zero P1->P2 barrier, L1D-private h, L2-private y);
-        // if a small tail (1..3 experts) remains after full n_threads waves, finish that tail chunk-parallel
-        // across all cores so no single core stalls the wave!
+        // if a small tail (1..3 experts) remains after full active_workers waves, finish that tail chunk-parallel
+        // across all active cores so no single core stalls the wave!
         uint32_t num_ep = 0u;
         if (allow_expert_parallel && m_rows <= kDecodeMaxRows && n_act >= 4u) {
-            const uint32_t tail = (n_threads > 1u) ? (n_act % n_threads) : 0u;
+            const uint32_t tail = (active_workers > 1u) ? (n_act % active_workers) : 0u;
             if (tail == 0u || tail >= 4u) {
                 num_ep = n_act;
             } else {
@@ -1075,6 +1129,7 @@ struct DsCpuExperts::Impl {
             job.hidden_buf = hidden_storage.data();
         }
         job.num_active = n_act;
+        job.active_workers = active_workers;
         job.num_ep = num_ep;
         job.num_cp = num_cp;
         job.total_p1_chunks = num_cp * kP1ChunksPerExpert;
@@ -1086,7 +1141,7 @@ struct DsCpuExperts::Impl {
         job.done_workers.store(0u, std::memory_order_relaxed);
 
         if (!workers.empty()) {
-            // Wake spinning workers lock-free; only touch mutex/cv if any worker fell asleep.
+            // Wake primary physical-core workers lock-free; only touch mutex/cv if any worker fell asleep.
             epoch.fetch_add(1u, std::memory_order_seq_cst);
             if (sleeping_workers.load(std::memory_order_seq_cst) > 0u) {
                 {
@@ -1094,19 +1149,28 @@ struct DsCpuExperts::Impl {
                 }
                 cv.notify_all();
             }
+            if (active_workers > 8u) {
+                smt_epoch.fetch_add(1u, std::memory_order_seq_cst);
+                if (sleeping_smt_workers.load(std::memory_order_seq_cst) > 0u) {
+                    {
+                        std::lock_guard<std::mutex> lk(mu_smt);
+                    }
+                    cv_smt.notify_all();
+                }
+            }
         }
 
         // Caller thread also executes work (scratch index 0)!
         execute_job_worker(job, worker_scratches[0]);
 
-        // Stage-20B: Wait unconditionally for ALL n_threads participants to finish execute_job_worker
+        // Stage-20B: Wait unconditionally for ALL active_workers participants to finish execute_job_worker
         // BEFORE reading worker_scratches or returning (prevents cross-epoch JobState overwrite races!).
         if (num_cp > 0u) {
             while (job.done_p2.load(std::memory_order_acquire) < kP2Chunks) {
                 _mm_pause();
             }
         }
-        while (job.done_workers.load(std::memory_order_acquire) < n_threads) {
+        while (job.done_workers.load(std::memory_order_acquire) < active_workers) {
             _mm_pause();
         }
 
@@ -1116,7 +1180,7 @@ struct DsCpuExperts::Impl {
                 const uint8_t bit = static_cast<uint8_t>(1u << r);
                 float *dst_r = out_f32 + size_t(r) * kWidth;
                 bool row_init = (num_cp > 0u);
-                for (uint32_t w = 0u; w < n_threads; ++w) {
+                for (uint32_t w = 0u; w < active_workers; ++w) {
                     if ((worker_scratches[w].local_y_row_mask & bit) == 0u) continue;
                     const float *src_r = worker_scratches[w].local_y + size_t(r) * kWidth;
                     if (!row_init) {

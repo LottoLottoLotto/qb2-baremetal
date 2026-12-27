@@ -1766,11 +1766,12 @@ static inline uint32_t hc_kick_ncrisc_post_half(uint32_t s_base_addr, uint32_t s
     }
     sync_chip();
 
-    constexpr uint32_t kPartChStride = 40u * (6144u / 16u) * 272u;
+    const uint32_t dense_wfmt = (ld.flags & DS_LAYER_FLAG_BFP4_DENSE) ? 1u : 0u;
+    const uint32_t part_ch_stride = 40u * (6144u / 16u) * ((dense_wfmt == 1u) ? 144u : 272u);
     float my_gates[4]{};
 
     for (uint32_t s = 0u; s < 4u; ++s) {
-        dspark_mvmul_generic(ld.engram_wkv_addr + s * kPartChStride, DS_DIM, 6144u, m_rows, 0u, kDspXUntiledL1,
+        dspark_mvmul_generic(ld.engram_wkv_addr + s * part_ch_stride, DS_DIM, 6144u, m_rows, dense_wfmt, kDspXUntiledL1,
                              DS_L1_SCRATCH_ADDR, false, (s == 0u), true);
         if (rank == 0u) {
             // DS_L1_NORM_W_ADDR (0x058000) is disjoint from DS_L1_X_ACT_ADDR (0x040000..0x058000 for k=6144)!
@@ -1788,7 +1789,7 @@ static inline uint32_t hc_kick_ncrisc_post_half(uint32_t s_base_addr, uint32_t s
     }
 
     // Part 4 (value projection) -> parallel m_rows-core injection across 6 DRAM channels!
-    dspark_mvmul_generic(ld.engram_wkv_addr + 4u * kPartChStride, DS_DIM, 6144u, m_rows, 0u, kDspXUntiledL1,
+    dspark_mvmul_generic(ld.engram_wkv_addr + 4u * part_ch_stride, DS_DIM, 6144u, m_rows, dense_wfmt, kDspXUntiledL1,
                          DS_L1_SCRATCH_ADDR, false, false, true);
     if (rank == 0u) {
         noc0_mcast_all(DS_L1_SCRATCH_ADDR, DS_L1_SCRATCH_ADDR, m_rows * DS_DIM * 4u, false);
@@ -2402,12 +2403,14 @@ struct alignas(16) VfyFpuSplitRow {
     }
 
     // 5. wq_b ([8192, 1280]/chip) for all m_rows -> DS_L1_SCRATCH_ADDR (<= 192 KiB), strip-major 1-packet gather!
+    const uint32_t dense_wfmt = (ld.flags & DS_LAYER_FLAG_BFP4_DENSE) ? 1u : 0u;
+    const uint32_t dense_tile_b = (dense_wfmt == 1u) ? 144u : 272u;
     const uint32_t t_qb0 = wall_clock();
     if (rank == 0u) {
         g_attn_qa_cycles += uint64_t(t_qb0 - t_qa0);
     }
-    dspark_mvmul_generic(ld.attn_wq_b_addr, 8192u, 1280u, m_rows, 0u, kDspXUntiledL1, DS_L1_SCRATCH_ADDR, false, true,
-                         true);
+    dspark_mvmul_generic(ld.attn_wq_b_addr, 8192u, 1280u, m_rows, dense_wfmt, kDspXUntiledL1, DS_L1_SCRATCH_ADDR, false,
+                         true, true);
 
     const auto &meta = *(const VfyAttnMeta *)DS_L1_HC4_STREAMS_ADDR;
     const uint32_t t_start_0 =
@@ -3011,21 +3014,22 @@ struct alignas(16) VfyFpuSplitRow {
         sync_chip();
     }
 
+    const uint32_t wo_a_grp1_off = 8u * (256u * dense_tile_b);
     if (nc >= 120u) {
         if (rank < 60u) {
-            dspark_mvmul_core(ld.attn_wo_a_addr, 1024u, 4096u, m_rows, 0u, DS_L1_X_ACT_ADDR, DS_L1_SCRATCH_ADDR, rank,
-                              60u, false, true);
+            dspark_mvmul_core(ld.attn_wo_a_addr, 1024u, 4096u, m_rows, dense_wfmt, DS_L1_X_ACT_ADDR, DS_L1_SCRATCH_ADDR,
+                              rank, 60u, false, true);
         } else if (rank < 120u) {
-            dspark_mvmul_core(ld.attn_wo_a_addr + 8u * (4096u * 17u), 1024u, 4096u, m_rows, 0u,
+            dspark_mvmul_core(ld.attn_wo_a_addr + wo_a_grp1_off, 1024u, 4096u, m_rows, dense_wfmt,
                               DS_L1_X_ACT_ADDR + grp1_x_off, DS_L1_SCRATCH_ADDR + 0x8000u, rank - 60u, 60u, false,
                               true);
         }
         sync_chip();
     } else {
-        dspark_mvmul_core(ld.attn_wo_a_addr, 1024u, 4096u, m_rows, 0u, DS_L1_X_ACT_ADDR, DS_L1_SCRATCH_ADDR, rank, nc,
-                          false, true);
+        dspark_mvmul_core(ld.attn_wo_a_addr, 1024u, 4096u, m_rows, dense_wfmt, DS_L1_X_ACT_ADDR, DS_L1_SCRATCH_ADDR,
+                          rank, nc, false, true);
         sync_chip();
-        dspark_mvmul_core(ld.attn_wo_a_addr + 8u * (4096u * 17u), 1024u, 4096u, m_rows, 0u,
+        dspark_mvmul_core(ld.attn_wo_a_addr + wo_a_grp1_off, 1024u, 4096u, m_rows, dense_wfmt,
                           DS_L1_X_ACT_ADDR + grp1_x_off, DS_L1_SCRATCH_ADDR + 0x8000u, rank, nc, false, true);
         sync_chip();
     }
@@ -3046,7 +3050,8 @@ struct alignas(16) VfyFpuSplitRow {
     sync_chip();
 
     // 8. wo_b ([5120, 2048] RowParallel, m_rows, strip-major 1-packet gather!) + single 4-chip ERISC1 All-Reduce
-    dspark_mvmul_generic(ld.attn_wo_b_addr, DS_DIM, 2048u, m_rows, 0u, kWoAOutL1, DS_L1_SCRATCH_ADDR, true, true, true);
+    dspark_mvmul_generic(ld.attn_wo_b_addr, DS_DIM, 2048u, m_rows, dense_wfmt, kWoAOutL1, DS_L1_SCRATCH_ADDR, true, true,
+                         true);
     if (rank == 0u) {
         const uint32_t dt_wo = wall_clock() - t_wo0;
         const uint32_t de_wo = g_eth_cycles - e_wo0;
@@ -3484,19 +3489,20 @@ struct alignas(16) VfyFpuSplitRow {
         // 6. Shared Expert (fused w1/w3 72 cores, strip-major gather, parallel SwiGLU, w2! Overlapped with host DMA!)
         {
             const uint32_t ts = wall_clock();
+            const uint32_t dense_wfmt = (ld.flags & DS_LAYER_FLAG_BFP4_DENSE) ? 1u : 0u;
             if (nc >= 72u) {
                 if (rank < 36u) {
-                    dspark_mvmul_core(ld.shared_w1_addr, DS_MOE_HIDDEN_CHIP, DS_DIM, m_rows, 0u, DS_L1_X_ACT_ADDR,
-                                      DS_L1_SCRATCH_ADDR, rank, 36u, false, true);
+                    dspark_mvmul_core(ld.shared_w1_addr, DS_MOE_HIDDEN_CHIP, DS_DIM, m_rows, dense_wfmt,
+                                      DS_L1_X_ACT_ADDR, DS_L1_SCRATCH_ADDR, rank, 36u, false, true);
                 } else if (rank < 72u) {
-                    dspark_mvmul_core(ld.shared_w3_addr, DS_MOE_HIDDEN_CHIP, DS_DIM, m_rows, 0u, DS_L1_X_ACT_ADDR,
-                                      DS_L1_SCRATCH_ADDR + 0x4000u, rank - 36u, 36u, false, true);
+                    dspark_mvmul_core(ld.shared_w3_addr, DS_MOE_HIDDEN_CHIP, DS_DIM, m_rows, dense_wfmt,
+                                      DS_L1_X_ACT_ADDR, DS_L1_SCRATCH_ADDR + 0x4000u, rank - 36u, 36u, false, true);
                 }
                 sync_chip();
             } else {
-                dspark_mvmul_generic(ld.shared_w1_addr, DS_MOE_HIDDEN_CHIP, DS_DIM, m_rows, 0u, kDspXUntiledL1,
+                dspark_mvmul_generic(ld.shared_w1_addr, DS_MOE_HIDDEN_CHIP, DS_DIM, m_rows, dense_wfmt, kDspXUntiledL1,
                                      DS_L1_SCRATCH_ADDR, false, false, true);
-                dspark_mvmul_generic(ld.shared_w3_addr, DS_MOE_HIDDEN_CHIP, DS_DIM, m_rows, 0u, kDspXUntiledL1,
+                dspark_mvmul_generic(ld.shared_w3_addr, DS_MOE_HIDDEN_CHIP, DS_DIM, m_rows, dense_wfmt, kDspXUntiledL1,
                                      DS_L1_SCRATCH_ADDR + 0x4000u, false, false, true);
             }
             if (rank == 0u) {
@@ -3516,7 +3522,7 @@ struct alignas(16) VfyFpuSplitRow {
             }
             sync_chip();
 
-            dspark_mvmul_generic(ld.shared_w2_addr, DS_DIM, DS_MOE_HIDDEN_CHIP, m_rows, 0u, kDspXUntiledL1,
+            dspark_mvmul_generic(ld.shared_w2_addr, DS_DIM, DS_MOE_HIDDEN_CHIP, m_rows, dense_wfmt, kDspXUntiledL1,
                                  DS_L1_SCRATCH_ADDR, false, true, true);
             ffn_chunk_acc_init_from_scratch(m_rows, scr + kDspScrFfnAcc, true);
             if (rank == 0u) shared_cyc += uint64_t(wall_clock() - ts);

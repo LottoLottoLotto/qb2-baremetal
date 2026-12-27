@@ -425,6 +425,7 @@ ds_nf2_expand_pages_worker(uint32_t risc_idx, uint32_t num_pages, uint32_t layou
 #define DS_LAYER_FLAG_FAR_RATIO2    (1u << 2) // 2:1 token pooling (layers 2, 8, 14)
 #define DS_LAYER_FLAG_HAS_ENGRAM    (1u << 3) // Engram residual injection (layers 1, 14)
 #define DS_LAYER_FLAG_DSPARK        (1u << 4) // DSpark drafter layer (mtp.0..2)
+#define DS_LAYER_FLAG_BFP4_DENSE    (1u << 5) // Stage-32: shared_w1/w3/w2, attn_wq_b/wo_a/wo_b & engram_wkv in BFP4_b (wfmt=1)
 
 // Step / Prefill flags in DsStepMailbox::flags
 #define DS_PF_FLAG_FAST_TOPK4       (1u << 4) // Cold prefill fast mode: select top-4 routed experts (renormalized)

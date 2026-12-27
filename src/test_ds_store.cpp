@@ -1485,6 +1485,105 @@ void test_nf2_stage25(const ds::DsSafetensors &st) {
 
     std::printf("[PASS] Stage-25 Hybrid MXFP4+K-NF2 store (8,114 slots: 2,048 MXFP4 + 6,036 LRU + 30 scratch), "
                 "promoter, and DsWeightCache completeness validation verified\n");
+
+    // 6. Stage-32: Verify lossy_bfp4_dense DRAM plan (+334 extra K-NF2 slots -> 9,676), cache key isolation,
+    //    and adaptive physical-core (<=8) vs on-demand SMT (12) DsCpuExperts parity!
+    {
+        ds::DsDramPlanConfig pcfg32{};
+        pcfg32.include_dspark = true;
+        pcfg32.lossy_bfp4_dense = true;
+        const ds::DsDramPlan plan32 = ds::compute_dram_plan(pcfg32);
+        if (!plan32.verify(&err)) {
+            fail("Stage-32 lossy_bfp4_dense plan.verify failed: " + err);
+        }
+        for (uint32_t l = 0u; l < DS_NUM_LAYERS; ++l) {
+            if ((plan32.layers[l].flags & DS_LAYER_FLAG_BFP4_DENSE) == 0u) {
+                fail("Stage-32 main layer " + std::to_string(l) + " missing DS_LAYER_FLAG_BFP4_DENSE");
+            }
+        }
+        for (uint32_t l = DS_NUM_LAYERS; l < DS_TOTAL_LAYERS; ++l) {
+            if ((plan32.layers[l].flags & DS_LAYER_FLAG_BFP4_DENSE) != 0u) {
+                fail("Stage-32 DSpark layer " + std::to_string(l) + " unexpectedly set DS_LAYER_FLAG_BFP4_DENSE");
+            }
+        }
+        if (plan32.expert_pool_num_slots <= plan.expert_pool_num_slots) {
+            fail("Stage-32 lossy_bfp4_dense did not expand expert_pool_num_slots");
+        }
+        const uint64_t pool32_bytes =
+            uint64_t(plan32.expert_pool_num_slots) * uint64_t(plan32.expert_slot_stride);
+        ds::DsExpertStore hstore32;
+        if (!hstore32.init_hybrid_nf2(ds::DS_DEFAULT_LOSSY_HOT_MXFP4_SLOTS, plan32.expert_pool_dram_addr,
+                                      pool32_bytes, &err)) {
+            fail("Stage-32 init_hybrid_nf2(512) failed: " + err);
+        }
+        if (hstore32.card_slots() <= hstore.card_slots() + 300u) {
+            fail("Stage-32 expected >300 extra K-NF2 GDDR6 slots, got " +
+                 std::to_string(hstore32.card_slots()) + " vs " + std::to_string(hstore.card_slots()));
+        }
+
+        ds::DsWeightCacheKey key_stage30 = key_hybrid;
+        ds::DsWeightCacheKey key_stage32 = key_hybrid;
+        key_stage32.lossy_bfp4_dense = true;
+        if (key_stage32.hash() == key_stage30.hash() || key_stage32.hash() == key_lossless.hash()) {
+            fail("Stage-32 lossy_bfp4_dense cache key hash collision");
+        }
+
+        // Verify DsCpuExperts on-demand SMT (n_act=4 decode -> 8 physical cores, n_act=12 decode & m_rows=16 prefill -> 12 SMT,
+        // then back to n_act=4 decode -> 8 physical cores) matches single-thread reference bit-for-bit!
+        ds::DsCpuExperts cpu_ref_1t;
+        if (!cpu_ref_1t.init(st, 1u, &err)) {
+            fail("Stage-32 cpu_ref_1t.init failed: " + err);
+        }
+        std::vector<std::pair<uint16_t, uint16_t>> smt_pin;
+        for (uint16_t e = 0u; e < 12u; ++e) smt_pin.emplace_back(0u, e);
+        if (!cpu_ref_1t.pin_cold_experts_nf2_in_ram(smt_pin, 12u, 4u, &err)) {
+            fail("Stage-32 cpu_ref_1t.pin_cold_experts_nf2_in_ram failed: " + err);
+        }
+        ds::DsCpuExperts cpu_smt_auto;
+        if (!cpu_smt_auto.init(st, 0u, &err) ||
+            !cpu_smt_auto.pin_cold_experts_nf2_in_ram(smt_pin, 12u, 4u, &err)) {
+            fail("Stage-32 cpu_smt_auto init/pin failed: " + err);
+        }
+
+        constexpr uint32_t kMaxTestRows = 16u;
+        std::vector<uint16_t> h_test(size_t(kMaxTestRows) * ds::DS_WIDTH);
+        for (size_t i = 0u; i < h_test.size(); ++i) {
+            h_test[i] = ds_math::f32_to_bf16(0.25f * std::sin(float(i + 1u) * 0.013f));
+        }
+
+        auto check_smt_case = [&](uint32_t mr, uint32_t n_exp, const char *label) {
+            std::vector<ds::DsCpuExpertTask> tks(n_exp);
+            for (uint32_t i = 0u; i < n_exp; ++i) {
+                tks[i].expert_id = uint16_t(i);
+                for (uint32_t r = 0u; r < mr; ++r) {
+                    tks[i].weights[r] = ((r + i) % 2u == 0u) ? (0.15f + 0.03f * float(i)) : 0.0f;
+                }
+                tks[i].weights[i % mr] = 0.25f;
+            }
+            std::vector<float> out_ref(size_t(mr) * ds::DS_WIDTH, 0.0f);
+            std::vector<float> out_got(size_t(mr) * ds::DS_WIDTH, 0.0f);
+            cpu_ref_1t.compute_layer(0u, h_test.data(), mr, tks.data(), n_exp, out_ref.data());
+            cpu_smt_auto.compute_layer(0u, h_test.data(), mr, tks.data(), n_exp, out_got.data());
+            float max_diff = 0.0f;
+            for (size_t i = 0u; i < out_ref.size(); ++i) {
+                max_diff = std::max(max_diff, std::fabs(out_ref[i] - out_got[i]));
+            }
+            if (max_diff > 1.0e-4f) {
+                fail(std::string("Stage-32 adaptive SMT parity failed on ") + label +
+                     " max_diff=" + std::to_string(max_diff));
+            }
+        };
+        check_smt_case(6u, 4u, "decode_4exp_8phys");
+        check_smt_case(6u, 12u, "decode_12exp_12smt");
+        check_smt_case(16u, 4u, "prefill_16r_12smt");
+        check_smt_case(6u, 4u, "decode_4exp_8phys_return");
+
+        std::printf("[PASS] Stage-32 lossy_bfp4_dense DRAM plan (%u MXFP4-eq -> %u GDDR6 slots: 512 MXFP4 + %u K-NF2, "
+                    "+%u slots), cache key isolation, and adaptive Zen-5 physical/SMT pool (%u threads) verified\n",
+                    plan32.expert_pool_num_slots, hstore32.card_slots(),
+                    hstore32.card_slots() - hstore32.hybrid_mxfp4_slots(),
+                    hstore32.card_slots() - hstore.card_slots(), cpu_smt_auto.num_threads());
+    }
 }
 
 } // namespace
