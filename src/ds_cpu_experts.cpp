@@ -29,6 +29,7 @@ constexpr uint32_t kWidthSc = kWidth / 32u;        // 160 scales/row
 constexpr uint32_t kInnerNib = kInner / 2u;        // 1152 bytes/row
 constexpr uint32_t kInnerSc = kInner / 32u;        // 72 scales/row
 constexpr uint32_t kMaxRows = DS_CPU_MAX_ROWS;     // 2048
+constexpr uint32_t kDecodeMaxRows = 6u;            // Stage-20A: expert-parallel decode fast path (m_rows <= 6)
 constexpr uint32_t kMaxTasks = DS_NUM_ROUTED_EXPERTS; // 384
 constexpr uint32_t kP1Chunk = 64u;                 // 2304 / 64 = 36 chunks/expert
 constexpr uint32_t kP1ChunksPerExpert = kInner / kP1Chunk;
@@ -85,6 +86,9 @@ struct alignas(64) WorkerScratch {
     alignas(64) uint16_t w1_dec[kWidth]{};        // Stage-12B: L1D-resident decoded BF16 w1 row (10 KiB)
     alignas(64) uint16_t w3_dec[kWidth]{};        // Stage-12B: L1D-resident decoded BF16 w3 row (10 KiB)
     alignas(64) uint16_t w2_dec[4][kInner]{};     // Stage-12B: L1D-resident decoded BF16 w2[o..o+3] (18 KiB)
+    alignas(64) uint16_t local_h[kDecodeMaxRows * kInner]{}; // Stage-20A: L1D-private expert hidden (<= 27 KiB)
+    alignas(64) float local_y[kDecodeMaxRows * kWidth]{};    // Stage-20A: L2-private expert output sum (<= 120 KiB)
+    uint8_t local_y_row_mask = 0u;                           // Bitmask of rows [0..m_rows-1] written into local_y
 };
 
 inline __m512i load_mxfp4_32(const uint8_t *nib16, uint8_t scale) noexcept {
@@ -213,11 +217,11 @@ inline void dot_p1_2rows_n(const uint8_t *w1_n0, const uint8_t *w1_s0, const uin
     }
 
     for (uint32_t k = 0u; k < KBlocks; ++k) {
-        if ((k & 3u) == 0u && k + 8u < KBlocks) {
-            _mm_prefetch(reinterpret_cast<const char *>(w1_n0 + (k + 8u) * 16u), _MM_HINT_NTA);
-            _mm_prefetch(reinterpret_cast<const char *>(w1_n1 + (k + 8u) * 16u), _MM_HINT_NTA);
-            _mm_prefetch(reinterpret_cast<const char *>(w3_n0 + (k + 8u) * 16u), _MM_HINT_NTA);
-            _mm_prefetch(reinterpret_cast<const char *>(w3_n1 + (k + 8u) * 16u), _MM_HINT_NTA);
+        if ((k & 3u) == 0u && k + 16u < KBlocks) {
+            _mm_prefetch(reinterpret_cast<const char *>(w1_n0 + (k + 16u) * 16u), _MM_HINT_NTA);
+            _mm_prefetch(reinterpret_cast<const char *>(w1_n1 + (k + 16u) * 16u), _MM_HINT_NTA);
+            _mm_prefetch(reinterpret_cast<const char *>(w3_n0 + (k + 16u) * 16u), _MM_HINT_NTA);
+            _mm_prefetch(reinterpret_cast<const char *>(w3_n1 + (k + 16u) * 16u), _MM_HINT_NTA);
         }
         const __m512i wg0 = load_mxfp4_32(w1_n0 + k * 16u, w1_s0[k]);
         const __m512i wg1 = load_mxfp4_32(w1_n1 + k * 16u, w1_s1[k]);
@@ -251,9 +255,9 @@ inline void dot_p1_1row_n(const uint8_t *w1_n, const uint8_t *w1_s, const uint8_
     }
 
     for (uint32_t k = 0u; k < KBlocks; ++k) {
-        if ((k & 3u) == 0u && k + 8u < KBlocks) {
-            _mm_prefetch(reinterpret_cast<const char *>(w1_n + (k + 8u) * 16u), _MM_HINT_NTA);
-            _mm_prefetch(reinterpret_cast<const char *>(w3_n + (k + 8u) * 16u), _MM_HINT_NTA);
+        if ((k & 3u) == 0u && k + 16u < KBlocks) {
+            _mm_prefetch(reinterpret_cast<const char *>(w1_n + (k + 16u) * 16u), _MM_HINT_NTA);
+            _mm_prefetch(reinterpret_cast<const char *>(w3_n + (k + 16u) * 16u), _MM_HINT_NTA);
         }
         const __m512i wg = load_mxfp4_32(w1_n + k * 16u, w1_s[k]);
         const __m512i wu = load_mxfp4_32(w3_n + k * 16u, w3_s[k]);
@@ -321,11 +325,11 @@ inline void dot_row4_n(const uint8_t *nib0, const uint8_t *sc0, uint32_t nib_str
     }
 
     for (uint32_t k = 0u; k < KBlocks; ++k) {
-        if ((k & 3u) == 0u && k + 8u < KBlocks) {
-            _mm_prefetch(reinterpret_cast<const char *>(n0 + (k + 8u) * 16u), _MM_HINT_NTA);
-            _mm_prefetch(reinterpret_cast<const char *>(n1 + (k + 8u) * 16u), _MM_HINT_NTA);
-            _mm_prefetch(reinterpret_cast<const char *>(n2 + (k + 8u) * 16u), _MM_HINT_NTA);
-            _mm_prefetch(reinterpret_cast<const char *>(n3 + (k + 8u) * 16u), _MM_HINT_NTA);
+        if ((k & 3u) == 0u && k + 16u < KBlocks) {
+            _mm_prefetch(reinterpret_cast<const char *>(n0 + (k + 16u) * 16u), _MM_HINT_NTA);
+            _mm_prefetch(reinterpret_cast<const char *>(n1 + (k + 16u) * 16u), _MM_HINT_NTA);
+            _mm_prefetch(reinterpret_cast<const char *>(n2 + (k + 16u) * 16u), _MM_HINT_NTA);
+            _mm_prefetch(reinterpret_cast<const char *>(n3 + (k + 16u) * 16u), _MM_HINT_NTA);
         }
         const __m512i w0 = load_mxfp4_32(n0 + k * 16u, s0[k]);
         const __m512i w1 = load_mxfp4_32(n1 + k * 16u, s1[k]);
@@ -364,9 +368,9 @@ inline void dot_row2_n(const uint8_t *nib0, const uint8_t *sc0, uint32_t nib_str
     }
 
     for (uint32_t k = 0u; k < KBlocks; ++k) {
-        if ((k & 3u) == 0u && k + 8u < KBlocks) {
-            _mm_prefetch(reinterpret_cast<const char *>(n0 + (k + 8u) * 16u), _MM_HINT_NTA);
-            _mm_prefetch(reinterpret_cast<const char *>(n1 + (k + 8u) * 16u), _MM_HINT_NTA);
+        if ((k & 3u) == 0u && k + 16u < KBlocks) {
+            _mm_prefetch(reinterpret_cast<const char *>(n0 + (k + 16u) * 16u), _MM_HINT_NTA);
+            _mm_prefetch(reinterpret_cast<const char *>(n1 + (k + 16u) * 16u), _MM_HINT_NTA);
         }
         const __m512i w0 = load_mxfp4_32(n0 + k * 16u, s0[k]);
         const __m512i w1 = load_mxfp4_32(n1 + k * 16u, s1[k]);
@@ -420,19 +424,103 @@ struct JobState {
     float *out_f32 = nullptr;
     uint32_t m_rows = 0u;
     uint32_t num_active = 0u;
-    uint32_t total_p1_chunks = 0u;
+    uint32_t num_ep = 0u;          // Stage-20A: experts [0 .. num_ep) run expert-parallel (zero P1->P2 barrier)
+    uint32_t num_cp = 0u;          // experts [num_ep .. num_active) run chunk-parallel
+    uint32_t total_p1_chunks = 0u; // num_cp * kP1ChunksPerExpert
     ActiveTask tasks[kMaxTasks]{};
     uint16_t *hidden_buf = nullptr; // [total_pairs * kInner]
 
+    alignas(64) std::atomic<uint32_t> next_ep{0u};
+    alignas(64) std::atomic<uint32_t> done_ep_workers{0u};
     alignas(64) std::atomic<uint32_t> next_p1{0u};
     alignas(64) std::atomic<uint32_t> done_p1{0u};
     alignas(64) std::atomic<uint32_t> next_p2{0u};
     alignas(64) std::atomic<uint32_t> done_p2{0u};
 };
 
+// Stage-20A: Zero-barrier single-expert decode kernel (m_rows <= kDecodeMaxRows).
+// Streams w1 + w3 sequentially -> L1D-private local_h (<= 27 KiB) -> streams w2 sequentially -> L2-private local_y (<= 120 KiB).
+void run_expert_decode(const JobState &job, uint32_t t_idx, WorkerScratch &sc) noexcept {
+    const ActiveTask &task = job.tasks[t_idx];
+    const uint32_t nr = task.active_rows;
+
+    const uint16_t **xs = sc.ptrs;
+    for (uint32_t n = 0u; n < nr; ++n) {
+        xs[n] = job.h_norm_bf16 + size_t(task.row_idx[n]) * kWidth;
+    }
+
+    float *g0 = sc.tmp4[0];
+    float *g1 = sc.tmp4[1];
+    float *u0 = sc.tmp4[2];
+    float *u1 = sc.tmp4[3];
+
+    alignas(64) float h16[kDecodeMaxRows][16];
+    for (uint32_t o0 = 0u; o0 < kInner; o0 += 16u) {
+        for (uint32_t j = 0u; j < 16u; j += 2u) {
+            const uint32_t o = o0 + j;
+            dot_p1_2rows_dispatch<kWidthSc>(
+                task.ptrs.w1_nib + size_t(o) * kWidthNib, task.ptrs.w1_sc + size_t(o) * kWidthSc,
+                task.ptrs.w1_nib + size_t(o + 1u) * kWidthNib, task.ptrs.w1_sc + size_t(o + 1u) * kWidthSc,
+                task.ptrs.w3_nib + size_t(o) * kWidthNib, task.ptrs.w3_sc + size_t(o) * kWidthSc,
+                task.ptrs.w3_nib + size_t(o + 1u) * kWidthNib, task.ptrs.w3_sc + size_t(o + 1u) * kWidthSc,
+                xs, nr, g0, g1, u0, u1);
+            for (uint32_t n = 0u; n < nr; ++n) {
+                const float gv0 = std::min(g0[n], DS_SWIGLU_LIMIT);
+                const float uv0 = std::clamp(u0[n], -DS_SWIGLU_LIMIT, DS_SWIGLU_LIMIT);
+                h16[n][j] = f32_silu(gv0) * uv0 * task.row_w[n];
+                const float gv1 = std::min(g1[n], DS_SWIGLU_LIMIT);
+                const float uv1 = std::clamp(u1[n], -DS_SWIGLU_LIMIT, DS_SWIGLU_LIMIT);
+                h16[n][j + 1u] = f32_silu(gv1) * uv1 * task.row_w[n];
+            }
+        }
+        for (uint32_t n = 0u; n < nr; ++n) {
+            const __m512 v = _mm512_load_ps(h16[n]);
+            const __m256bh bh = _mm512_cvtneps_pbh(v);
+            _mm256_storeu_si256(reinterpret_cast<__m256i *>(sc.local_h + size_t(n) * kInner + o0),
+                                reinterpret_cast<__m256i>(bh));
+        }
+    }
+
+    const uint16_t **hs = sc.ptrs;
+    bool row_first[kDecodeMaxRows]{};
+    uint8_t new_mask = sc.local_y_row_mask;
+    for (uint32_t n = 0u; n < nr; ++n) {
+        hs[n] = sc.local_h + size_t(n) * kInner;
+        const uint8_t bit = static_cast<uint8_t>(1u << task.row_idx[n]);
+        row_first[n] = (sc.local_y_row_mask & bit) == 0u;
+        new_mask |= bit;
+    }
+    sc.local_y_row_mask = new_mask;
+
+    float *y0 = sc.tmp4[0];
+    float *y1 = sc.tmp4[1];
+    float *y2 = sc.tmp4[2];
+    float *y3 = sc.tmp4[3];
+    for (uint32_t o = 0u; o < kWidth; o += 4u) {
+        dot_row4_dispatch<kInnerSc>(task.ptrs.w2_nib + size_t(o) * kInnerNib,
+                                    task.ptrs.w2_sc + size_t(o) * kInnerSc, kInnerNib, kInnerSc, hs, nr,
+                                    y0, y1, y2, y3);
+        for (uint32_t n = 0u; n < nr; ++n) {
+            float *dst_r = sc.local_y + size_t(task.row_idx[n]) * kWidth;
+            if (row_first[n]) {
+                dst_r[o] = y0[n];
+                dst_r[o + 1u] = y1[n];
+                dst_r[o + 2u] = y2[n];
+                dst_r[o + 3u] = y3[n];
+            } else {
+                dst_r[o] += y0[n];
+                dst_r[o + 1u] += y1[n];
+                dst_r[o + 2u] += y2[n];
+                dst_r[o + 3u] += y3[n];
+            }
+        }
+    }
+}
+
 void run_p1_chunk(const JobState &job, uint32_t chunk_global, WorkerScratch &sc) noexcept {
-    const uint32_t t_idx = chunk_global / kP1ChunksPerExpert;
-    const uint32_t o0 = (chunk_global - t_idx * kP1ChunksPerExpert) * kP1Chunk;
+    const uint32_t local_t = chunk_global / kP1ChunksPerExpert;
+    const uint32_t t_idx = job.num_ep + local_t;
+    const uint32_t o0 = (chunk_global - local_t * kP1ChunksPerExpert) * kP1Chunk;
     const ActiveTask &task = job.tasks[t_idx];
     const uint32_t nr = task.active_rows;
 
@@ -506,7 +594,7 @@ void run_p2_chunk(const JobState &job, uint32_t chunk_idx, WorkerScratch &sc) no
     float *y1 = sc.tmp4[1];
     float *y2 = sc.tmp4[2];
     float *y3 = sc.tmp4[3];
-    for (uint32_t t = 0u; t < job.num_active; ++t) {
+    for (uint32_t t = job.num_ep; t < job.num_active; ++t) {
         const ActiveTask &task = job.tasks[t];
         const uint32_t nr = task.active_rows;
         for (uint32_t n = 0u; n < nr; ++n) {
@@ -547,23 +635,36 @@ void run_p2_chunk(const JobState &job, uint32_t chunk_idx, WorkerScratch &sc) no
 }
 
 void execute_job_worker(JobState &job, WorkerScratch &sc) noexcept {
-    // Phase 1: w1 + w3 + SwiGLU across all active cold experts
-    for (;;) {
-        const uint32_t c = job.next_p1.fetch_add(1u, std::memory_order_relaxed);
-        if (c >= job.total_p1_chunks) break;
-        run_p1_chunk(job, c, sc);
-        job.done_p1.fetch_add(1u, std::memory_order_release);
-    }
-    while (job.done_p1.load(std::memory_order_acquire) < job.total_p1_chunks) {
-        _mm_pause();
+    // Stage-20A: Expert-parallel decode phase (zero P1->P2 barrier, L1D-private h, L2-private y)
+    sc.local_y_row_mask = 0u;
+    if (job.num_ep > 0u) {
+        for (;;) {
+            const uint32_t e = job.next_ep.fetch_add(1u, std::memory_order_relaxed);
+            if (e >= job.num_ep) break;
+            run_expert_decode(job, e, sc);
+        }
+        job.done_ep_workers.fetch_add(1u, std::memory_order_release);
     }
 
-    // Phase 2: w2 + direct row-major accumulation across output chunks [0..39]
-    for (;;) {
-        const uint32_t c = job.next_p2.fetch_add(1u, std::memory_order_relaxed);
-        if (c >= kP2Chunks) break;
-        run_p2_chunk(job, c, sc);
-        job.done_p2.fetch_add(1u, std::memory_order_release);
+    if (job.num_cp > 0u) {
+        // Phase 1: w1 + w3 + SwiGLU across chunk-parallel cold experts [num_ep .. num_active)
+        for (;;) {
+            const uint32_t c = job.next_p1.fetch_add(1u, std::memory_order_relaxed);
+            if (c >= job.total_p1_chunks) break;
+            run_p1_chunk(job, c, sc);
+            job.done_p1.fetch_add(1u, std::memory_order_release);
+        }
+        while (job.done_p1.load(std::memory_order_acquire) < job.total_p1_chunks) {
+            _mm_pause();
+        }
+
+        // Phase 2: w2 + direct row-major accumulation across output chunks [0..63]
+        for (;;) {
+            const uint32_t c = job.next_p2.fetch_add(1u, std::memory_order_relaxed);
+            if (c >= kP2Chunks) break;
+            run_p2_chunk(job, c, sc);
+            job.done_p2.fetch_add(1u, std::memory_order_release);
+        }
     }
 }
 
@@ -635,8 +736,8 @@ struct DsCpuExperts::Impl {
     void worker_loop(uint32_t worker_id) {
         uint64_t seen = 0u;
         for (;;) {
-            // Brief spin (~4.5 ms on Zen 5) to stay hot across all 40 layers of a step with zero futex wakeups.
-            for (int spin = 0; spin < 350000 && epoch.load(std::memory_order_acquire) == seen; ++spin) {
+            // Brief spin (~9 ms on Zen 5) to stay hot across all 40 layers (even across 0-miss layers) with zero futex wakeups.
+            for (int spin = 0; spin < 700000 && epoch.load(std::memory_order_acquire) == seen; ++spin) {
                 _mm_pause();
             }
             if (epoch.load(std::memory_order_acquire) == seen) {
@@ -651,6 +752,134 @@ struct DsCpuExperts::Impl {
             seen = epoch.load(std::memory_order_acquire);
             if (stop) return;
             execute_job_worker(job, worker_scratches[worker_id]);
+        }
+    }
+
+    void compute_layer_impl(uint32_t layer, const uint16_t *h_norm_bf16, uint32_t m_rows,
+                            const DsCpuExpertTask *tasks, uint32_t num_tasks, float *out_f32,
+                            bool allow_expert_parallel) {
+        if (!ready || layer >= DS_NUM_LAYERS || m_rows == 0u || m_rows > kMaxRows) {
+            return;
+        }
+        if (num_tasks == 0u) {
+            std::memset(out_f32, 0, size_t(m_rows) * kWidth * sizeof(float));
+            return;
+        }
+
+        std::lock_guard<std::mutex> call_lk(call_mu);
+        job.h_norm_bf16 = h_norm_bf16;
+        job.out_f32 = out_f32;
+        job.m_rows = m_rows;
+        job.hidden_buf = hidden_storage.data();
+
+        uint32_t n_act = 0u;
+        uint32_t pair_cursor = 0u;
+        for (uint32_t i = 0u; i < num_tasks && n_act < kMaxTasks; ++i) {
+            const uint16_t eid = tasks[i].expert_id;
+            if (eid >= DS_NUM_ROUTED_EXPERTS) continue;
+            ActiveTask &at = job.tasks[n_act];
+            at.active_rows = 0u;
+            for (uint32_t r = 0u; r < m_rows; ++r) {
+                if (tasks[i].weights[r] != 0.0f) {
+                    at.row_idx[at.active_rows] = static_cast<uint16_t>(r);
+                    at.row_w[at.active_rows] = tasks[i].weights[r];
+                    ++at.active_rows;
+                }
+            }
+            if (at.active_rows == 0u) continue;
+            at.ptrs = experts[layer][eid];
+            at.hidden_base = pair_cursor;
+            pair_cursor += at.active_rows;
+            ++n_act;
+        }
+
+        if (n_act == 0u) {
+            std::memset(out_f32, 0, size_t(m_rows) * kWidth * sizeof(float));
+            return;
+        }
+
+        // Stage-20A: Choose hybrid expert-parallel / chunk-parallel split for decode (m_rows <= kDecodeMaxRows).
+        // When n_act >= 4: run full waves expert-parallel (zero P1->P2 barrier, L1D-private h, L2-private y);
+        // if a small tail (1..3 experts) remains after full n_threads waves, finish that tail chunk-parallel
+        // across all cores so no single core stalls the wave!
+        uint32_t num_ep = 0u;
+        if (allow_expert_parallel && m_rows <= kDecodeMaxRows && n_act >= 4u) {
+            const uint32_t tail = (n_threads > 1u) ? (n_act % n_threads) : 0u;
+            if (tail == 0u || tail >= 4u) {
+                num_ep = n_act;
+            } else {
+                num_ep = n_act - tail;
+            }
+        }
+        const uint32_t num_cp = n_act - num_ep;
+
+        if (num_cp > 0u) {
+            const size_t need_hidden = size_t(pair_cursor) * kInner;
+            if (need_hidden > hidden_storage.size()) {
+                hidden_storage.resize(need_hidden);
+            }
+            job.hidden_buf = hidden_storage.data();
+        }
+        job.num_active = n_act;
+        job.num_ep = num_ep;
+        job.num_cp = num_cp;
+        job.total_p1_chunks = num_cp * kP1ChunksPerExpert;
+        job.next_ep.store(0u, std::memory_order_relaxed);
+        job.done_ep_workers.store(0u, std::memory_order_relaxed);
+        job.next_p1.store(0u, std::memory_order_relaxed);
+        job.done_p1.store(0u, std::memory_order_relaxed);
+        job.next_p2.store(0u, std::memory_order_relaxed);
+        job.done_p2.store(0u, std::memory_order_relaxed);
+
+        if (!workers.empty()) {
+            // Wake spinning workers lock-free; only touch mutex/cv if any worker fell asleep.
+            epoch.fetch_add(1u, std::memory_order_seq_cst);
+            if (sleeping_workers.load(std::memory_order_seq_cst) > 0u) {
+                {
+                    std::lock_guard<std::mutex> lk(mu);
+                }
+                cv.notify_all();
+            }
+        }
+
+        // Caller thread also executes work (scratch index 0)!
+        execute_job_worker(job, worker_scratches[0]);
+
+        if (num_ep > 0u) {
+            while (job.done_ep_workers.load(std::memory_order_acquire) < n_threads) {
+                _mm_pause();
+            }
+        }
+        if (num_cp > 0u) {
+            while (job.done_p2.load(std::memory_order_acquire) < kP2Chunks) {
+                _mm_pause();
+            }
+        }
+
+        // Stage-20A: Single AVX-512 row-sparse reduction of L2-resident local_y buffers into out_f32.
+        if (num_ep > 0u) {
+            for (uint32_t r = 0u; r < m_rows; ++r) {
+                const uint8_t bit = static_cast<uint8_t>(1u << r);
+                float *dst_r = out_f32 + size_t(r) * kWidth;
+                bool row_init = (num_cp > 0u);
+                for (uint32_t w = 0u; w < n_threads; ++w) {
+                    if ((worker_scratches[w].local_y_row_mask & bit) == 0u) continue;
+                    const float *src_r = worker_scratches[w].local_y + size_t(r) * kWidth;
+                    if (!row_init) {
+                        std::memcpy(dst_r, src_r, kWidth * sizeof(float));
+                        row_init = true;
+                    } else {
+                        for (size_t i = 0u; i < kWidth; i += 16u) {
+                            const __m512 a = _mm512_loadu_ps(dst_r + i);
+                            const __m512 b = _mm512_load_ps(src_r + i);
+                            _mm512_storeu_ps(dst_r + i, _mm512_add_ps(a, b));
+                        }
+                    }
+                }
+                if (!row_init) {
+                    std::memset(dst_r, 0, kWidth * sizeof(float));
+                }
+            }
         }
     }
 };
@@ -843,77 +1072,15 @@ bool DsCpuExperts::get_expert_raw_ptrs(uint32_t layer, uint32_t expert_id, DsCpu
 
 void DsCpuExperts::compute_layer(uint32_t layer, const uint16_t *h_norm_bf16, uint32_t m_rows,
                                  const DsCpuExpertTask *tasks, uint32_t num_tasks, float *out_f32) const {
-    if (!impl_ || !impl_->ready || layer >= DS_NUM_LAYERS || m_rows == 0u || m_rows > kMaxRows) {
-        return;
-    }
-    if (num_tasks == 0u) {
-        std::memset(out_f32, 0, size_t(m_rows) * kWidth * sizeof(float));
-        return;
-    }
+    if (!impl_) return;
+    impl_->compute_layer_impl(layer, h_norm_bf16, m_rows, tasks, num_tasks, out_f32, true);
+}
 
-    std::lock_guard<std::mutex> call_lk(impl_->call_mu);
-    JobState &job = impl_->job;
-    job.h_norm_bf16 = h_norm_bf16;
-    job.out_f32 = out_f32;
-    job.m_rows = m_rows;
-    job.hidden_buf = impl_->hidden_storage.data();
-
-    uint32_t n_act = 0u;
-    uint32_t pair_cursor = 0u;
-    for (uint32_t i = 0u; i < num_tasks && n_act < kMaxTasks; ++i) {
-        const uint16_t eid = tasks[i].expert_id;
-        if (eid >= DS_NUM_ROUTED_EXPERTS) continue;
-        ActiveTask &at = job.tasks[n_act];
-        at.active_rows = 0u;
-        for (uint32_t r = 0u; r < m_rows; ++r) {
-            if (tasks[i].weights[r] != 0.0f) {
-                at.row_idx[at.active_rows] = static_cast<uint16_t>(r);
-                at.row_w[at.active_rows] = tasks[i].weights[r];
-                ++at.active_rows;
-            }
-        }
-        if (at.active_rows == 0u) continue;
-        at.ptrs = impl_->experts[layer][eid];
-        at.hidden_base = pair_cursor;
-        pair_cursor += at.active_rows;
-        ++n_act;
-    }
-
-    if (n_act == 0u) {
-        std::memset(out_f32, 0, size_t(m_rows) * kWidth * sizeof(float));
-        return;
-    }
-
-    const size_t need_hidden = size_t(pair_cursor) * kInner;
-    if (need_hidden > impl_->hidden_storage.size()) {
-        impl_->hidden_storage.resize(need_hidden);
-    }
-    job.hidden_buf = impl_->hidden_storage.data();
-    job.num_active = n_act;
-    job.total_p1_chunks = n_act * kP1ChunksPerExpert;
-    job.next_p1.store(0u, std::memory_order_relaxed);
-    job.done_p1.store(0u, std::memory_order_relaxed);
-    job.next_p2.store(0u, std::memory_order_relaxed);
-    job.done_p2.store(0u, std::memory_order_relaxed);
-
-    if (!impl_->workers.empty()) {
-        // Wake spinning workers lock-free; only touch mutex/cv if any worker fell asleep.
-        impl_->epoch.fetch_add(1u, std::memory_order_seq_cst);
-        if (impl_->sleeping_workers.load(std::memory_order_seq_cst) > 0u) {
-            {
-                std::lock_guard<std::mutex> lk(impl_->mu);
-            }
-            impl_->cv.notify_all();
-        }
-    }
-
-    // Caller thread also executes chunks (scratch index 0)!
-    execute_job_worker(job, impl_->worker_scratches[0]);
-
-    // Wait for all Phase-2 chunks to finish
-    while (job.done_p2.load(std::memory_order_acquire) < kP2Chunks) {
-        _mm_pause();
-    }
+void DsCpuExperts::compute_layer_chunk_parallel(uint32_t layer, const uint16_t *h_norm_bf16, uint32_t m_rows,
+                                                const DsCpuExpertTask *tasks, uint32_t num_tasks,
+                                                float *out_f32) const {
+    if (!impl_) return;
+    impl_->compute_layer_impl(layer, h_norm_bf16, m_rows, tasks, num_tasks, out_f32, false);
 }
 
 bool DsCpuExperts::compute_expert_ref_fp32(uint32_t layer, uint32_t expert_id, const uint16_t *x_bf16,

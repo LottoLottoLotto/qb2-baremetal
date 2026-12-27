@@ -347,6 +347,12 @@ class DsExpertStore {
     // Returns the base slot index (`card_slots_ - count`), or `UINT32_MAX` on failure.
     uint32_t reserve_stream_scratch_slots(uint32_t count) noexcept;
 
+    // Stage-20A: Converts up to `unlock_count` least-frequently-used fixed slots (highest fixed slot indices,
+    // keeping their already-loaded GDDR6 weights warm in place!) into dynamic LRU slots at the MRU tail of
+    // card_lru_ (preserving monotonic hotness order from LRU head -> MRU tail without invalidating NVMe weight cache).
+    // Returns the number of fixed slots converted to dynamic LRU.
+    uint32_t unlock_tail_fixed_to_dynamic(uint32_t unlock_count) noexcept;
+
     // Moves a non-fixed resident expert to the MRU end of the card LRU list (no-op if fixed or absent).
     void touch_lru(uint16_t layer, uint16_t expert) noexcept;
 

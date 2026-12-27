@@ -1862,6 +1862,27 @@ uint32_t DsExpertStore::reserve_stream_scratch_slots(uint32_t count) noexcept {
     return base;
 }
 
+uint32_t DsExpertStore::unlock_tail_fixed_to_dynamic(uint32_t unlock_count) noexcept {
+    if (unlock_count == 0u || fixed_count_ == 0u || card_slots_ == 0u) {
+        return 0u;
+    }
+    uint32_t unlocked = 0u;
+    // Fixed slots are assigned in descending hotness order (slot 0 = hottest, highest fixed slot = least hot).
+    // Iterating from card_slots_ - 1 down to 0 and pushing each unlocked slot to MRU tail preserves
+    // exact monotonic hotness order (original dynamic slots at LRU head -> unlocked fixed slots at MRU tail).
+    for (uint32_t i = card_slots_; i > 0u && unlocked < unlock_count; --i) {
+        const uint32_t s = i - 1u;
+        auto &m = card_meta_[s];
+        if (m.occupied && m.fixed) {
+            m.fixed = false;
+            --fixed_count_;
+            card_lru_push_mru(s);
+            ++unlocked;
+        }
+    }
+    return unlocked;
+}
+
 std::vector<DsCachedExpertSlot> DsExpertStore::export_resident_slots() const {
     std::vector<DsCachedExpertSlot> out;
     out.reserve(card_slots_);

@@ -1842,8 +1842,15 @@ int main(int argc, char **argv) {
         if (stream_scratch_base == UINT32_MAX) {
             throw std::runtime_error("DsExpertStore::reserve_stream_scratch_slots failed");
         }
-        std::printf("[PASS] Reserved %u dedicated PCIe stream scratch slots [%u..%u] (%u fixed + %u dynamic LRU untouched)\n",
-                    DS_PF256_PCIE_MAX_STREAM, stream_scratch_base, plan.expert_pool_num_slots - 1u,
+        // Stage-20A: Unlock least-frequently-used 1,500 fixed slots (ranks 2,894..4,393) into dynamic LRU
+        // AFTER warm-load / cache finalize (zero NVMe cache invalidation!), expanding the adaptive LRU pool
+        // from 994 -> 2,494 slots while keeping their already-loaded GDDR6 weights warm in place!
+        constexpr uint32_t kUnlockTailFixed = 1500u;
+        const uint32_t unlocked_fixed =
+            (store.fixed_count() > kUnlockTailFixed) ? store.unlock_tail_fixed_to_dynamic(kUnlockTailFixed) : 0u;
+        std::printf("[PASS] Reserved %u PCIe stream scratch slots [%u..%u] + unlocked %u tail fixed -> "
+                    "%u universal fixed + %u adaptive dynamic LRU (Stage-20A, NVMe cache preserved)\n",
+                    DS_PF256_PCIE_MAX_STREAM, stream_scratch_base, plan.expert_pool_num_slots - 1u, unlocked_fixed,
                     store.fixed_count(), stream_scratch_base - store.fixed_count());
 
         // 5. Stage-5G/7C: Release 476 GB safetensors page cache & pin ALL non-fixed experts (cold + 512 LRU) in DDR5!
@@ -2523,9 +2530,9 @@ int main(int argc, char **argv) {
                         store.touch_lru(uint16_t(l), eid);
                     } else {
                         ++cpu_misses_out;
-                        prepacker.record_miss_and_maybe_push(uint16_t(l), eid, 1u);
                         ds::DsCpuExpertTask &ct = cold_tasks[num_cold++];
                         ct.expert_id = eid;
+                        uint32_t act_rows = 0u;
                         for (uint32_t r = 0u; r < m_rows; ++r) {
                             float w = 0.0f;
                             for (uint32_t k = 0u; k < DS_TOP_K; ++k) {
@@ -2534,8 +2541,10 @@ int main(int argc, char **argv) {
                                     break;
                                 }
                             }
+                            if (w != 0.0f) ++act_rows;
                             ct.weights[r] = w;
                         }
+                        prepacker.record_miss_and_maybe_push(uint16_t(l), eid, act_rows);
                     }
                 }
 
@@ -2696,8 +2705,8 @@ int main(int argc, char **argv) {
                                          ") at pos=" + std::to_string(pos_base));
             }
             read_prof(pm);
-            // Stage-9B: Fast idle-chip flush of pre-packed experts (up to 8 per decode step, ZERO PCIe contention!)
-            prepacker.flush_ready(store, 8u, cpu_timing_out, &err);
+            // Stage-20A: Fast idle-chip flush of pre-packed experts (up to 12 per decode step, ZERO PCIe contention!)
+            prepacker.flush_ready(store, 12u, cpu_timing_out, &err);
             if (!do_lm) return;
             DsStepMailbox out_mb{};
             sess.read_l1(0u, lead[0], DS_L1_STEP_MB_ADDR, &out_mb, sizeof(out_mb));

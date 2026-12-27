@@ -494,6 +494,61 @@ void test_cpu_experts_avx512(const ds::DsSafetensors &st) {
                 kPinCount, double(cpu.pinned_arena_bytes()) / double(1ull << 20), pin_ms, pinned_pcc, p_max_diff,
                 ms_20exp, ms_per_exp, gbps);
 
+    // 5b. Stage-20A: Verify expert-parallel decode vs chunk-parallel FP32 parity across m_rows = {1,2,4,6}
+    //     and num_cold = {1,4,8,12} (max_abs_diff <= 1e-6), plus measure DDR5 streaming speedup!
+    {
+        const uint32_t test_rows[] = {1u, 2u, 4u, 6u};
+        const uint32_t test_cold[] = {1u, 4u, 8u, 12u};
+        double worst_abs_diff = 0.0;
+        std::vector<float> out_ep(kRows * ds::DS_WIDTH, 0.0f);
+        std::vector<float> out_cp(kRows * ds::DS_WIDTH, 0.0f);
+        for (uint32_t mr : test_rows) {
+            for (uint32_t nc : test_cold) {
+                ds::DsCpuExpertTask sub[12]{};
+                for (uint32_t i = 0u; i < nc; ++i) {
+                    sub[i].expert_id = pin_list[i].second;
+                    sub[i].weights[i % mr] = 0.35f;
+                    if (mr > 1u && (i % 3u) == 0u) sub[i].weights[(i + 1u) % mr] = 0.25f;
+                    if (mr > 2u && (i % 5u) == 0u) sub[i].weights[(i + 2u) % mr] = 0.20f;
+                }
+                cpu.compute_layer(kLayer, x_bf16.data(), mr, sub, nc, out_ep.data());
+                cpu.compute_layer_chunk_parallel(kLayer, x_bf16.data(), mr, sub, nc, out_cp.data());
+                for (size_t idx = 0u; idx < size_t(mr) * ds::DS_WIDTH; ++idx) {
+                    const double d = std::abs(double(out_ep[idx]) - double(out_cp[idx]));
+                    if (d > worst_abs_diff) worst_abs_diff = d;
+                }
+            }
+        }
+        if (worst_abs_diff > 1e-6) {
+            fail("Stage-20A expert-parallel vs chunk-parallel FP32 parity failed: worst_abs_diff=" +
+                 std::to_string(worst_abs_diff));
+        }
+        // Benchmark 8-expert and 7-expert (realistic decode layer!) EP vs CP DDR5 streaming
+        auto bench_nc = [&](uint32_t nc, double &ep_ms_out, double &cp_ms_out) {
+            constexpr int kReps = 16;
+            const auto te0 = std::chrono::steady_clock::now();
+            for (int r = 0; r < kReps; ++r) {
+                cpu.compute_layer(kLayer, x_bf16.data(), kRows, batch20, nc, out_ep.data());
+            }
+            ep_ms_out = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - te0).count() /
+                        double(kReps);
+            const auto tc0 = std::chrono::steady_clock::now();
+            for (int r = 0; r < kReps; ++r) {
+                cpu.compute_layer_chunk_parallel(kLayer, x_bf16.data(), kRows, batch20, nc, out_cp.data());
+            }
+            cp_ms_out = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tc0).count() /
+                        double(kReps);
+        };
+        double ep7 = 0.0, cp7 = 0.0, ep8 = 0.0, cp8 = 0.0, ep12 = 0.0, cp12 = 0.0;
+        bench_nc(7u, ep7, cp7);
+        bench_nc(8u, ep8, cp8);
+        bench_nc(12u, ep12, cp12);
+        std::printf("[PASS] Stage-20A expert-parallel decode parity (m=1,2,4,6 x nc=1,4,8,12): "
+                    "max_abs_diff=%.2e (<=1e-6) | 7-exp: EP=%.3f vs CP=%.3f ms | 8-exp: EP=%.3f vs CP=%.3f ms | "
+                    "12-exp: EP=%.3f vs CP=%.3f ms\n",
+                    worst_abs_diff, ep7, cp7, ep8, cp8, ep12, cp12);
+    }
+
     // 6. Stage-7C: Verify ds_pack_expert_from_raw_ptrs is bit-identical to ds_pack_expert_from_safetensors,
     //    and verify DsExpertStore::promote_from_raw_ptrs + touch_lru + is_fixed!
     {
@@ -802,6 +857,31 @@ void test_weight_cache_roundtrip() {
     if (restored_store.slot_of(2u, 6u) >= 0 || restored_store.slot_of(2u, 7u) < 0) {
         fail("weight_cache: restored LRU eviction order mismatch (expected (2,6) evicted and (2,7) kept)");
     }
+
+    // Stage-20A: Verify unlock_tail_fixed_to_dynamic converts least-hot fixed slots (2,3) to dynamic LRU
+    // while preserving warm GDDR6 slot_table mappings and monotonic eviction order (dynamic before unlocked fixed).
+    const uint32_t slot2_before = restored_store.slot_table()[2][2];
+    const uint32_t slot3_before = restored_store.slot_table()[2][3];
+    const uint32_t unlocked = restored_store.unlock_tail_fixed_to_dynamic(2u);
+    if (unlocked != 2u || restored_store.fixed_count() != 2u ||
+        !restored_store.is_fixed(2u, 0u) || !restored_store.is_fixed(2u, 1u) ||
+        restored_store.is_fixed(2u, 2u) || restored_store.is_fixed(2u, 3u) ||
+        restored_store.slot_table()[2][2] != slot2_before ||
+        restored_store.slot_table()[2][3] != slot3_before) {
+        fail("Stage-20A unlock_tail_fixed_to_dynamic state/mapping verification failed");
+    }
+    // Current dynamic LRU order (head -> tail): (2,5), (2,4), (2,7), (2,99), (2,3), (2,2).
+    // Allocating 5 more experts must evict (2,5), (2,4), (2,7), (2,99), then (2,3) -- keeping (2,2) and fixed (2,0..1).
+    for (uint16_t e = 100u; e < 105u; ++e) {
+        if (!restored_store.allocate_slot_for_device_pull(2u, e, new_addr, &already_res, &err) || already_res) {
+            fail("Stage-20A unlock_tail_fixed_to_dynamic eviction allocation failed");
+        }
+    }
+    if (restored_store.slot_of(2u, 3u) >= 0 || restored_store.slot_of(2u, 2u) < 0 ||
+        restored_store.slot_of(2u, 0u) < 0 || restored_store.slot_of(2u, 1u) < 0) {
+        fail("Stage-20A unlock_tail_fixed_to_dynamic eviction order mismatch");
+    }
+    std::printf("[PASS] Stage-20A unlock_tail_fixed_to_dynamic: warm mapping + monotonic LRU eviction verified\n");
 
     std::filesystem::remove_all(cache_root, ec);
     std::printf("[PASS] Stage-14B DsWeightCache round-trip: %zu records (%.2f MiB across 4 chips x 8 ch) "

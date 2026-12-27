@@ -72,6 +72,10 @@ class DsCpuExperts {
     void compute_layer(uint32_t layer, const uint16_t *h_norm_bf16, uint32_t m_rows,
                        const DsCpuExpertTask *tasks, uint32_t num_tasks, float *out_f32) const;
 
+    // Chunk-parallel-only compute_layer path (for unit-testing FP32 parity against expert-parallel decode).
+    void compute_layer_chunk_parallel(uint32_t layer, const uint16_t *h_norm_bf16, uint32_t m_rows,
+                                      const DsCpuExpertTask *tasks, uint32_t num_tasks, float *out_f32) const;
+
     // Scalar FP32 reference implementation for one expert on one BF16 input row (for unit tests).
     bool compute_expert_ref_fp32(uint32_t layer, uint32_t expert_id, const uint16_t *x_bf16,
                                  float weight, float *out_f32) const;
