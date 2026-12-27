@@ -1146,6 +1146,243 @@ int main(int argc, char **argv) {
         check(bmoe_diff == 0.0f, "4-Chip MoE M=8 Batch bit-exact vs 8 x M=1 (max_diff == 0.0)");
     }
 
+    // =========================================================================
+    // TEST E: Real Official Ling-3.3-flash-dspark Layer 0 (MLA no-indexer + 128E Top-4 K-BFP4 MoE)
+    //         M=1 sequential (pos=0..4) vs M=5 Batched (bit-exactness max_diff == 0.0 + silicon timing!)
+    // =========================================================================
+    {
+        const std::string ds_bin_p = pack_dir + "/dspark_4chip.bin";
+        const std::string ds_idx_p = pack_dir + "/dspark_index.tsv";
+        const std::string ds_exp_p = pack_dir + "/dspark_experts_kbfp4.bin";
+        const int ds_fd = ::open(ds_bin_p.c_str(), O_RDONLY);
+        const int dse_fd = ::open(ds_exp_p.c_str(), O_RDONLY);
+        if (ds_fd >= 0 && dse_fd >= 0) {
+            std::printf("[TEST E] Real Official Ling-3.3-flash-dspark Layer 0 (MLA + 128E Top-4 K-BFP4) M=1 vs M=5...\n");
+            const auto ds_idx = load_index_tsv(ds_idx_p);
+            constexpr uint32_t D = LING_FW_DIM, P = LING_FW_KDA_PROJ_CHIP, H = LING_FW_CSA_HEADS_CHIP;
+            constexpr uint32_t QL = LING_FW_Q_LORA, KVL = LING_FW_KV_LORA, KVD = LING_FW_CSA_KV_DIM;
+            constexpr uint32_t QKD = LING_FW_QK_HEAD_DIM, MH = LING_FW_MOE_HIDDEN_CHIP, ID = LING_FW_IDX_DIM;
+            constexpr uint32_t DE = 128u;
+            const std::string pref = "dspark.layers.0.";
+
+            auto get_ds = [&](const std::string &nm) -> const IdxEntry & {
+                auto it = ds_idx.find(nm);
+                if (it == ds_idx.end()) throw std::runtime_error("Missing DSpark tensor: " + nm);
+                return it->second;
+            };
+            auto read_ds_f32 = [&](const std::string &nm) -> std::vector<float> {
+                const auto &e = get_ds(nm);
+                std::vector<uint8_t> raw(e.bytes);
+                pread_all(ds_fd, e.offset, raw.data(), raw.size());
+                if (e.dtype == "F32") {
+                    std::vector<float> out(e.bytes / 4u);
+                    std::memcpy(out.data(), raw.data(), e.bytes);
+                    return out;
+                }
+                std::vector<float> out(e.bytes / 2u);
+                const auto *bf = reinterpret_cast<const uint16_t *>(raw.data());
+                for (size_t i = 0u; i < out.size(); ++i) out[i] = bf2f(bf[i]);
+                return out;
+            };
+            auto read_ds_bf16 = [&](const std::string &nm) -> std::vector<uint16_t> {
+                const auto &e = get_ds(nm);
+                std::vector<uint16_t> out(e.bytes / 2u);
+                pread_all(ds_fd, e.offset, out.data(), e.bytes);
+                return out;
+            };
+            auto upload_ds_bfp8 = [&](const std::string &nm, uint32_t dram_addr, uint32_t chip_r, uint32_t chip_c) {
+                const auto &e = get_ds(nm);
+                const size_t chip_b = size_t(chip_r >> 4u) * size_t(chip_c) * 17u;
+                std::vector<uint8_t> buf(chip_b);
+                if (e.kind == "BFP8_REPL") {
+                    pread_all(ds_fd, e.offset, buf.data(), chip_b);
+                    for (size_t r = 0u; r < 4u; ++r) upload_bfp8_raw_strips(sess, r, dram_addr, buf.data(), chip_r, chip_c);
+                } else {
+                    for (size_t r = 0u; r < 4u; ++r) {
+                        pread_all(ds_fd, e.offset + r * chip_b, buf.data(), chip_b);
+                        upload_bfp8_raw_strips(sess, r, dram_addr, buf.data(), chip_r, chip_c);
+                    }
+                }
+            };
+
+            LingLayerDesc ld{};
+            ld.layer_idx = 72u;
+            ld.flags = LING_LAYER_FLAG_CSA | LING_LAYER_FLAG_NO_INDEXER | LING_LAYER_FLAG_MOE |
+                       LING_LAYER_FLAG_RTR_BF16 | LING_LAYER_FLAG_DSPARK_MOE;
+            ld.swa_window = ling::LING_DSPARK_SWA;
+            const float ds_scale = 1.0f;
+            std::memcpy(&ld.router_scale_bits, &ds_scale, 4u);
+
+            ld.input_norm_addr = alloc_dram(D * 4u);
+            ld.post_norm_addr = alloc_dram(D * 4u);
+            ld.csa_qa_addr = alloc_dram(((QL >> 4u) + 7u) / 8u * D * 17u);
+            ld.csa_qb_addr = alloc_dram((((H * QKD) >> 4u) + 7u) / 8u * QL * 17u);
+            ld.csa_kva_addr = alloc_dram(((KVD >> 4u) + 7u) / 8u * D * 17u);
+            ld.csa_dense_addr = alloc_dram(((D >> 4u) + 7u) / 8u * P * 17u);
+            ld.csa_meta_addr = alloc_dram(2848u * 4u);
+            ld.csa_wkc_addr = alloc_dram(2u * 131072u);
+            ld.csa_wvc_addr = alloc_dram(2u * 131072u);
+            ld.csa_gproj_addr = alloc_dram(H * D * 2u);
+            ld.csa_kv_cache_addr = alloc_dram(((64u + 7u) / 8u) * KVD * 2u);
+            ld.router_w_addr = alloc_dram(((DE >> 4u) + 7u) / 8u * D * 32u);
+            ld.router_bias_addr = alloc_dram(DE * 4u);
+            ld.shared_w1_addr = alloc_dram(3u * D * 17u);
+            ld.shared_w3_addr = alloc_dram(3u * D * 17u);
+            ld.shared_w2_addr = alloc_dram(32u * MH * 17u);
+            ld.exp_table_addr = alloc_dram(DE * 4u);
+
+            upload_ds_bfp8(pref + "attention.q_a_proj.weight", ld.csa_qa_addr, QL, D);
+            upload_ds_bfp8(pref + "attention.q_b_proj.weight", ld.csa_qb_addr, H * QKD, QL);
+            upload_ds_bfp8(pref + "attention.kv_a_proj_with_mqa.weight", ld.csa_kva_addr, KVD, D);
+            upload_ds_bfp8(pref + "attention.dense.weight", ld.csa_dense_addr, D, P);
+            upload_ds_bfp8(pref + "mlp.shared_experts.gate_proj.weight", ld.shared_w1_addr, MH, D);
+            upload_ds_bfp8(pref + "mlp.shared_experts.up_proj.weight", ld.shared_w3_addr, MH, D);
+            upload_ds_bfp8(pref + "mlp.shared_experts.down_proj.weight", ld.shared_w2_addr, D, MH);
+
+            const auto in_nw = read_ds_f32(pref + "input_layernorm.weight");
+            const auto post_nw = read_ds_f32(pref + "post_attention_layernorm.weight");
+            const auto qa_nw = read_ds_f32(pref + "attention.q_a_layernorm.weight");
+            const auto kva_nw = read_ds_f32(pref + "attention.kv_a_layernorm.weight");
+            std::vector<float> meta(2848u, 0.0f);
+            std::memcpy(meta.data(), qa_nw.data(), QL * 4u);
+            std::memcpy(meta.data() + QL, kva_nw.data(), KVL * 4u);
+            for (uint32_t i = 0u; i < 32u; ++i) {
+                meta[QL + KVL + 2u * ID + 4u * ID + i] =
+                    float(1.0 / std::pow(ling::LING_ROPE_THETA, double(2u * i) / 64.0));
+            }
+            const auto gpr = read_ds_bf16(pref + "attention.g_proj.weight");
+            const auto gw_bf = read_ds_bf16(pref + "mlp.gate.weight");
+            std::vector<float> gw_f(gw_bf.size());
+            for (size_t i = 0u; i < gw_bf.size(); ++i) gw_f[i] = bf2f(gw_bf[i]);
+            const auto gb = read_ds_f32(pref + "mlp.gate.expert_bias");
+
+            const auto &kvb = get_ds(pref + "attention.kv_b_proj.weight");
+            const uint32_t kvb_r_chip = H * 256u;
+            const size_t kvb_chip_b = size_t(kvb_r_chip >> 4u) * KVL * 17u;
+            std::vector<uint8_t> kvb_raw(kvb_chip_b);
+            std::vector<float> kvb_f32(size_t(kvb_r_chip) * KVL);
+            std::vector<uint16_t> wkc_h(128u * KVL), wvc_h(KVL * 128u);
+
+            // Stage all 128 real K-BFP4 experts of DSpark Layer 0 directly to GDDR6 on all 4 chips
+            constexpr uint32_t kW13StripB = D * 9u;
+            constexpr uint32_t kW13ChB = 3u * kW13StripB;
+            constexpr uint32_t kW2StripB = MH * 9u;
+            constexpr uint32_t kW2ChB = 32u * kW2StripB;
+            constexpr uint32_t kScB = (MH * 2u + D) * 4u;
+            constexpr uint32_t kChTot = 2u * kW13ChB + kW2ChB;
+            const uint32_t slot_stride = align64(kChTot + kScB);
+            const uint32_t exp_pool = alloc_dram(DE * slot_stride);
+            std::vector<uint32_t> exp_tbl(DE);
+            for (uint32_t e = 0u; e < DE; ++e) exp_tbl[e] = exp_pool + e * slot_stride;
+
+            std::vector<uint8_t> chip_raw(ling::LING_EXP_COMPACT_CHIP_B);
+            std::vector<uint8_t> ch_buf(kChTot + kScB, 0u);
+            for (size_t r = 0u; r < 4u; ++r) {
+                sess.write_dram(r, 0u, ld.input_norm_addr, in_nw.data(), D * 4u);
+                sess.write_dram(r, 0u, ld.post_norm_addr, post_nw.data(), D * 4u);
+                sess.write_dram(r, 0u, ld.csa_meta_addr, meta.data(), meta.size() * 4u);
+                sess.write_dram(r, 0u, ld.csa_gproj_addr, gpr.data() + r * H * D, H * D * 2u);
+                upload_bf16_striped_chip(sess, r, ld.router_w_addr, gw_f, DE, D);
+                sess.write_dram(r, 0u, ld.router_bias_addr, gb.data(), DE * 4u);
+                sess.write_dram(r, 0u, ld.exp_table_addr, exp_tbl.data(), DE * 4u);
+
+                pread_all(ds_fd, kvb.offset + r * kvb_chip_b, kvb_raw.data(), kvb_chip_b);
+                for (uint32_t s = 0u; s < (kvb_r_chip >> 4u); ++s) {
+                    unpack_bfp8_strip(kvb_raw.data() + size_t(s) * KVL * 17u, KVL,
+                                      kvb_f32.data() + size_t(s * 16u) * KVL);
+                }
+                for (uint32_t h = 0u; h < H; ++h) {
+                    const float *hk = kvb_f32.data() + size_t(h * 256u) * KVL;
+                    const float *hv = kvb_f32.data() + size_t(h * 256u + 128u) * KVL;
+                    for (uint32_t i = 0u; i < 128u * KVL; ++i) wkc_h[i] = f2bf(hk[i]);
+                    for (uint32_t k = 0u; k < KVL; ++k) {
+                        for (uint32_t d = 0u; d < 128u; ++d) wvc_h[k * 128u + d] = f2bf(hv[d * KVL + k]);
+                    }
+                    sess.write_dram(r, h & 7u, ld.csa_wkc_addr + (h >> 3u) * 131072u, wkc_h.data(), 131072u);
+                    sess.write_dram(r, h & 7u, ld.csa_wvc_addr + (h >> 3u) * 131072u, wvc_h.data(), 131072u);
+                }
+
+                for (uint32_t e = 0u; e < DE; ++e) {
+                    const uint64_t off =
+                        uint64_t(e) * ling::LING_EXP_COMPACT_4CHIP_B + uint64_t(r) * ling::LING_EXP_COMPACT_CHIP_B;
+                    pread_all(dse_fd, off, chip_raw.data(), chip_raw.size());
+                    const uint8_t *w1_src = chip_raw.data();
+                    const uint8_t *w3_src = w1_src + ling::LING_EXP_W13_CHIP_B;
+                    const uint8_t *w2_src = w3_src + ling::LING_EXP_W13_CHIP_B;
+                    const uint8_t *sc_src = w2_src + ling::LING_EXP_W2_CHIP_B;
+                    for (uint32_t ch = 0u; ch < 8u; ++ch) {
+                        if (ch >= 4u) {
+                            std::memset(ch_buf.data() + 2u * kW13StripB, 0, kW13StripB);
+                            std::memset(ch_buf.data() + kW13ChB + 2u * kW13StripB, 0, kW13StripB);
+                        }
+                        for (uint32_t s = ch; s < (MH >> 4u); s += 8u) {
+                            const size_t dst_off = size_t(s >> 3u) * kW13StripB;
+                            std::memcpy(ch_buf.data() + dst_off, w1_src + size_t(s) * kW13StripB, kW13StripB);
+                            std::memcpy(ch_buf.data() + kW13ChB + dst_off, w3_src + size_t(s) * kW13StripB, kW13StripB);
+                        }
+                        for (uint32_t s = ch; s < (D >> 4u); s += 8u) {
+                            const size_t dst_off = 2u * kW13ChB + size_t(s >> 3u) * kW2StripB;
+                            std::memcpy(ch_buf.data() + dst_off, w2_src + size_t(s) * kW2StripB, kW2StripB);
+                        }
+                        size_t wr_b = kChTot;
+                        if (ch == 0u) {
+                            std::memcpy(ch_buf.data() + kChTot, sc_src, kScB);
+                            wr_b = kChTot + kScB;
+                        }
+                        sess.write_dram(r, ch, exp_tbl[e], ch_buf.data(), wr_b);
+                    }
+                }
+                sess.multicast_l1(r, LING_L1_LAYER_DESC_ADDR + 72u * uint32_t(sizeof(LingLayerDesc)), &ld, sizeof(ld));
+            }
+
+            // 5 deterministic BF16 inputs -> M=1 sequential (pos=0..4) vs M=5 Batched (pos0=0, flags=5)
+            std::vector<uint16_t> ds_in_m5(5u * D);
+            std::vector<uint16_t> ds_seq_out[5];
+            double us_mla_m1 = 0.0, us_moe_m1 = 0.0;
+            for (uint32_t m = 0u; m < 5u; ++m) {
+                auto xf = rand_vec(D, 0.25f);
+                for (uint32_t i = 0u; i < D; ++i) ds_in_m5[size_t(m) * D + i] = f2bf(xf[i]);
+                for (size_t r = 0u; r < 4u; ++r) {
+                    sess.write_dram(r, 0u, x_dram, ds_in_m5.data() + size_t(m) * D, D * 2u);
+                }
+                us_mla_m1 += run_op_4chip(sess, lead, step_seq, LING_OP_CSA_LAYER, 72u, m);
+                us_moe_m1 += run_op_4chip(sess, lead, step_seq, LING_OP_MOE_LAYER, 72u, m);
+                ds_seq_out[m].resize(D);
+                sess.read_dram(0u, 0u, x_dram, ds_seq_out[m].data(), D * 2u);
+            }
+
+            for (size_t r = 0u; r < 4u; ++r) sess.write_dram(r, 0u, x_dram, ds_in_m5.data(), ds_in_m5.size() * 2u);
+            const double us_mla_m5 = run_op_4chip(sess, lead, step_seq, LING_OP_CSA_LAYER, 72u, 0u, nullptr, 5u);
+            const double us_moe_m5 = run_op_4chip(sess, lead, step_seq, LING_OP_MOE_LAYER, 72u, 0u, nullptr, 5u);
+            std::vector<uint16_t> ds_b_out[4];
+            for (size_t r = 0u; r < 4u; ++r) {
+                ds_b_out[r].resize(5u * D);
+                sess.read_dram(r, 0u, x_dram, ds_b_out[r].data(), 5u * D * 2u);
+            }
+            const bool ds_eq4 = (ds_b_out[1] == ds_b_out[0] && ds_b_out[2] == ds_b_out[0] && ds_b_out[3] == ds_b_out[0]);
+            float ds_diff = 0.0f;
+            for (uint32_t m = 0u; m < 5u; ++m) {
+                for (uint32_t i = 0u; i < D; ++i) {
+                    const float d = std::fabs(bf2f(ds_b_out[0][size_t(m) * D + i]) - bf2f(ds_seq_out[m][i]));
+                    if (d > ds_diff) ds_diff = d;
+                }
+            }
+            std::printf("  [TEST E Real DSpark L0 M=1 & M=5] M=1: MLA=%.1f us MoE=%.1f us (%.1f us/L) | "
+                        "M=5: MLA=%.1f us (%.1f/tok) MoE=%.1f us (%.1f/tok, %.2fx) | max_diff_vs_M1=%.6f | 4chip_eq=%d\n",
+                        us_mla_m1 / 5.0, us_moe_m1 / 5.0, (us_mla_m1 + us_moe_m1) / 5.0,
+                        us_mla_m5, us_mla_m5 / 5.0, us_moe_m5, us_moe_m5 / 5.0,
+                        (us_mla_m1 + us_moe_m1) / (us_mla_m5 + us_moe_m5), ds_diff, ds_eq4 ? 1 : 0);
+            check(ds_eq4, "Real DSpark L0 M=5 bit-exact across all 4 chips");
+            check(ds_diff == 0.0f, "Real DSpark L0 M=5 bit-exact vs 5 x M=1 (max_diff == 0.0)");
+            ::close(ds_fd);
+            ::close(dse_fd);
+        } else {
+            if (ds_fd >= 0) ::close(ds_fd);
+            if (dse_fd >= 0) ::close(dse_fd);
+            std::printf("[TEST E] Skipped (dspark_4chip.bin / dspark_experts_kbfp4.bin not found in %s)\n", pack_dir.c_str());
+        }
+    }
+
     run_op_4chip(sess, lead, step_seq, LING_OP_STOP, 0u, 0u);
     sess.close();
 

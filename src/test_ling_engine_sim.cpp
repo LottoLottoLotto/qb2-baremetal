@@ -427,6 +427,46 @@ int main(int argc, char **argv) {
                 greedy_all.size() > 2 ? greedy_all[2] : -1, greedy_all.size() > 3 ? greedy_all[3] : -1);
     check(all_match, "Parallel M=6 DSpark verify + LING_OP_RESTORE_RB 100% bit-exact vs greedy decode");
 
+    // 4. Multi-Chunk Prefill (>8 tokens) + Prefix-Cache Save/Restore -> DSpark Speculative Decode Bit-Exactness!
+    {
+        const int32_t long_prompt[10] = {10, 20, 30, 40, 11, 21, 31, 41, 12, 50};
+        check(ling_engine_reset(eng) == LING_OK, "Reset before multi-chunk prefix+DSpark test");
+        int c0 = -1;
+        ling_step_stats_t s0{};
+        check(ling_engine_prefill_cached(eng, 1, long_prompt, 6, 1, &c0, &s0) >= 0 && c0 == 0,
+              "Multi-chunk cold save slot 1 (6 tokens)");
+        check(ling_engine_reset(eng) == LING_OK, "Clobber reset before warm prefix restore");
+        int c1 = -1;
+        ling_step_stats_t s1{};
+        check(ling_engine_prefill_cached(eng, 1, long_prompt, 9, 0, &c1, &s1) >= 0 && c1 == 6,
+              "Warm prefix restore (6/9 cached) with DSpark KV+tap continuity");
+        int32_t ps_out[6]{};
+        size_t ps_acc = 0u;
+        check(ling_engine_spec_step(eng, long_prompt[9], 9u, 0.0f, ps_out, 6u, &ps_acc) == LING_OK && ps_acc >= 1u,
+              "spec_step immediately after warm prefix-cached prefill");
+
+        // Uncached greedy reference over the exact same 10-token prompt + ps_acc steps
+        check(ling_engine_reset(eng) == LING_OK, "Reset before multi-chunk greedy reference");
+        std::vector<float> lref(1024u, 0.0f);
+        check(ling_engine_prefill(eng, long_prompt, 10u, lref.data(), lref.size()) == LING_OK,
+              "Uncached 10-token prefill (crosses M=8 chunk boundary)");
+        bool pc_spec_ok = true;
+        int32_t gtok = 0;
+        for (int32_t i = 1; i < 1024; ++i) if (lref[size_t(i)] > lref[size_t(gtok)]) gtok = i;
+        if (ps_out[0] != gtok) pc_spec_ok = false;
+        for (size_t k = 1u; k < ps_acc; ++k) {
+            check(ling_engine_decode_step(eng, gtok, 9u + uint32_t(k), lref.data(), lref.size()) == LING_OK,
+                  "Multi-chunk greedy ref decode");
+            int32_t nt = 0;
+            for (int32_t i = 1; i < 1024; ++i) if (lref[size_t(i)] > lref[size_t(nt)]) nt = i;
+            if (ps_out[k] != nt) pc_spec_ok = false;
+            gtok = nt;
+        }
+        std::printf("  [Multi-Chunk Prefix+DSpark] cached=%d/9 accepted=%zu tok0=%d bit_exact=%d\n",
+                    c1, ps_acc, ps_out[0], pc_spec_ok ? 1 : 0);
+        check(pc_spec_ok, "Multi-chunk (>8 tok) prefix-cached prefill + DSpark spec_step 100% bit-exact vs greedy");
+    }
+
     ling_engine_destroy(eng);
     const int rm_rc = std::system(("rm -rf " + mini_dir).c_str());
     (void)rm_rc;

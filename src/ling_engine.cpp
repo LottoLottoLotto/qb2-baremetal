@@ -17,6 +17,9 @@
 #include <stdexcept>
 #include <thread>
 #include <unistd.h>
+#if defined(__AVX2__) && defined(__FMA__)
+#include <immintrin.h>
+#endif
 
 namespace ling {
 
@@ -41,6 +44,20 @@ alignas(16) const uint8_t kWorkerLingTrisc2Bin[] = {
 inline uint32_t align64(uint32_t v) noexcept { return (v + 63u) & ~63u; }
 inline uint16_t f2bf(float x) noexcept { return ds_math::f32_to_bf16(x); }
 inline float bf2f(uint16_t b) noexcept { return ds_math::bf16_to_f32(b); }
+
+#if defined(__AVX2__) && defined(__FMA__)
+inline float hsum256_ps(__m256 v) noexcept {
+    const __m128 lo = _mm256_castps256_ps128(v);
+    const __m128 hi = _mm256_extractf128_ps(v, 1);
+    __m128 s = _mm_add_ps(lo, hi);
+    s = _mm_hadd_ps(s, s);
+    s = _mm_hadd_ps(s, s);
+    return _mm_cvtss_f32(s);
+}
+inline __m256 bf16x8_to_f32(__m128i w16) noexcept {
+    return _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(w16), 16));
+}
+#endif
 
 void pread_exact(int fd, uint64_t off, void *dst, size_t n) {
     auto *p = static_cast<uint8_t *>(dst);
@@ -131,6 +148,7 @@ void upload_raw_bf16_as_tensix_striped(TtQb2Session &sess, size_t chip, uint32_t
 LingEngine::~LingEngine() { shutdown(); }
 
 void LingEngine::shutdown() {
+    shutdown_dspark_pool();
     if (booted_) {
         try {
             run_op_all(LING_OP_STOP, 0u, 0u);
@@ -703,6 +721,7 @@ bool LingEngine::init(const ling_engine_config_t &cfg, std::string *err) {
                 dsc.lru_slots = 0u;
                 dram_cur += align64(ds_total_exp * ds_stride);
                 if (!dspark_expert_store_.init(sess_, dsc, ds_exp_tbls, err)) return false;
+                start_dspark_pool();
             }
         }
 
@@ -1021,12 +1040,47 @@ int32_t LingEngine::prefill(const int32_t *token_ids, size_t num_tokens, float *
     const auto t0 = std::chrono::steady_clock::now();
     int32_t last_tok = -1;
     int32_t next_batch[LING_MAX_BATCH]{};
+
+    // Maintain exact DSpark 3-layer MLA KV continuity across multi-token prefill chunks & prefix-cache boundaries
+    bool has_carry = has_dspark_ && (start_pos > 0u) && taps_valid_ && (taps_pos_ + 1u == start_pos) &&
+                     (dspark_pos_ == taps_pos_);
+    uint32_t carry_pos = has_carry ? taps_pos_ : 0u;
+    std::vector<float> carry_tap[3];
+    if (has_carry) {
+        for (int t = 0; t < 3; ++t) carry_tap[t] = tap_hidden_[t];
+    }
+
     size_t i = 0u;
     while (i < num_tokens) {
         const uint32_t sub = uint32_t(std::min<size_t>(max_batch_m_, num_tokens - i));
         const bool is_last = (i + sub == num_tokens);
-        forward_batch_internal(token_ids + i, sub, start_pos + uint32_t(i), false, is_last && has_dspark_, next_batch,
+        forward_batch_internal(token_ids + i, sub, start_pos + uint32_t(i), false, has_dspark_, next_batch,
                                is_last ? out_logits : nullptr, is_last ? logits_cap : 0u);
+        if (has_dspark_) {
+            std::vector<float> ds_taps[LING_MAX_BATCH][3];
+            int32_t ds_next[LING_MAX_BATCH]{};
+            uint32_t ds_m = 0u;
+            const uint32_t ds_pos0 = has_carry ? carry_pos : (start_pos + uint32_t(i));
+            if (has_carry) {
+                for (int t = 0; t < 3; ++t) ds_taps[0][t] = std::move(carry_tap[t]);
+                ds_next[0] = token_ids[i];
+                ds_m = 1u;
+                has_carry = false;
+            }
+            for (uint32_t m = 0u; m + 1u < sub; ++m) {
+                for (int t = 0; t < 3; ++t) ds_taps[ds_m][t] = tap_batch_[m][t];
+                ds_next[ds_m] = token_ids[i + m + 1u];
+                ++ds_m;
+            }
+            if (ds_m > 0u) {
+                advance_dspark_batch(ds_taps, ds_next, ds_m, ds_pos0, nullptr);
+            }
+            if (!is_last) {
+                for (int t = 0; t < 3; ++t) carry_tap[t] = tap_batch_[sub - 1u][t];
+                carry_pos = start_pos + uint32_t(i + sub - 1u);
+                has_carry = true;
+            }
+        }
         last_tok = next_batch[sub - 1u];
         i += sub;
     }
@@ -1079,42 +1133,244 @@ void LingEngine::restore_kda_rollback_state() {
     }
 }
 
-void LingEngine::advance_dspark_state(int32_t committed_next_tok, uint32_t pos, std::vector<uint16_t> *out_ds_x) {
-    if (!has_dspark_ || !taps_valid_) return;
+void LingEngine::start_dspark_pool() {
+    shutdown_dspark_pool();
+    const uint32_t n_thr = std::min<uint32_t>(8u, std::max<uint32_t>(1u, std::thread::hardware_concurrency()));
+    if (n_thr <= 1u) return;
+    ds_stop_ = false;
+    ds_gen_ = 0u;
+    ds_done_ = 0u;
+    ds_workers_.reserve(n_thr);
+    for (uint32_t tid = 0u; tid < n_thr; ++tid) {
+        ds_workers_.emplace_back([this, tid, n_thr]() {
+            constexpr uint32_t D = LING_FW_DIM;
+            constexpr uint32_t K = 3u * D;
+            constexpr uint32_t MR = LING_DSPARK_MARKOV_RANK;
+            uint64_t seen_gen = 0u;
+            for (;;) {
+                DsPoolOp op = DsPoolOp::None;
+                const float *in_p = nullptr;
+                float *out_p = nullptr;
+                uint32_t m_rows = 0u;
+                {
+                    std::unique_lock<std::mutex> lk(ds_mu_);
+                    ds_cv_.wait(lk, [&]() { return ds_stop_ || ds_gen_ != seen_gen; });
+                    if (ds_stop_) return;
+                    seen_gen = ds_gen_;
+                    op = ds_op_;
+                    in_p = ds_in_;
+                    out_p = ds_out_;
+                    m_rows = ds_m_rows_;
+                }
+                if (op == DsPoolOp::TargetProj) {
+                    const uint32_t r_beg = (D * tid) / n_thr;
+                    const uint32_t r_end = (D * (tid + 1u)) / n_thr;
+                    for (uint32_t r = r_beg; r < r_end; ++r) {
+                        const uint16_t *wr = dspark_target_proj_.data() + size_t(r) * K;
+#if defined(__AVX2__) && defined(__FMA__)
+                        __m256 acc[LING_MAX_BATCH];
+                        for (uint32_t m = 0u; m < m_rows; ++m) acc[m] = _mm256_setzero_ps();
+                        for (uint32_t c = 0u; c < K; c += 8u) {
+                            const __m256 wf = bf16x8_to_f32(_mm_loadu_si128(reinterpret_cast<const __m128i *>(wr + c)));
+                            for (uint32_t m = 0u; m < m_rows; ++m) {
+                                const __m256 xv = _mm256_loadu_ps(in_p + size_t(m) * K + c);
+                                acc[m] = _mm256_fmadd_ps(wf, xv, acc[m]);
+                            }
+                        }
+                        for (uint32_t m = 0u; m < m_rows; ++m) {
+                            out_p[size_t(m) * D + r] = hsum256_ps(acc[m]);
+                        }
+#else
+                        float acc[LING_MAX_BATCH]{};
+                        for (uint32_t c = 0u; c < K; ++c) {
+                            const float wf = bf2f(wr[c]);
+                            for (uint32_t m = 0u; m < m_rows; ++m) acc[m] += wf * in_p[size_t(m) * K + c];
+                        }
+                        for (uint32_t m = 0u; m < m_rows; ++m) out_p[size_t(m) * D + r] = acc[m];
+#endif
+                    }
+                } else if (op == DsPoolOp::MarkovArgmax) {
+                    const uint32_t v_beg = (vocab_size_ * tid) / n_thr;
+                    const uint32_t v_end = (vocab_size_ * (tid + 1u)) / n_thr;
+                    float best_s = -1.0e30f;
+                    int32_t best_v = int32_t(v_beg);
+                    for (uint32_t v = v_beg; v < v_end; ++v) {
+                        const uint16_t *m2 = dspark_markov_w2_.data() + size_t(v) * MR;
+#if defined(__AVX2__) && defined(__FMA__)
+                        __m256 s0 = _mm256_setzero_ps();
+                        __m256 s1 = _mm256_setzero_ps();
+                        __m256 s2 = _mm256_setzero_ps();
+                        __m256 s3 = _mm256_setzero_ps();
+                        for (uint32_t j = 0u; j < MR; j += 32u) {
+                            const __m256 w0 = bf16x8_to_f32(_mm_loadu_si128(reinterpret_cast<const __m128i *>(m2 + j)));
+                            const __m256 w1 = bf16x8_to_f32(_mm_loadu_si128(reinterpret_cast<const __m128i *>(m2 + j + 8u)));
+                            const __m256 w2 = bf16x8_to_f32(_mm_loadu_si128(reinterpret_cast<const __m128i *>(m2 + j + 16u)));
+                            const __m256 w3 = bf16x8_to_f32(_mm_loadu_si128(reinterpret_cast<const __m128i *>(m2 + j + 24u)));
+                            s0 = _mm256_fmadd_ps(w0, _mm256_loadu_ps(in_p + j), s0);
+                            s1 = _mm256_fmadd_ps(w1, _mm256_loadu_ps(in_p + j + 8u), s1);
+                            s2 = _mm256_fmadd_ps(w2, _mm256_loadu_ps(in_p + j + 16u), s2);
+                            s3 = _mm256_fmadd_ps(w3, _mm256_loadu_ps(in_p + j + 24u), s3);
+                        }
+                        const float s = hsum256_ps(_mm256_add_ps(_mm256_add_ps(s0, s1), _mm256_add_ps(s2, s3)));
+#else
+                        float s = 0.0f;
+                        for (uint32_t j = 0u; j < MR; ++j) s += in_p[j] * bf2f(m2[j]);
+#endif
+                        if (s > best_s) {
+                            best_s = s;
+                            best_v = int32_t(v);
+                        }
+                    }
+                    ds_best_s_[tid] = (v_beg < v_end) ? best_s : -1.0e30f;
+                    ds_best_v_[tid] = (v_beg < v_end) ? best_v : 0;
+                }
+                {
+                    std::lock_guard<std::mutex> lk(ds_mu_);
+                    ++ds_done_;
+                    if (ds_done_ == ds_workers_.size()) ds_done_cv_.notify_one();
+                }
+            }
+        });
+    }
+}
+
+void LingEngine::shutdown_dspark_pool() {
+    if (!ds_workers_.empty()) {
+        {
+            std::lock_guard<std::mutex> lk(ds_mu_);
+            ds_stop_ = true;
+        }
+        ds_cv_.notify_all();
+        for (auto &t : ds_workers_) {
+            if (t.joinable()) t.join();
+        }
+        ds_workers_.clear();
+    }
+    ds_stop_ = false;
+}
+
+void LingEngine::dspark_target_proj_batch(const float *cats_flat, uint32_t m_rows, float *out_fused_flat) {
     constexpr uint32_t D = LING_FW_DIM;
-
-    // 1. Fuse target tap hidden states [55, 63, 71] via target_proj [4096, 12288] + target_norm + token embedding
-    std::vector<float> cat(3u * D);
-    for (int t = 0; t < 3; ++t) std::memcpy(cat.data() + size_t(t) * D, tap_hidden_[t].data(), D * 4u);
-    std::vector<float> fused(D, 0.0f);
-    for (uint32_t r = 0u; r < D; ++r) {
-        const uint16_t *wr = dspark_target_proj_.data() + size_t(r) * (3u * D);
-        float acc = 0.0f;
-        for (uint32_t c = 0u; c < 3u * D; ++c) acc += bf2f(wr[c]) * cat[c];
-        fused[r] = acc;
+    constexpr uint32_t K = 3u * D;
+    if (ds_workers_.empty()) {
+        for (uint32_t r = 0u; r < D; ++r) {
+            const uint16_t *wr = dspark_target_proj_.data() + size_t(r) * K;
+            float acc[LING_MAX_BATCH]{};
+            for (uint32_t c = 0u; c < K; ++c) {
+                const float wf = bf2f(wr[c]);
+                for (uint32_t m = 0u; m < m_rows; ++m) acc[m] += wf * cats_flat[size_t(m) * K + c];
+            }
+            for (uint32_t m = 0u; m < m_rows; ++m) out_fused_flat[size_t(m) * D + r] = acc[m];
+        }
+        return;
     }
-    double sq = 0.0;
-    for (float v : fused) sq += double(v) * double(v);
-    const float inv = float(1.0 / std::sqrt(sq / double(D) + 1e-6));
-    pread_exact(embed_fd_, uint64_t(committed_next_tok) * D * 2u, embed_row_buf_.data(), D * 2u);
-    std::vector<uint16_t> ds_x(D);
-    for (uint32_t i = 0u; i < D; ++i) {
-        ds_x[i] = f2bf(fused[i] * inv * dspark_target_norm_[i] + bf2f(embed_row_buf_[i]));
+    {
+        std::lock_guard<std::mutex> lk(ds_mu_);
+        ds_op_ = DsPoolOp::TargetProj;
+        ds_in_ = cats_flat;
+        ds_out_ = out_fused_flat;
+        ds_m_rows_ = m_rows;
+        ds_done_ = 0u;
+        ++ds_gen_;
+    }
+    ds_cv_.notify_all();
+    {
+        std::unique_lock<std::mutex> lk(ds_mu_);
+        ds_done_cv_.wait(lk, [&]() { return ds_done_ == ds_workers_.size(); });
+    }
+}
+
+int32_t LingEngine::dspark_markov_argmax(const float *m1f) {
+    constexpr uint32_t MR = LING_DSPARK_MARKOV_RANK;
+    if (ds_workers_.empty()) {
+        int32_t best_v = 0;
+        float best_s = -1.0e30f;
+        for (uint32_t v = 0u; v < vocab_size_; ++v) {
+            const uint16_t *m2 = dspark_markov_w2_.data() + size_t(v) * MR;
+            float s = 0.0f;
+            for (uint32_t j = 0u; j < MR; ++j) s += m1f[j] * bf2f(m2[j]);
+            if (s > best_s) {
+                best_s = s;
+                best_v = int32_t(v);
+            }
+        }
+        return best_v;
+    }
+    {
+        std::lock_guard<std::mutex> lk(ds_mu_);
+        ds_op_ = DsPoolOp::MarkovArgmax;
+        ds_in_ = m1f;
+        ds_out_ = nullptr;
+        ds_m_rows_ = 1u;
+        ds_done_ = 0u;
+        ++ds_gen_;
+    }
+    ds_cv_.notify_all();
+    {
+        std::unique_lock<std::mutex> lk(ds_mu_);
+        ds_done_cv_.wait(lk, [&]() { return ds_done_ == ds_workers_.size(); });
+    }
+    float best_s = -1.0e30f;
+    int32_t best_v = 0;
+    for (size_t tid = 0u; tid < ds_workers_.size(); ++tid) {
+        if (ds_best_s_[tid] > best_s) {
+            best_s = ds_best_s_[tid];
+            best_v = ds_best_v_[tid];
+        }
+    }
+    return best_v;
+}
+
+void LingEngine::advance_dspark_batch(const std::vector<float> (*taps)[3], const int32_t *committed_next_toks,
+                                      uint32_t m_rows, uint32_t start_pos, std::vector<uint16_t> *out_last_ds_x) {
+    if (!has_dspark_ || m_rows == 0u || m_rows > LING_MAX_BATCH) return;
+    constexpr uint32_t D = LING_FW_DIM;
+    constexpr uint32_t K = 3u * D;
+
+    // 1. Fuse all m_rows target tap states [55, 63, 71] via 8-thread AVX2+FMA target_proj [4096, 12288]
+    std::vector<float> cats(size_t(m_rows) * K);
+    for (uint32_t m = 0u; m < m_rows; ++m) {
+        for (int t = 0; t < 3; ++t) {
+            std::memcpy(cats.data() + size_t(m) * K + size_t(t) * D, taps[m][t].data(), D * 4u);
+        }
+    }
+    std::vector<float> fused(size_t(m_rows) * D, 0.0f);
+    dspark_target_proj_batch(cats.data(), m_rows, fused.data());
+
+    std::vector<uint16_t> ds_x(size_t(m_rows) * D);
+    for (uint32_t m = 0u; m < m_rows; ++m) {
+        const float *fm = fused.data() + size_t(m) * D;
+        double sq = 0.0;
+        for (uint32_t i = 0u; i < D; ++i) sq += double(fm[i]) * double(fm[i]);
+        const float inv = float(1.0 / std::sqrt(sq / double(D) + 1e-6));
+        pread_exact(embed_fd_, uint64_t(committed_next_toks[m]) * D * 2u, embed_row_buf_.data(), D * 2u);
+        uint16_t *dst = ds_x.data() + size_t(m) * D;
+        for (uint32_t i = 0u; i < D; ++i) {
+            dst[i] = f2bf(fm[i] * inv * dspark_target_norm_[i] + bf2f(embed_row_buf_[i]));
+        }
     }
 
-    // 2. Run 3 DSpark MLA + 128E top-4 layers (100% resident in GDDR6 -> zero host misses!)
-    for (size_t r = 0u; r < num_chips_; ++r) sess_.write_dram(r, 0u, x_dram_addr_, ds_x.data(), D * 2u);
+    // 2. Run 3 DSpark MLA + 128E top-4 layers (100% resident in GDDR6, batched when m_rows > 1!)
+    for (size_t r = 0u; r < num_chips_; ++r) {
+        sess_.write_dram(r, 0u, x_dram_addr_, ds_x.data(), ds_x.size() * 2u);
+    }
+    const uint32_t fl = (m_rows > 1u) ? m_rows : 0u;
     for (uint32_t dl = 0u; dl < dspark_num_layers_; ++dl) {
         const uint32_t li = dspark_desc_base_ + dl;
-        run_op_all(LING_OP_CSA_LAYER, li, pos);
-        run_op_all(LING_OP_MOE_LAYER, li, pos);
+        run_op_all(LING_OP_CSA_LAYER, li, start_pos, fl);
+        run_op_all(LING_OP_MOE_LAYER, li, start_pos, fl);
     }
-    dspark_pos_ = pos + 1u;
+    dspark_pos_ = start_pos + m_rows;
 
-    if (out_ds_x) {
-        out_ds_x->resize(D);
-        sess_.read_dram(0u, 0u, x_dram_addr_, out_ds_x->data(), D * 2u);
+    if (out_last_ds_x) {
+        out_last_ds_x->resize(D);
+        sess_.read_dram(0u, 0u, x_dram_addr_ + (m_rows - 1u) * D * 2u, out_last_ds_x->data(), D * 2u);
     }
+}
+
+void LingEngine::advance_dspark_state(int32_t committed_next_tok, uint32_t pos, std::vector<uint16_t> *out_ds_x) {
+    if (!has_dspark_ || !taps_valid_) return;
+    advance_dspark_batch(&tap_hidden_, &committed_next_tok, 1u, pos, out_ds_x);
 }
 
 void LingEngine::run_dspark_draft_block(int32_t seed_token, uint32_t pos, float conf_thresh,
@@ -1145,20 +1401,10 @@ void LingEngine::run_dspark_draft_block(int32_t seed_token, uint32_t pos, float 
         const float conf = 1.0f / (1.0f + std::exp(-clogit));
         if (k > 0u && conf < conf_thresh) break;
 
-        // Top-1 next draft token via Markov rank-256 transition score: argmax_v dot(m1[prev], m2[v])
+        // Top-1 next draft token via 8-thread AVX2+FMA Markov rank-256 transition score: argmax_v dot(m1[prev], m2[v])
         float m1f[MR];
         for (uint32_t j = 0u; j < MR; ++j) m1f[j] = bf2f(m1[j]);
-        int32_t best_v = 0;
-        float best_s = -1.0e30f;
-        for (uint32_t v = 0u; v < vocab_size_; ++v) {
-            const uint16_t *m2 = dspark_markov_w2_.data() + size_t(v) * MR;
-            float s = 0.0f;
-            for (uint32_t j = 0u; j < MR; ++j) s += m1f[j] * bf2f(m2[j]);
-            if (s > best_s) {
-                best_s = s;
-                best_v = int32_t(v);
-            }
-        }
+        const int32_t best_v = dspark_markov_argmax(m1f);
         drafts_out.push_back(best_v);
         prev_tok = best_v;
     }
@@ -1198,12 +1444,9 @@ bool LingEngine::spec_step(int32_t last_token_id, uint32_t pos, float conf_thres
             // Sub-millisecond on-device GDDR6 rollback across all KDA & CSA layers!
             run_op_all(LING_OP_RESTORE_RB, num_layers_, uint32_t(local_acc - 1u));
         }
-        // Keep DSpark 3-layer MLA KV cache 100% contiguous across intermediate accepted positions
-        for (size_t s = 0u; s + 1u < local_acc; ++s) {
-            for (int t = 0; t < 3; ++t) tap_hidden_[t] = tap_batch_[s][t];
-            taps_valid_ = true;
-            taps_pos_ = verify_pos + uint32_t(s);
-            advance_dspark_state(y_toks[s], verify_pos + uint32_t(s), nullptr);
+        // Keep DSpark 3-layer MLA KV cache 100% contiguous across intermediate accepted positions (1 batched pass!)
+        if (local_acc > 1u) {
+            advance_dspark_batch(tap_batch_, y_toks, uint32_t(local_acc - 1u), verify_pos, nullptr);
         }
         for (int t = 0; t < 3; ++t) tap_hidden_[t] = tap_batch_[local_acc - 1u][t];
         taps_valid_ = true;
@@ -1275,8 +1518,13 @@ int LingEngine::kv_save_slot(int slot_id, const int32_t *tokens, int n_tokens) {
         sess_.read_dram(0u, 0u, ld.csa_idx_ring_addr, sl.csa_rings[ci].data(), 2304u);
     }
 
-    // Save DSpark KV cache when enabled
+    // Save DSpark KV cache & tap hidden states when enabled
     sl.dspark_pos = has_dspark_ ? dspark_pos_ : 0u;
+    sl.taps_valid = has_dspark_ && taps_valid_;
+    sl.taps_pos = sl.taps_valid ? taps_pos_ : 0u;
+    if (sl.taps_valid) {
+        for (int t = 0; t < 3; ++t) sl.tap_hidden[t] = tap_hidden_[t];
+    }
     if (has_dspark_) {
         for (uint32_t ch = 0u; ch < 8u; ++ch) sl.dspark_kv_ch[ch].resize(dspark_num_layers_);
         for (uint32_t dl = 0u; dl < dspark_num_layers_; ++dl) {
@@ -1337,9 +1585,15 @@ int LingEngine::kv_load_slot(int slot_id) {
             }
         }
         dspark_pos_ = sl.dspark_pos;
+        taps_valid_ = sl.taps_valid;
+        taps_pos_ = sl.taps_pos;
+        if (sl.taps_valid) {
+            for (int t = 0; t < 3; ++t) tap_hidden_[t] = sl.tap_hidden[t];
+        }
+    } else {
+        taps_valid_ = false;
     }
     cur_pos_ = sl.next_pos;
-    taps_valid_ = false;
     return int(sl.tokens.size());
 }
 

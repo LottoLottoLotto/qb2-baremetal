@@ -11,8 +11,11 @@
 #include "ling_fw_common.h"
 #include "tt_qb2_session.h"
 
+#include <condition_variable>
 #include <cstdint>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -37,9 +40,12 @@ struct LingKvSnapshot {
     std::vector<std::vector<uint8_t>> csa_kv_ch[8];   // [csa_i] active rows [0..next_pos) per DRAM ch
     std::vector<std::vector<uint8_t>> csa_blk_ch[8];  // [csa_i] active blocks [0..next_pos/4) per DRAM ch
     std::vector<std::vector<uint8_t>> csa_rings;      // [csa_i] 2,304 B idx_ring
-    // DSpark KV cache snapshot (when enabled)
+    // DSpark KV cache & tap hidden-state snapshot (when enabled)
     uint32_t dspark_pos = 0u;
     std::vector<std::vector<uint8_t>> dspark_kv_ch[8];
+    bool taps_valid = false;
+    uint32_t taps_pos = 0u;
+    std::vector<float> tap_hidden[3];
 };
 
 class LingEngine {
@@ -91,8 +97,14 @@ private:
     void run_op_all(uint32_t op, uint32_t layer_idx, uint32_t pos, uint32_t flags = 0u);
     void capture_kda_rollback_state();
     void restore_kda_rollback_state();
+    void advance_dspark_batch(const std::vector<float> (*taps)[3], const int32_t *committed_next_toks, uint32_t m_rows,
+                              uint32_t start_pos, std::vector<uint16_t> *out_last_ds_x = nullptr);
     void advance_dspark_state(int32_t committed_next_tok, uint32_t pos, std::vector<uint16_t> *out_ds_x = nullptr);
     void run_dspark_draft_block(int32_t seed_token, uint32_t pos, float conf_thresh, std::vector<int32_t> &drafts_out);
+    void start_dspark_pool();
+    void shutdown_dspark_pool();
+    void dspark_target_proj_batch(const float *cats_flat, uint32_t m_rows, float *out_fused_flat);
+    int32_t dspark_markov_argmax(const float *m1f);
 
     TtQb2Session sess_;
     bool opened_ = false;
@@ -147,6 +159,22 @@ private:
     std::vector<uint16_t> dspark_markov_w2_;    // [V, 256] BF16
     std::vector<float> dspark_conf_w_;          // [4352] FP32
     float dspark_conf_b_ = 0.0f;
+
+    // Persistent 8-thread AVX2+FMA host worker pool for DSpark target_proj & markov_w2
+    enum class DsPoolOp : uint8_t { None = 0, TargetProj = 1, MarkovArgmax = 2 };
+    std::vector<std::thread> ds_workers_;
+    std::mutex ds_mu_;
+    std::condition_variable ds_cv_;
+    std::condition_variable ds_done_cv_;
+    bool ds_stop_ = false;
+    uint64_t ds_gen_ = 0u;
+    size_t ds_done_ = 0u;
+    DsPoolOp ds_op_ = DsPoolOp::None;
+    const float *ds_in_ = nullptr;
+    float *ds_out_ = nullptr;
+    uint32_t ds_m_rows_ = 0u;
+    float ds_best_s_[16]{};
+    int32_t ds_best_v_[16]{};
 
     // Fast KDA/conv rollback buffer for bit-exact DSpark rejection rollback
     LingKvSnapshot rollback_snap_;

@@ -5,9 +5,11 @@
 // and inclusionAI/Ling-3.3-flash-dspark on QuietBox 2 (enforces >= 120 GiB free disk margin!).
 #include "ling_pack.h"
 
+#include <cctype>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fcntl.h>
 #include <fstream>
 #include <set>
 #include <string>
@@ -25,11 +27,62 @@ double free_disk_gib(const std::string &path) {
     return double(vfs.f_bavail) * double(vfs.f_frsize) / double(1024.0 * 1024.0 * 1024.0);
 }
 
-bool download_file(const std::string &url, const std::string &dst) {
+std::string prepare_hf_curl_cfg(const std::string &out_dir) {
+    const char *home = std::getenv("HOME");
+    std::string tok_path = (home && home[0]) ? (std::string(home) + "/.cache/huggingface/token")
+                                             : "/home/ttuser/.cache/huggingface/token";
+    std::ifstream in(tok_path);
+    if (!in) return "";
+    std::string tok((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    while (!tok.empty() && std::isspace(static_cast<unsigned char>(tok.back()))) tok.pop_back();
+    size_t lead = 0u;
+    while (lead < tok.size() && std::isspace(static_cast<unsigned char>(tok[lead]))) ++lead;
+    tok.erase(0u, lead);
+    if (tok.empty()) return "";
+
+    const std::string cfg_path = out_dir + "/.curl_hf.cfg";
+    const int fd = ::open(cfg_path.c_str(), O_CREAT | O_WRONLY | O_TRUNC, 0600);
+    if (fd < 0) return "";
+    const std::string line = "header = \"Authorization: Bearer " + tok + "\"\n";
+    size_t done = 0u;
+    while (done < line.size()) {
+        const ssize_t w = ::write(fd, line.data() + done, line.size() - done);
+        if (w <= 0) {
+            ::close(fd);
+            ::unlink(cfg_path.c_str());
+            return "";
+        }
+        done += size_t(w);
+    }
+    ::close(fd);
+    return cfg_path;
+}
+
+bool download_file(const std::string &url, const std::string &dst, const std::string &out_dir, double min_free_gib,
+                   const std::string &curl_cfg) {
     const std::string tmp = dst + ".part";
-    const std::string cmd = "curl -fSL --retry 3 --retry-delay 5 -C - \"" + url + "\" -o \"" + tmp + "\"";
-    if (std::system(cmd.c_str()) != 0) return false;
-    return ::rename(tmp.c_str(), dst.c_str()) == 0;
+    std::string cmd =
+        "curl -fSL --retry 10 --retry-delay 3 --retry-all-errors --connect-timeout 20 --speed-limit 16384 "
+        "--speed-time 45 -C - ";
+    if (!curl_cfg.empty()) cmd += "-K \"" + curl_cfg + "\" ";
+    cmd += "\"" + url + "\" -o \"" + tmp + "\"";
+
+    for (int attempt = 1; attempt <= 30; ++attempt) {
+        if (free_disk_gib(out_dir) < min_free_gib) {
+            std::fprintf(stderr, "[ERROR] Free disk dropped below %.1f GiB safety floor during download!\n",
+                         min_free_gib);
+            return false;
+        }
+        if (std::system(cmd.c_str()) == 0) {
+            return ::rename(tmp.c_str(), dst.c_str()) == 0;
+        }
+        if (attempt < 30) {
+            std::fprintf(stderr, "[ling-pack] Transient download error on attempt %d/30, resuming from .part...\n",
+                         attempt);
+            std::fflush(stderr);
+        }
+    }
+    return false;
 }
 
 std::set<std::string> load_completed(const std::string &path) {
@@ -84,6 +137,13 @@ int main(int argc, char **argv) {
     }
 
     (void)::mkdir(out_dir.c_str(), 0755);
+    const std::string curl_cfg = prepare_hf_curl_cfg(out_dir);
+    struct CurlCfgGuard {
+        std::string path;
+        ~CurlCfgGuard() {
+            if (!path.empty()) ::unlink(path.c_str());
+        }
+    } cfg_guard{curl_cfg};
     const std::string done_path = out_dir + "/completed_shards.txt";
     std::set<std::string> done = load_completed(done_path);
 
@@ -102,7 +162,7 @@ int main(int argc, char **argv) {
         if (::stat(dst.c_str(), &st) == 0 && st.st_size > 0) continue;
         std::printf("[ling-pack] Downloading metadata: %s\n", mf.c_str());
         std::fflush(stdout);
-        if (!download_file(base_url + mf, dst)) {
+        if (!download_file(base_url + mf, dst, out_dir, min_free_gib, curl_cfg)) {
             std::fprintf(stderr, "[ERROR] Failed downloading %s\n", mf.c_str());
             return 1;
         }
@@ -116,11 +176,12 @@ int main(int argc, char **argv) {
             std::fprintf(stderr, "[ERROR] Free disk %.1f GiB < %.1f GiB safety floor!\n", avail, min_free_gib);
             return 1;
         }
-        (void)download_file(dspark_url + "config.json", out_dir + "/dspark_config.json");
+        (void)download_file(dspark_url + "config.json", out_dir + "/dspark_config.json", out_dir, min_free_gib,
+                            curl_cfg);
         const std::string tmp_draft = out_dir + "/_tmp_dspark.safetensors";
         std::printf("[ling-pack] Downloading inclusionAI/Ling-3.3-flash-dspark/draft_model.safetensors...\n");
         std::fflush(stdout);
-        if (!download_file(dspark_url + "draft_model.safetensors", tmp_draft)) {
+        if (!download_file(dspark_url + "draft_model.safetensors", tmp_draft, out_dir, min_free_gib, curl_cfg)) {
             std::fprintf(stderr, "[ERROR] Failed downloading draft_model.safetensors\n");
             return 1;
         }
@@ -159,7 +220,7 @@ int main(int argc, char **argv) {
         const std::string tmp_shard = out_dir + "/_tmp_shard.safetensors";
         std::printf("[ling-pack] [%u/53] Downloading %s (free=%.1f GiB)...\n", s, fname, avail);
         std::fflush(stdout);
-        if (!download_file(base_url + sname, tmp_shard)) {
+        if (!download_file(base_url + sname, tmp_shard, out_dir, min_free_gib, curl_cfg)) {
             std::fprintf(stderr, "[ERROR] Failed downloading %s\n", fname);
             return 1;
         }
