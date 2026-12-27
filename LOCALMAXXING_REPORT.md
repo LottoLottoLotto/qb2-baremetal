@@ -1,7 +1,7 @@
 # QuietBox 2 & P150 LocalMaxxing — Daily Debrief Log
 
 > [!NOTE]
-> **Last Updated:** `2026-12-27T22:55:00Z` | **Repo Copy:** [LOCALMAXXING_REPORT.md](file:///home/ttuser/work/ling-qb2/LOCALMAXXING_REPORT.md)  
+> **Last Updated:** `2026-12-27T23:15:00Z` | **Repo Copy:** [LOCALMAXXING_REPORT.md](file:///home/ttuser/work/ling-qb2/LOCALMAXXING_REPORT.md) | **Live LocalMaxxing Draft (`cmy6gu9e8001rrx01rncc13dd`):** [localmaxxing.com](https://www.localmaxxing.com/en/models/inclusionAI/Ling-3.3-flash/reports/cmy6gu9e8001rrx01rncc13dd)  
 > **Format Rule:** One concise Daily Debrief per calendar day (`3–5` bullets, updated in-place as daily findings land; kept `< 150` lines).
 
 ---
