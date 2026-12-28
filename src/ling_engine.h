@@ -94,6 +94,9 @@ private:
     void forward_batch_internal(const int32_t *token_ids, uint32_t m_rows, uint32_t start_pos, bool save_rb,
                                 bool capture_all_taps, int32_t *out_next_tokens, float *out_last_logits = nullptr,
                                 size_t logits_cap = 0u);
+    int32_t forward_prefill_superchunk(const int32_t *token_ids, uint32_t s_rows, uint32_t start_pos,
+                                       bool is_final_superchunk, float *out_last_logits = nullptr,
+                                       size_t logits_cap = 0u);
     void run_op_all(uint32_t op, uint32_t layer_idx, uint32_t pos, uint32_t flags = 0u);
     void capture_kda_rollback_state();
     void restore_kda_rollback_state();
@@ -152,6 +155,7 @@ private:
     uint32_t max_batch_m_ = 1u;
     std::vector<float> tap_hidden_[3];                          // 3 x [4096] FP32 captured from tap layers
     std::vector<float> tap_batch_[LING_MAX_BATCH][3];           // [M][3][4096] FP32 for batched verify
+    std::vector<float> tap_super_[LING_PREFILL_SUPER_M][3];     // [S][3][4096] FP32 for super-chunk prefill
     std::vector<uint16_t> dspark_target_proj_;  // [4096, 12288] BF16
     std::vector<float> dspark_target_norm_;     // [4096] FP32
     std::vector<float> dspark_final_norm_;      // [4096] FP32

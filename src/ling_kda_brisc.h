@@ -212,7 +212,7 @@ static_assert(sizeof(KdaHeadPack) == 2064u, "KdaHeadPack must be 2064 B (16B ali
 
     // 1. Load residual x[4096] BF16 & input_layernorm[4096] FP32 -> h_norm[4096] BF16
     if (rank == 0u) {
-        noc0_read_sync(c.dram_noc0[0], c.x_dram_addr, kKdaL1X, LING_FW_DIM * 2u);
+        noc0_read_sync(c.dram_noc0[0], ling_x_dram_addr(), kKdaL1X, LING_FW_DIM * 2u);
         noc0_read_sync(c.dram_noc0[0], ld.input_norm_addr, LING_L1_SCRATCH_ADDR, LING_FW_DIM * 4u);
         ling_rmsnorm_bf16_o2((const uint16_t *)kKdaL1X, (const float *)LING_L1_SCRATCH_ADDR,
                              (uint16_t *)kKdaL1HNorm, LING_FW_DIM, 1.0e-6f);
@@ -448,7 +448,7 @@ static_assert(sizeof(KdaHeadPack) == 2064u, "KdaHeadPack must be 2064 B (16B ali
     if (rank == 0u) {
         ling_add_residual_bf16_o2((uint16_t *)kKdaL1X, (const float *)LING_L1_SCRATCH_ADDR, LING_FW_DIM);
         FENCE();
-        noc0_write_sync(c.dram_noc0[0], c.x_dram_addr, kKdaL1X, LING_FW_DIM * 2u);
+        noc0_write_sync(c.dram_noc0[0], ling_x_dram_addr(), kKdaL1X, LING_FW_DIM * 2u);
     }
     sync_chip();
 }

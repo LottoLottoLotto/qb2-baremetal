@@ -252,6 +252,52 @@ static_assert(sizeof(CsaPartial) == 2064u, "CsaPartial must be 2064 B (16B align
     for (uint32_t r = 0u; r < LING_FW_KV_LORA; ++r) ctx_out[r] *= inv_l;
 }
 
+// Double-buffered 6-token ping-pong KV cache reader + online softmax (<= 6 in-flight NOC0 reads < 8 NIU limit!).
+// Overlaps GDDR6 DRAM reads of next 6 tokens 100% with csa_online_softmax_batch_o2 compute on current 6 tokens,
+// preserving exact sequential token order (IEEE-754 bit-exact vs non-overlapped!).
+[[gnu::noinline, gnu::optimize("Os")]] static void csa_attend_range_pingpong(
+    const volatile LingDecodeConfig &c, const volatile LingLayerDesc &ld, const uint32_t *sel_toks,
+    uint32_t t_beg, uint32_t t_end, const float *q_abs, const float *q_rot, uint32_t pp_base,
+    float &m_max, float &l_sum, float *ctx) {
+    if (t_beg >= t_end) return;
+    constexpr uint32_t kPpSub = 6u;
+    constexpr uint32_t kRowB = LING_FW_CSA_KV_DIM * 2u; // 1,152 B (6 * 1,152 = 6,912 B <= 8 KiB slot)
+    const uint32_t vc = c.core_rank & 3u;
+
+    uint32_t cur = 0u;
+    uint32_t i0 = t_beg;
+    uint32_t sub_cur = ((t_end - i0) > kPpSub) ? kPpSub : (t_end - i0);
+    uint32_t rd_target = PHYS_RD32(kNoc0RdResp);
+    for (uint32_t j = 0u; j < sub_cur; ++j) {
+        const uint32_t tok = sel_toks[i0 + j];
+        noc0_read_raw(c.dram_noc0[tok & 7u], ld.csa_kv_cache_addr + (tok >> 3u) * kRowB,
+                      pp_base + cur * 0x2000u + j * kRowB, kRowB, cur, vc);
+        ++rd_target;
+    }
+    while (i0 < t_end) {
+        while ((int32_t)(PHYS_RD32(kNoc0RdResp) - rd_target) < 0 || !noc_id_idle(kNoc0, cur)) {}
+        FENCE();
+        const uint32_t next_i0 = i0 + sub_cur;
+        const uint32_t nxt = cur ^ 1u;
+        uint32_t sub_nxt = 0u;
+        if (next_i0 < t_end) {
+            sub_nxt = ((t_end - next_i0) > kPpSub) ? kPpSub : (t_end - next_i0);
+            rd_target = PHYS_RD32(kNoc0RdResp);
+            for (uint32_t j = 0u; j < sub_nxt; ++j) {
+                const uint32_t tok = sel_toks[next_i0 + j];
+                noc0_read_raw(c.dram_noc0[tok & 7u], ld.csa_kv_cache_addr + (tok >> 3u) * kRowB,
+                              pp_base + nxt * 0x2000u + j * kRowB, kRowB, nxt, vc);
+                ++rd_target;
+            }
+        }
+        csa_online_softmax_batch_o2(q_abs, q_rot, (const uint16_t *)(pp_base + cur * 0x2000u), sub_cur,
+                                    m_max, l_sum, ctx);
+        i0 = next_i0;
+        sub_cur = sub_nxt;
+        cur = nxt;
+    }
+}
+
 [[gnu::noinline, gnu::optimize("Os")]] static void ling_run_csa_layer(uint32_t layer_idx, uint32_t pos) {
     const volatile LingDecodeConfig &c = cfg_ro();
     const volatile LingLayerDesc &ld = layer_desc(layer_idx);
@@ -260,7 +306,7 @@ static_assert(sizeof(CsaPartial) == 2064u, "CsaPartial must be 2064 B (16B align
 
     // 1. Load residual x[4096], input_norm, csa_meta -> h_norm[4096] BF16 -> mcast
     if (rank == 0u) {
-        noc0_read_sync(c.dram_noc0[0], c.x_dram_addr, kCsaL1X, LING_FW_DIM * 2u);
+        noc0_read_sync(c.dram_noc0[0], ling_x_dram_addr(), kCsaL1X, LING_FW_DIM * 2u);
         noc0_read_sync(c.dram_noc0[0], ld.input_norm_addr, LING_L1_SCRATCH_ADDR, LING_FW_DIM * 4u);
         ling_rmsnorm_bf16_o2((const uint16_t *)kCsaL1X, (const float *)LING_L1_SCRATCH_ADDR,
                              (uint16_t *)kCsaL1HNorm, LING_FW_DIM, 1.0e-6f);
@@ -507,7 +553,8 @@ static_assert(sizeof(CsaPartial) == 2064u, "CsaPartial must be 2064 B (16B align
     sync_chip();
 
     // 6. Parallel Per-Head Absorbed Sparse Latent MQA across active cores (16 heads/chip).
-    //    On 120-core silicon (nc >= 112) with n_sel >= 112: 112-core token-sharded online softmax (7 cores/head)!
+    //    On 120-core silicon (nc >= 64): ALWAYS use 64-core 32 KiB w_kc & w_vc slicing for ALL pos >= 0!
+    //    When n_sel >= 112 (nc >= 112): 112-core 7-way token-sharded ping-pong online softmax!
     const auto *sel_buf = (const uint32_t *)kCsaL1SelToks;
     const uint32_t n_sel = sel_buf[0];
     const uint32_t *sel_toks = sel_buf + 1u;
@@ -517,10 +564,11 @@ static_assert(sizeof(CsaPartial) == 2064u, "CsaPartial must be 2064 B (16B align
     constexpr uint32_t kCsaQPackAddr = LING_L1_SCRATCH_ADDR + 0x28000u; // [q_abs[512] | q_rot[64]] = 2,304 B
     constexpr uint32_t kCsaPartBase  = LING_L1_SCRATCH_ADDR + 0x2A000u; // 7 * 2,064 B = 14,448 B
 
-    const bool use_sharded = (nc >= 112u && n_sel >= 112u);
-    if (use_sharded) {
+    const bool slice_wkvc = (nc >= 64u);
+    const bool shard_toks = (nc >= 112u && n_sel >= 112u);
+    if (slice_wkvc) {
         // Phase 6a: 64 cores (16 heads x 4 slices of 32 KiB w_kc) absorb q_pass @ w_kc[h],
-        // then 16 head-lead cores sum 4 partials + RoPE(q_rot) and push [q_abs|q_rot] to 6 helpers.
+        // then 16 head-lead cores sum 4 partials + RoPE(q_rot) into kCsaQPackAddr.
         if (rank < 64u) {
             const uint32_t h = rank & 15u;
             const uint32_t g = rank >> 4u;
@@ -551,64 +599,74 @@ static_assert(sizeof(CsaPartial) == 2064u, "CsaPartial must be 2064 B (16B align
             for (uint32_t d = 0u; d < LING_FW_QK_ROPE; ++d) q_rot[d] = qh_in[LING_FW_QK_NOPE + d];
             csa_apply_interleave_rope64_o2(q_rot, cos32, sin32);
             FENCE();
-            for (uint32_t g = 1u; g < 7u; ++g) {
-                noc0_write_sync(c.all_coords[h + 16u * g], kCsaQPackAddr, kCsaQPackAddr,
-                                (LING_FW_KV_LORA + LING_FW_QK_ROPE) * 4u);
-            }
-        }
-        sync_chip();
-
-        // Phase 6b: 112 cores (16 heads x 7 token shards) run online softmax in 32-token NOC0 batches
-        if (rank < 112u) {
-            const uint32_t h = rank & 15u;
-            const uint32_t g = rank >> 4u;
-            const uint32_t chunk = (n_sel + 6u) / 7u;
-            const uint32_t t_beg = (g * chunk < n_sel) ? (g * chunk) : n_sel;
-            const uint32_t t_end = (t_beg + chunk < n_sel) ? (t_beg + chunk) : n_sel;
-
-            const auto *q_abs = (const float *)kCsaQPackAddr;
-            const float *q_rot = q_abs + LING_FW_KV_LORA;
-            auto *part = (CsaPartial *)(kCsaPartBase + g * uint32_t(sizeof(CsaPartial)));
-            float m_max = -1.0e30f;
-            float l_sum = 0.0f;
-            for (uint32_t r = 0u; r < LING_FW_KV_LORA; ++r) part->ctx[r] = 0.0f;
-
-            for (uint32_t i0 = t_beg; i0 < t_end; i0 += 32u) {
-                const uint32_t sub = ((t_end - i0) > 32u) ? 32u : (t_end - i0);
-                uint32_t rd_i = PHYS_RD32(kNoc0RdResp);
-                for (uint32_t j = 0u; j < sub; ++j) {
-                    const uint32_t t = sel_toks[i0 + j];
-                    noc0_read_chunked(c.dram_noc0[t & 7u], ld.csa_kv_cache_addr + (t >> 3) * (LING_FW_CSA_KV_DIM * 2u),
-                                      LING_L1_SCRATCH_ADDR + j * (LING_FW_CSA_KV_DIM * 2u),
-                                      LING_FW_CSA_KV_DIM * 2u, 0u, rank & 3u, rd_i);
+            if (shard_toks) {
+                for (uint32_t g = 1u; g < 7u; ++g) {
+                    noc0_write_sync(c.all_coords[h + 16u * g], kCsaQPackAddr, kCsaQPackAddr,
+                                    (LING_FW_KV_LORA + LING_FW_QK_ROPE) * 4u);
                 }
-                while ((int32_t)(PHYS_RD32(kNoc0RdResp) - rd_i) < 0 || !noc_id_idle(kNoc0, 0u)) {}
-                FENCE();
-                csa_online_softmax_batch_o2(q_abs, q_rot, (const uint16_t *)LING_L1_SCRATCH_ADDR, sub,
-                                            m_max, l_sum, part->ctx);
-            }
-            part->m_max = m_max;
-            part->l_sum = l_sum;
-            FENCE();
-            if (g > 0u) {
-                const uint32_t dst_p = kCsaPartBase + g * uint32_t(sizeof(CsaPartial));
-                noc0_write_sync(c.all_coords[h], dst_p, dst_p, sizeof(CsaPartial));
             }
         }
         sync_chip();
 
-        // Phase 6c: 16 head-lead cores merge 7 partials -> distribute ctx_merged to 3 helpers ->
-        // 64 cores (16 x 4 slices of 32 KiB w_vc) project V -> 16 head-lead cores sum + gate -> Core 0!
-        if (rank < LING_FW_CSA_HEADS_CHIP) {
-            const uint32_t h = rank;
-            auto *ctx_merged = (float *)kCsaQPackAddr;
-            csa_merge_partials_o2((const CsaPartial *)kCsaPartBase, 7u, ctx_merged);
-            FENCE();
-            for (uint32_t g = 1u; g < 4u; ++g) {
-                noc0_write_sync(c.all_coords[h + 16u * g], kCsaQPackAddr, kCsaQPackAddr, LING_FW_KV_LORA * 4u);
+        // Phase 6b: Ping-pong overlapped online softmax (112-core 7-way when n_sel >= 112, else 16-core direct)
+        if (shard_toks) {
+            if (rank < 112u) {
+                const uint32_t h = rank & 15u;
+                const uint32_t g = rank >> 4u;
+                const uint32_t chunk = (n_sel + 6u) / 7u;
+                const uint32_t t_beg = (g * chunk < n_sel) ? (g * chunk) : n_sel;
+                const uint32_t t_end = (t_beg + chunk < n_sel) ? (t_beg + chunk) : n_sel;
+
+                const auto *q_abs = (const float *)kCsaQPackAddr;
+                const float *q_rot = q_abs + LING_FW_KV_LORA;
+                auto *part = (CsaPartial *)(kCsaPartBase + g * uint32_t(sizeof(CsaPartial)));
+                float m_max = -1.0e30f;
+                float l_sum = 0.0f;
+                for (uint32_t r = 0u; r < LING_FW_KV_LORA; ++r) part->ctx[r] = 0.0f;
+                csa_attend_range_pingpong(c, ld, sel_toks, t_beg, t_end, q_abs, q_rot, LING_L1_SCRATCH_ADDR,
+                                          m_max, l_sum, part->ctx);
+                part->m_max = m_max;
+                part->l_sum = l_sum;
+                FENCE();
+                if (g > 0u) {
+                    const uint32_t dst_p = kCsaPartBase + g * uint32_t(sizeof(CsaPartial));
+                    noc0_write_sync(c.all_coords[h], dst_p, dst_p, sizeof(CsaPartial));
+                }
             }
+            sync_chip();
+            if (rank < LING_FW_CSA_HEADS_CHIP) {
+                const uint32_t h = rank;
+                auto *ctx_merged = (float *)kCsaQPackAddr;
+                csa_merge_partials_o2((const CsaPartial *)kCsaPartBase, 7u, ctx_merged);
+                FENCE();
+                for (uint32_t g = 1u; g < 4u; ++g) {
+                    noc0_write_sync(c.all_coords[h + 16u * g], kCsaQPackAddr, kCsaQPackAddr, LING_FW_KV_LORA * 4u);
+                }
+            }
+            sync_chip();
+        } else {
+            if (rank < LING_FW_CSA_HEADS_CHIP) {
+                const uint32_t h = rank;
+                const auto *q_abs = (const float *)kCsaQPackAddr;
+                const float *q_rot = q_abs + LING_FW_KV_LORA;
+                auto *ctx_tmp = (float *)kCsaPartBase;
+                float m_max = -1.0e30f;
+                float l_sum = 0.0f;
+                for (uint32_t r = 0u; r < LING_FW_KV_LORA; ++r) ctx_tmp[r] = 0.0f;
+                csa_attend_range_pingpong(c, ld, sel_toks, 0u, n_sel, q_abs, q_rot, LING_L1_SCRATCH_ADDR,
+                                          m_max, l_sum, ctx_tmp);
+                const float inv_l = (l_sum > 0.0f) ? ds_math::fast_rcp(l_sum) : 0.0f;
+                auto *ctx_out = (float *)kCsaQPackAddr;
+                for (uint32_t r = 0u; r < LING_FW_KV_LORA; ++r) ctx_out[r] = ctx_tmp[r] * inv_l;
+                FENCE();
+                for (uint32_t g = 1u; g < 4u; ++g) {
+                    noc0_write_sync(c.all_coords[h + 16u * g], kCsaQPackAddr, kCsaQPackAddr, LING_FW_KV_LORA * 4u);
+                }
+            }
+            sync_chip();
         }
-        sync_chip();
+
+        // Phase 6c: 64 cores (16 x 4 slices of 32 KiB w_vc) project V -> 16 head-lead cores sum + gate -> Core 0!
         if (rank < 64u) {
             const uint32_t h = rank & 15u;
             const uint32_t g = rank >> 4u;
@@ -659,21 +717,8 @@ static_assert(sizeof(CsaPartial) == 2064u, "CsaPartial must be 2064 B (16B align
             float l_sum = 0.0f;
             auto *ctx = (float *)(LING_L1_SCRATCH_ADDR + 0x28800u);
             for (uint32_t r = 0u; r < LING_FW_KV_LORA; ++r) ctx[r] = 0.0f;
-
-            for (uint32_t i0 = 0u; i0 < n_sel; i0 += 32u) {
-                const uint32_t sub = ((n_sel - i0) > 32u) ? 32u : (n_sel - i0);
-                uint32_t rd_i = PHYS_RD32(kNoc0RdResp);
-                for (uint32_t j = 0u; j < sub; ++j) {
-                    const uint32_t t = sel_toks[i0 + j];
-                    noc0_read_chunked(c.dram_noc0[t & 7u], ld.csa_kv_cache_addr + (t >> 3) * (LING_FW_CSA_KV_DIM * 2u),
-                                      LING_L1_SCRATCH_ADDR + j * (LING_FW_CSA_KV_DIM * 2u),
-                                      LING_FW_CSA_KV_DIM * 2u, 0u, rank & 3u, rd_i);
-                }
-                while ((int32_t)(PHYS_RD32(kNoc0RdResp) - rd_i) < 0 || !noc_id_idle(kNoc0, 0u)) {}
-                FENCE();
-                csa_online_softmax_batch_o2(q_abs, q_rot, (const uint16_t *)LING_L1_SCRATCH_ADDR, sub,
-                                            m_max, l_sum, ctx);
-            }
+            csa_attend_range_pingpong(c, ld, sel_toks, 0u, n_sel, q_abs, q_rot, LING_L1_SCRATCH_ADDR,
+                                      m_max, l_sum, ctx);
             const float inv_l = (l_sum > 0.0f) ? ds_math::fast_rcp(l_sum) : 0.0f;
             for (uint32_t r = 0u; r < LING_FW_KV_LORA; ++r) ctx[r] *= inv_l;
 
@@ -695,7 +740,7 @@ static_assert(sizeof(CsaPartial) == 2064u, "CsaPartial must be 2064 B (16B align
     if (rank == 0u) {
         ling_add_residual_bf16_o2((uint16_t *)kCsaL1X, (const float *)LING_L1_SCRATCH_ADDR, LING_FW_DIM);
         FENCE();
-        noc0_write_sync(c.dram_noc0[0], c.x_dram_addr, kCsaL1X, LING_FW_DIM * 2u);
+        noc0_write_sync(c.dram_noc0[0], ling_x_dram_addr(), kCsaL1X, LING_FW_DIM * 2u);
     }
     sync_chip();
 }

@@ -71,6 +71,9 @@ static inline const volatile LingDecodeConfig &cfg_ro() {
 static inline volatile LingStepMailbox &step_mb() {
     return *(volatile LingStepMailbox *)LING_L1_STEP_MB_ADDR;
 }
+static inline uint32_t ling_x_dram_addr() {
+    return cfg_ro().x_dram_addr + LING_MB_X_ROW_OFF(step_mb().flags) * (LING_FW_DIM * 2u);
+}
 static inline const volatile LingLayerDesc &layer_desc(uint32_t li) {
     return ((const volatile LingLayerDesc *)LING_L1_LAYER_DESC_ADDR)[li];
 }
@@ -977,7 +980,7 @@ static inline void noc1_wait_wr_ack(uint32_t expected_ack, uint32_t id) {
     constexpr uint32_t kStripB = LING_FW_DIM_TILES * 272u; // 69,632 B
 
     if (rank == 0u) {
-        noc0_read_sync(c.dram_noc0[0], c.x_dram_addr, LING_L1_ACT_ADDR, LING_FW_DIM * 2u);
+        noc0_read_sync(c.dram_noc0[0], ling_x_dram_addr(), LING_L1_ACT_ADDR, LING_FW_DIM * 2u);
         noc0_read_sync(c.dram_noc0[0], ld.input_norm_addr, LING_L1_SCRATCH_ADDR, LING_FW_DIM * 4u);
         ling_rmsnorm_bf16_o2((const uint16_t *)LING_L1_ACT_ADDR, (const float *)LING_L1_SCRATCH_ADDR,
                              (uint16_t *)(LING_L1_ACT_ADDR + 0x2000u), LING_FW_DIM, 1.0e-6f);

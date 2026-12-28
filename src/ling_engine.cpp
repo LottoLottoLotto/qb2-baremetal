@@ -198,9 +198,9 @@ void LingEngine::run_op_all(uint32_t op, uint32_t layer_idx, uint32_t pos, uint3
         if (all) return;
         if (!is_silicon_) {
             sess_.sim_clock(16384u);
-        } else if (++spins < 2000u) {
+        } else if (++spins < 16000u) {
 #if defined(__x86_64__)
-            __builtin_ia32_pause();
+            for (int p = 0; p < 16; ++p) __builtin_ia32_pause();
 #endif
         } else {
             usleep(10);
@@ -357,7 +357,7 @@ bool LingEngine::init(const ling_engine_config_t &cfg, std::string *err) {
             return a;
         };
 
-        x_dram_addr_ = alloc_dram(LING_MAX_BATCH * LING_FW_DIM * 2u);
+        x_dram_addr_ = alloc_dram(LING_PREFILL_SUPER_M * LING_FW_DIM * 2u);
         scratch_dram_addr_ = alloc_dram(std::max<uint32_t>(2u << 20, LING_MAX_BATCH * vocab_chip_ * 4u));
 
         // Helper: upload BFP8 tensor from packed 4-chip binary file
@@ -614,6 +614,7 @@ bool LingEngine::init(const ling_engine_config_t &cfg, std::string *err) {
                 for (int t = 0; t < 3; ++t) {
                     tap_hidden_[t].assign(D, 0.0f);
                     for (uint32_t m = 0u; m < LING_MAX_BATCH; ++m) tap_batch_[m][t].assign(D, 0.0f);
+                    for (uint32_t m = 0u; m < LING_PREFILL_SUPER_M; ++m) tap_super_[m][t].assign(D, 0.0f);
                 }
 
                 std::vector<uint32_t> ds_exp_tbls;
@@ -737,9 +738,15 @@ bool LingEngine::init(const ling_engine_config_t &cfg, std::string *err) {
             uint32_t lru_slots = cfg.lru_expert_slots;
             bool prewarm_lru = false;
             if (pinned_slots == 0u && lru_slots == 0u) {
-                // Auto-fit: 50% static-pinned + 50% pre-warmed adaptive GDDR6 LRU across all 68 MoE layers!
-                pinned_slots = max_slots / 2u;
-                lru_slots = max_slots - pinned_slots;
+                if (max_slots >= 1024u) {
+                    // 4-chip silicon auto-fit: ~85% permanently pinned (dropped from DDR5 so ~218 GiB unpinned fits
+                    // 100% in 249.3 GiB host DDR5!) + ~15% pre-warmed adaptive GDDR6 LRU (~1,400 slots).
+                    lru_slots = std::max<uint32_t>(512u, max_slots / 7u);
+                    pinned_slots = max_slots - lru_slots;
+                } else {
+                    pinned_slots = max_slots / 2u;
+                    lru_slots = max_slots - pinned_slots;
+                }
                 prewarm_lru = (lru_slots > 0u);
             } else {
                 if (lru_slots == 0u) lru_slots = 64u;
@@ -1034,14 +1041,162 @@ int32_t LingEngine::decode_step(int32_t token_id, uint32_t pos, float *out_logit
     return tok;
 }
 
+int32_t LingEngine::forward_prefill_superchunk(const int32_t *token_ids, uint32_t s_rows, uint32_t start_pos,
+                                               bool is_final_superchunk, float *out_last_logits, size_t logits_cap) {
+    if (s_rows == 0u || s_rows > LING_PREFILL_SUPER_M) {
+        throw std::runtime_error("forward_prefill_superchunk: invalid s_rows");
+    }
+    constexpr uint32_t D = LING_FW_DIM;
+    std::vector<uint16_t> super_x(size_t(s_rows) * D);
+    for (uint32_t m = 0u; m < s_rows; ++m) {
+        const int32_t tid = token_ids[m];
+        if (tid < 0 || uint32_t(tid) >= vocab_size_) throw std::runtime_error("token_id out of range");
+        pread_exact(embed_fd_, uint64_t(tid) * D * 2u, super_x.data() + size_t(m) * D, D * 2u);
+    }
+    for (size_t r = 0u; r < num_chips_; ++r) {
+        sess_.write_dram(r, 0u, x_dram_addr_, super_x.data(), super_x.size() * 2u);
+    }
+
+    uint32_t c0[LING_PREFILL_SUPER_M]{};
+    uint32_t sub[LING_PREFILL_SUPER_M]{};
+    uint32_t k_chunks = 0u;
+    for (uint32_t off = 0u; off < s_rows;) {
+        const uint32_t take = std::min<uint32_t>(max_batch_m_, s_rows - off);
+        c0[k_chunks] = off;
+        sub[k_chunks] = take;
+        ++k_chunks;
+        off += take;
+    }
+
+    for (uint32_t l = 0u; l < num_layers_; ++l) {
+        const uint32_t attn_op = is_csa_[l] ? LING_OP_CSA_LAYER : LING_OP_KDA_LAYER;
+        for (uint32_t k = 0u; k < k_chunks; ++k) {
+            run_op_all(attn_op, l, start_pos + c0[k], sub[k] | LING_MB_MAKE_X_OFF(c0[k]));
+        }
+        if (!is_moe_[l]) {
+            for (uint32_t k = 0u; k < k_chunks; ++k) {
+                run_op_all(LING_OP_DENSE_FFN, l, start_pos + c0[k], sub[k] | LING_MB_MAKE_X_OFF(c0[k]));
+            }
+        } else {
+            uint32_t miss_k[LING_PREFILL_SUPER_M]{};
+            LingRouterResult miss_rr[LING_PREFILL_SUPER_M]{};
+            LingBatchRouterResult miss_br[LING_PREFILL_SUPER_M]{};
+            uint32_t n_miss_chunks = 0u;
+            uint16_t super_eids[LING_PREFILL_SUPER_M * LING_FW_TOP_K]{};
+            uint32_t n_super = 0u;
+            uint8_t seen_eid[LING_FW_NUM_EXPERTS]{};
+
+            for (uint32_t k = 0u; k < k_chunks; ++k) {
+                run_op_all(LING_OP_MOE_LAYER, l, start_pos + c0[k], sub[k] | LING_MB_MAKE_X_OFF(c0[k]));
+                const uint32_t need_exp = sess_.read_l1_u32(
+                    0u, lead_[0], LING_L1_STEP_MB_ADDR + uint32_t(offsetof(LingStepMailbox, aux0)));
+                if (need_exp != 0u) {
+                    const uint32_t mi = n_miss_chunks++;
+                    miss_k[mi] = k;
+                    if (sub[k] == 1u) {
+                        sess_.read_l1(0u, lead_[0], LING_L1_SCALAR_ADDR, &miss_rr[mi], sizeof(LingRouterResult));
+                        for (uint32_t j = 0u; j < miss_rr[mi].num_active; ++j) {
+                            const uint16_t eid = miss_rr[mi].picks[j];
+                            if (!seen_eid[eid]) {
+                                seen_eid[eid] = 1u;
+                                super_eids[n_super++] = eid;
+                            }
+                        }
+                    } else {
+                        sess_.read_l1(0u, lead_[0], LING_L1_SCALAR_ADDR, &miss_br[mi], sizeof(LingBatchRouterResult));
+                        for (uint32_t u = 0u; u < miss_br[mi].num_unique; ++u) {
+                            const uint16_t eid = miss_br[mi].unique_eids[u];
+                            if (!seen_eid[eid]) {
+                                seen_eid[eid] = 1u;
+                                super_eids[n_super++] = eid;
+                            }
+                        }
+                    }
+                }
+            }
+            if (n_miss_chunks > 0u) {
+                uint32_t super_slots[LING_PREFILL_SUPER_M * LING_FW_TOP_K]{};
+                expert_store_.resolve_and_fetch(sess_, uint32_t(moe_idx_of_layer_[l]), super_eids, n_super, super_slots);
+                uint32_t slot_by_eid[LING_FW_NUM_EXPERTS]{};
+                for (uint32_t u = 0u; u < n_super; ++u) slot_by_eid[super_eids[u]] = super_slots[u];
+                const uint32_t reload_fl = (k_chunks > 1u) ? LING_MB_FLAG_RELOAD_X : 0u;
+                for (uint32_t mi = 0u; mi < n_miss_chunks; ++mi) {
+                    const uint32_t k = miss_k[mi];
+                    if (sub[k] == 1u) {
+                        for (uint32_t j = 0u; j < miss_rr[mi].num_active; ++j) {
+                            miss_rr[mi].exp_slots[j] = slot_by_eid[miss_rr[mi].picks[j]];
+                        }
+                        miss_rr[mi].miss_mask = 0u;
+                        for (size_t r = 0u; r < num_chips_; ++r) {
+                            sess_.write_l1(r, lead_[r], LING_L1_SCALAR_ADDR, &miss_rr[mi], sizeof(LingRouterResult));
+                        }
+                    } else {
+                        for (uint32_t u = 0u; u < miss_br[mi].num_unique; ++u) {
+                            miss_br[mi].unique_slots[u] = slot_by_eid[miss_br[mi].unique_eids[u]];
+                        }
+                        miss_br[mi].miss_mask64 = 0ULL;
+                        for (size_t r = 0u; r < num_chips_; ++r) {
+                            sess_.write_l1(r, lead_[r], LING_L1_SCALAR_ADDR, &miss_br[mi], sizeof(LingBatchRouterResult));
+                        }
+                    }
+                    run_op_all(LING_OP_MOE_EXEC, l, start_pos + c0[k],
+                               sub[k] | reload_fl | LING_MB_MAKE_X_OFF(c0[k]));
+                }
+            }
+        }
+        if (has_dspark_) {
+            for (int t = 0; t < 3; ++t) {
+                if (l == tap_layers_[t]) {
+                    sess_.read_dram(0u, 0u, x_dram_addr_, super_x.data(), super_x.size() * 2u);
+                    for (uint32_t m = 0u; m < s_rows; ++m) {
+                        for (uint32_t d = 0u; d < D; ++d) tap_super_[m][t][d] = bf2f(super_x[size_t(m) * D + d]);
+                    }
+                }
+            }
+        }
+    }
+
+    if (has_dspark_) {
+        for (int t = 0; t < 3; ++t) tap_hidden_[t] = tap_super_[s_rows - 1u][t];
+        taps_valid_ = true;
+        taps_pos_ = start_pos + s_rows - 1u;
+    }
+
+    int32_t best_tok = -1;
+    if (is_final_superchunk) {
+        const uint32_t last_row = s_rows - 1u;
+        run_op_all(LING_OP_FINAL_LM_HEAD, lm_head_desc_idx_, start_pos + last_row,
+                   1u | LING_MB_MAKE_X_OFF(last_row));
+        float best_val = -1.0e30f;
+        best_tok = 0;
+        for (size_t r = 0u; r < num_chips_; ++r) {
+            const uint32_t local_i =
+                sess_.read_l1_u32(r, lead_[r], LING_L1_STEP_MB_ADDR + uint32_t(offsetof(LingStepMailbox, aux0)));
+            const uint32_t vb =
+                sess_.read_l1_u32(r, lead_[r], LING_L1_STEP_MB_ADDR + uint32_t(offsetof(LingStepMailbox, aux1)));
+            float fv = -1.0e30f;
+            std::memcpy(&fv, &vb, 4u);
+            if (fv > best_val) {
+                best_val = fv;
+                best_tok = int32_t(r * vocab_chip_ + local_i);
+            }
+            if (out_last_logits && logits_cap > r * vocab_chip_) {
+                const size_t n_copy = std::min<size_t>(vocab_chip_, logits_cap - r * vocab_chip_);
+                sess_.read_dram(r, 0u, scratch_dram_addr_, out_last_logits + r * vocab_chip_, n_copy * 4u);
+            }
+        }
+    }
+    cur_pos_ = start_pos + s_rows;
+    return best_tok;
+}
+
 int32_t LingEngine::prefill(const int32_t *token_ids, size_t num_tokens, float *out_logits, size_t logits_cap,
                             uint32_t start_pos) {
     if (!token_ids || num_tokens == 0u) return -1;
     const auto t0 = std::chrono::steady_clock::now();
     int32_t last_tok = -1;
-    int32_t next_batch[LING_MAX_BATCH]{};
 
-    // Maintain exact DSpark 3-layer MLA KV continuity across multi-token prefill chunks & prefix-cache boundaries
+    // Maintain exact DSpark 3-layer MLA KV continuity across multi-token super-chunks & prefix-cache boundaries
     bool has_carry = has_dspark_ && (start_pos > 0u) && taps_valid_ && (taps_pos_ + 1u == start_pos) &&
                      (dspark_pos_ == taps_pos_);
     uint32_t carry_pos = has_carry ? taps_pos_ : 0u;
@@ -1050,39 +1205,49 @@ int32_t LingEngine::prefill(const int32_t *token_ids, size_t num_tokens, float *
         for (int t = 0; t < 3; ++t) carry_tap[t] = tap_hidden_[t];
     }
 
+    const uint32_t super_m_cap = std::min<uint32_t>(
+        LING_PREFILL_SUPER_M,
+        (num_moe_layers_ > 0u)
+            ? std::max<uint32_t>(max_batch_m_, expert_store_.stats().lru_capacity / LING_FW_TOP_K)
+            : LING_PREFILL_SUPER_M);
+
     size_t i = 0u;
     while (i < num_tokens) {
-        const uint32_t sub = uint32_t(std::min<size_t>(max_batch_m_, num_tokens - i));
-        const bool is_last = (i + sub == num_tokens);
-        forward_batch_internal(token_ids + i, sub, start_pos + uint32_t(i), false, has_dspark_, next_batch,
-                               is_last ? out_logits : nullptr, is_last ? logits_cap : 0u);
+        const uint32_t s_rows = uint32_t(std::min<size_t>(super_m_cap, num_tokens - i));
+        const bool is_last = (i + s_rows == num_tokens);
+        const int32_t tok = forward_prefill_superchunk(
+            token_ids + i, s_rows, start_pos + uint32_t(i), is_last,
+            is_last ? out_logits : nullptr, is_last ? logits_cap : 0u);
+        if (is_last) last_tok = tok;
+
         if (has_dspark_) {
-            std::vector<float> ds_taps[LING_MAX_BATCH][3];
-            int32_t ds_next[LING_MAX_BATCH]{};
-            uint32_t ds_m = 0u;
+            std::vector<float> ds_taps[LING_PREFILL_SUPER_M + 1u][3];
+            int32_t ds_next[LING_PREFILL_SUPER_M + 1u]{};
+            uint32_t ds_total = 0u;
             const uint32_t ds_pos0 = has_carry ? carry_pos : (start_pos + uint32_t(i));
             if (has_carry) {
                 for (int t = 0; t < 3; ++t) ds_taps[0][t] = std::move(carry_tap[t]);
                 ds_next[0] = token_ids[i];
-                ds_m = 1u;
+                ds_total = 1u;
                 has_carry = false;
             }
-            for (uint32_t m = 0u; m + 1u < sub; ++m) {
-                for (int t = 0; t < 3; ++t) ds_taps[ds_m][t] = tap_batch_[m][t];
-                ds_next[ds_m] = token_ids[i + m + 1u];
-                ++ds_m;
+            for (uint32_t m = 0u; m + 1u < s_rows; ++m) {
+                for (int t = 0; t < 3; ++t) ds_taps[ds_total][t] = tap_super_[m][t];
+                ds_next[ds_total] = token_ids[i + m + 1u];
+                ++ds_total;
             }
-            if (ds_m > 0u) {
-                advance_dspark_batch(ds_taps, ds_next, ds_m, ds_pos0, nullptr);
+            for (uint32_t off = 0u; off < ds_total;) {
+                const uint32_t ds_sub = std::min<uint32_t>(LING_MAX_BATCH, ds_total - off);
+                advance_dspark_batch(&ds_taps[off], ds_next + off, ds_sub, ds_pos0 + off, nullptr);
+                off += ds_sub;
             }
             if (!is_last) {
-                for (int t = 0; t < 3; ++t) carry_tap[t] = tap_batch_[sub - 1u][t];
-                carry_pos = start_pos + uint32_t(i + sub - 1u);
+                for (int t = 0; t < 3; ++t) carry_tap[t] = tap_super_[s_rows - 1u][t];
+                carry_pos = start_pos + uint32_t(i + s_rows - 1u);
                 has_carry = true;
             }
         }
-        last_tok = next_batch[sub - 1u];
-        i += sub;
+        i += s_rows;
     }
     const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     if (sec > 0.0) last_prefill_tps_ = double(num_tokens) / sec;

@@ -281,7 +281,7 @@ constexpr uint32_t kMoeL1ExpTbl    = LING_L1_ACT_ADDR + 0x14000u;
     if (rank == 0u) {
         ling_add_residual_bf16_o2((uint16_t *)kMoeL1X, (const float *)kMoeL1Acc, LING_FW_DIM);
         FENCE();
-        noc0_write_sync(c.dram_noc0[0], c.x_dram_addr, kMoeL1X, LING_FW_DIM * 2u);
+        noc0_write_sync(c.dram_noc0[0], ling_x_dram_addr(), kMoeL1X, LING_FW_DIM * 2u);
     }
     sync_chip();
 }
@@ -298,7 +298,7 @@ constexpr uint32_t kMoeL1ExpTbl    = LING_L1_ACT_ADDR + 0x14000u;
 
     // 1. Load residual x[4096] & post_attention_layernorm -> h_norm[4096] BF16 -> mcast
     if (rank == 0u) {
-        noc0_read_sync(c.dram_noc0[0], c.x_dram_addr, kMoeL1X, LING_FW_DIM * 2u);
+        noc0_read_sync(c.dram_noc0[0], ling_x_dram_addr(), kMoeL1X, LING_FW_DIM * 2u);
         noc0_read_sync(c.dram_noc0[0], ld.post_norm_addr, LING_L1_SCRATCH_ADDR, LING_FW_DIM * 4u);
         ling_rmsnorm_bf16_o2((const uint16_t *)kMoeL1X, (const float *)LING_L1_SCRATCH_ADDR,
                              (uint16_t *)kMoeL1HNorm, LING_FW_DIM, 1.0e-6f);
@@ -349,7 +349,17 @@ constexpr uint32_t kMoeL1ExpTbl    = LING_L1_ACT_ADDR + 0x14000u;
 // Phase 2 after host resolves cold-miss expert slots in LingRouterResult::exp_slots[] on Lead Core 0.
 [[gnu::noinline, gnu::optimize("Os")]] static void ling_run_moe_exec(uint32_t layer_idx) {
     const volatile LingDecodeConfig &c = cfg_ro();
+    const volatile LingLayerDesc &ld = layer_desc(layer_idx);
+    const bool reload_x = (step_mb().flags & LING_MB_FLAG_RELOAD_X) != 0u;
     if (c.core_rank == 0u) {
+        if (reload_x) {
+            noc0_read_sync(c.dram_noc0[0], ling_x_dram_addr(), kMoeL1X, LING_FW_DIM * 2u);
+            noc0_read_sync(c.dram_noc0[0], ld.post_norm_addr, LING_L1_SCRATCH_ADDR, LING_FW_DIM * 4u);
+            ling_rmsnorm_bf16_o2((const uint16_t *)kMoeL1X, (const float *)LING_L1_SCRATCH_ADDR,
+                                 (uint16_t *)kMoeL1HNorm, LING_FW_DIM, 1.0e-6f);
+            FENCE();
+            noc0_mcast_all(kMoeL1HNorm, kMoeL1HNorm, LING_FW_DIM * 2u, false);
+        }
         noc0_mcast_all(LING_L1_SCALAR_ADDR, LING_L1_SCALAR_ADDR, sizeof(LingRouterResult), false);
         step_mb().aux0 = 0u;
         step_mb().aux1 = 0u;
@@ -370,7 +380,7 @@ constexpr uint32_t kMoeL1ExpTbl    = LING_L1_ACT_ADDR + 0x14000u;
     constexpr uint32_t kDenseHMid  = LING_L1_ACT_ADDR + 0x0F000u; //  5,120 B
 
     if (rank == 0u) {
-        noc0_read_sync(c.dram_noc0[0], c.x_dram_addr, kMoeL1X, LING_FW_DIM * 2u);
+        noc0_read_sync(c.dram_noc0[0], ling_x_dram_addr(), kMoeL1X, LING_FW_DIM * 2u);
         noc0_read_sync(c.dram_noc0[0], ld.post_norm_addr, LING_L1_SCRATCH_ADDR, LING_FW_DIM * 4u);
         ling_rmsnorm_bf16_o2((const uint16_t *)kMoeL1X, (const float *)LING_L1_SCRATCH_ADDR,
                              (uint16_t *)kMoeL1HNorm, LING_FW_DIM, 1.0e-6f);
@@ -391,7 +401,7 @@ constexpr uint32_t kMoeL1ExpTbl    = LING_L1_ACT_ADDR + 0x14000u;
     if (rank == 0u) {
         ling_add_residual_bf16_o2((uint16_t *)kMoeL1X, (const float *)kMoeL1Acc, LING_FW_DIM);
         FENCE();
-        noc0_write_sync(c.dram_noc0[0], c.x_dram_addr, kMoeL1X, LING_FW_DIM * 2u);
+        noc0_write_sync(c.dram_noc0[0], ling_x_dram_addr(), kMoeL1X, LING_FW_DIM * 2u);
     }
     sync_chip();
 }

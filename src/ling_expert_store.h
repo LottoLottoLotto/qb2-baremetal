@@ -10,6 +10,7 @@
 #include "ling_config.h"
 #include "tt_qb2_session.h"
 
+#include <atomic>
 #include <condition_variable>
 #include <cstdint>
 #include <list>
@@ -78,9 +79,9 @@ private:
         uint32_t dram_addr = 0u;
     };
 
-    void start_pool();
+    void start_pool(bool is_silicon);
     void shutdown_pool();
-    void upload_batch(TtQb2Session &sess, const UploadJob *jobs, size_t n_jobs);
+    void upload_batch(TtQb2Session &sess, const UploadJob *jobs, size_t n_jobs, bool drop_host_cache);
 
     LingExpertStoreConfig cfg_{};
     int fd_ = -1;
@@ -102,9 +103,10 @@ private:
     std::unordered_map<uint32_t, std::list<LruEntry>::iterator> lru_map_;
     LingExpertStoreStats stats_{};
 
-    // Single-chip reusable staging buffers (zero per-miss heap allocs)
+    // Single-chip reusable staging buffers (zero per-miss heap allocs or per-expert memsets)
     std::vector<uint8_t> raw1_;
-    std::vector<uint8_t> ch_buf1_;
+    std::vector<uint8_t> ch_buf1_03_;
+    std::vector<uint8_t> ch_buf1_47_;
 
     // Persistent multi-chip worker pool (zero per-miss thread spawns or heap allocs)
     std::vector<std::thread> workers_;
@@ -112,8 +114,10 @@ private:
     std::condition_variable pool_cv_;
     std::condition_variable pool_done_cv_;
     bool pool_stop_ = false;
+    bool pool_work_steal_ = false;
     uint64_t pool_gen_ = 0u;
     uint32_t pool_done_ = 0u;
+    std::atomic<size_t> pool_next_item_{0u};
     TtQb2Session *pool_sess_ = nullptr;
     const UploadJob *pool_jobs_ = nullptr;
     size_t pool_njobs_ = 0u;

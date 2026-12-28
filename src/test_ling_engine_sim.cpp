@@ -323,7 +323,7 @@ int main(int argc, char **argv) {
     cfg.num_chips = 1u;
     cfg.max_context = 256u;
     cfg.pinned_expert_slots = 12u; // Only 4 experts/MoE layer pinned -> forces cold DDR5 misses on experts 400..511!
-    cfg.lru_expert_slots = 64u;    // Enables full M<=8 batched prefill & M<=6 parallel DSpark verify on libttsim.so!
+    cfg.lru_expert_slots = 128u;   // Enables M<=16 layer-major super-chunk prefill (K_chunks=2 coalesced MoE!) on libttsim.so!
     cfg.use_sim = 1u;
     cfg.enable_dspark = 1u;
     cfg.max_kv_slots = 4;
@@ -465,6 +465,29 @@ int main(int argc, char **argv) {
         std::printf("  [Multi-Chunk Prefix+DSpark] cached=%d/9 accepted=%zu tok0=%d bit_exact=%d\n",
                     c1, ps_acc, ps_out[0], pc_spec_ok ? 1 : 0);
         check(pc_spec_ok, "Multi-chunk (>8 tok) prefix-cached prefill + DSpark spec_step 100% bit-exact vs greedy");
+    }
+
+    // 5. Layer-Major Super-Chunk Prefill (12 tokens = 8+4 K_chunks=2 coalesced MoE + RELOAD_X + single final LM_HEAD)
+    //    vs 12 x sequential decode_step -> must be 100% bit-exact (max_diff == 0.0f)!
+    {
+        const int32_t sc_prompt[12] = {10, 20, 30, 40, 11, 21, 31, 41, 12, 50, 13, 60};
+        check(ling_engine_reset(eng) == LING_OK, "Reset before super-chunk prefill parity test");
+        std::vector<float> logits_super(1024u, 0.0f);
+        check(ling_engine_prefill(eng, sc_prompt, 12u, logits_super.data(), logits_super.size()) == LING_OK,
+              "12-token layer-major super-chunk prefill (8+4 coalesced)");
+
+        check(ling_engine_reset(eng) == LING_OK, "Reset before 12x sequential decode reference");
+        std::vector<float> logits_seq(1024u, 0.0f);
+        for (uint32_t t = 0u; t < 12u; ++t) {
+            check(ling_engine_decode_step(eng, sc_prompt[t], t,
+                                          (t == 11u) ? logits_seq.data() : nullptr,
+                                          (t == 11u) ? logits_seq.size() : 0u) == LING_OK,
+                  "Sequential decode ref step");
+        }
+        float sc_md = 0.0f;
+        const double sc_pcc = calc_pcc(logits_seq, logits_super, &sc_md);
+        std::printf("  [Super-Chunk Prefill 12 tok (8+4 coalesced)] pcc=%.6f max_diff=%.6f\n", sc_pcc, sc_md);
+        check(sc_pcc >= 0.999999 && sc_md == 0.0f, "Super-chunk 12-token prefill 100% bit-exact vs 12 x decode_step");
     }
 
     ling_engine_destroy(eng);

@@ -56,10 +56,14 @@
 #define LING_OP_RESTORE_RB    7u // Restore on-device GDDR6 rollback slot `pos` across layers [0..layer_idx)
 #define LING_OP_STOP          0xDEAD0001u
 
-#define LING_MAX_BATCH        8u
-#define LING_MAX_RB_SLOTS     5u
-#define LING_MB_M_ROWS(fl)    (((fl) & 0xFFu) ? ((fl) & 0xFFu) : 1u)
-#define LING_MB_FLAG_SAVE_RB  (1u << 8)
+#define LING_MAX_BATCH          8u
+#define LING_PREFILL_SUPER_M    32u
+#define LING_MAX_RB_SLOTS       5u
+#define LING_MB_M_ROWS(fl)      (((fl) & 0xFFu) ? ((fl) & 0xFFu) : 1u)
+#define LING_MB_FLAG_SAVE_RB    (1u << 8)
+#define LING_MB_FLAG_RELOAD_X   (1u << 10)
+#define LING_MB_X_ROW_OFF(fl)   (((fl) >> 16u) & 0xFFFFu)
+#define LING_MB_MAKE_X_OFF(r)   (uint32_t(r) << 16u)
 
 // Worker opcodes (NCRISC/TRISC0/1/2)
 #define LING_WCMD_NOP        0u

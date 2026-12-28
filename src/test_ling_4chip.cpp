@@ -947,6 +947,41 @@ int main(int argc, char **argv) {
         std::printf("  [4-Chip CSA pos=2055 (64 heads, 514>512 blks)] PCC=%.6f max_diff=%.5f | %.1f us (%u cyc) | 4chip_eq=%d\n",
                     pcc, md, us_csa, cyc_csa, eq4 ? 1 : 0);
         check(pcc >= 0.9995, "4-Chip CSA Sparse MLA + 4:1 Indexer PCC >= 0.9995");
+
+        // [TEST B2] 4-Chip M=4 Batched CSA at pos0=2052..2055 (514>512 blks, Load-Once w_kc/w_vc + ping-pong KV) vs 4 x M=1!
+        std::vector<uint16_t> csa_in_m4(4u * D);
+        std::vector<uint16_t> csa_seq_out[4];
+        double us_csa_m1_sum = 0.0;
+        for (uint32_t m = 0u; m < 4u; ++m) {
+            auto xm = rand_vec(D, 0.5f);
+            for (uint32_t i = 0u; i < D; ++i) csa_in_m4[size_t(m) * D + i] = f2bf(xm[i]);
+            for (size_t r = 0u; r < 4u; ++r) {
+                sess.write_dram(r, 0u, x_dram, csa_in_m4.data() + size_t(m) * D, D * 2u);
+            }
+            us_csa_m1_sum += run_op_4chip(sess, lead, step_seq, LING_OP_CSA_LAYER, 7u, 2052u + m);
+            csa_seq_out[m].resize(D);
+            sess.read_dram(0u, 0u, x_dram, csa_seq_out[m].data(), D * 2u);
+        }
+        for (size_t r = 0u; r < 4u; ++r) sess.write_dram(r, 0u, x_dram, csa_in_m4.data(), csa_in_m4.size() * 2u);
+        uint32_t cyc_bcsa = 0u;
+        const double us_bcsa = run_op_4chip(sess, lead, step_seq, LING_OP_CSA_LAYER, 7u, 2052u, &cyc_bcsa, 4u);
+        std::vector<uint16_t> bcsa_bf[4];
+        for (size_t r = 0u; r < 4u; ++r) {
+            bcsa_bf[r].resize(4u * D);
+            sess.read_dram(r, 0u, x_dram, bcsa_bf[r].data(), 4u * D * 2u);
+        }
+        const bool bceq4 = (bcsa_bf[1] == bcsa_bf[0] && bcsa_bf[2] == bcsa_bf[0] && bcsa_bf[3] == bcsa_bf[0]);
+        float bcsa_diff = 0.0f;
+        for (uint32_t m = 0u; m < 4u; ++m) {
+            for (uint32_t i = 0u; i < D; ++i) {
+                const float d = std::fabs(bf2f(bcsa_bf[0][size_t(m) * D + i]) - bf2f(csa_seq_out[m][i]));
+                if (d > bcsa_diff) bcsa_diff = d;
+            }
+        }
+        std::printf("  [TEST B2 4-Chip CSA M=4 Batch pos=2052..2055] max_diff_vs_M1=%.6f | %.1f us (%.1f us/tok, %.2fx speedup) | 4chip_eq=%d\n",
+                    bcsa_diff, us_bcsa, us_bcsa / 4.0, us_csa_m1_sum / us_bcsa, bceq4 ? 1 : 0);
+        check(bceq4, "4-Chip CSA M=4 Batch bit-exact across all 4 chips");
+        check(bcsa_diff == 0.0f, "4-Chip CSA M=4 Batch bit-exact vs 4 x M=1 (max_diff == 0.0)");
     }
 
     // =========================================================================

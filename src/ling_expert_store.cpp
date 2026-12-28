@@ -46,8 +46,9 @@ uint32_t align64(uint32_t v) noexcept { return (v + 63u) & ~63u; }
 
 // Striped per-channel layout for one K-BFP4 expert on one chip (matches ling_moe_brisc.h!):
 //   w1_off = 0, w3_off = w13_ch_b, w2_off = 2 * w13_ch_b, scales_off (ch0) = 2 * w13_ch_b + w2_ch_b.
+// Uses pre-zeroed ch_buf_03 (ch 0..3) and ch_buf_47 (ch 4..7) so zero per-expert memset is needed!
 void stage_kbfp4_expert_chip(TtQb2Session &sess, size_t chip, uint32_t slot_dram_addr, const uint8_t *chip_raw,
-                             std::vector<uint8_t> &ch_buf) {
+                             std::vector<uint8_t> &ch_buf_03, std::vector<uint8_t> &ch_buf_47) {
     const uint8_t *w1_src = chip_raw;
     const uint8_t *w3_src = w1_src + LING_EXP_W13_CHIP_B;
     const uint8_t *w2_src = w3_src + LING_EXP_W13_CHIP_B;
@@ -55,31 +56,26 @@ void stage_kbfp4_expert_chip(TtQb2Session &sess, size_t chip, uint32_t slot_dram
     const uint8_t *au_src = ag_src + kExpMH * 4u;
     const uint8_t *ad_src = au_src + kExpMH * 4u;
 
-    if (ch_buf.size() < kExpChTotal + kExpScB) ch_buf.resize(kExpChTotal + kExpScB, 0u);
     for (uint32_t ch = 0u; ch < 8u; ++ch) {
-        // Channels 4..7 have only 2 w1/w3 strips instead of 3: zero the tail strip slot cleanly.
-        if (ch >= 4u) {
-            std::memset(ch_buf.data() + 2u * kExpW13StripB, 0, kExpW13StripB);
-            std::memset(ch_buf.data() + kExpW13ChB + 2u * kExpW13StripB, 0, kExpW13StripB);
-        }
+        uint8_t *dst = (ch < 4u) ? ch_buf_03.data() : ch_buf_47.data();
         for (uint32_t s = ch; s < kExpW13Strips; s += 8u) {
             const size_t dst_off = size_t(s >> 3u) * kExpW13StripB;
-            std::memcpy(ch_buf.data() + dst_off, w1_src + size_t(s) * kExpW13StripB, kExpW13StripB);
-            std::memcpy(ch_buf.data() + kExpW13ChB + dst_off, w3_src + size_t(s) * kExpW13StripB, kExpW13StripB);
+            std::memcpy(dst + dst_off, w1_src + size_t(s) * kExpW13StripB, kExpW13StripB);
+            std::memcpy(dst + kExpW13ChB + dst_off, w3_src + size_t(s) * kExpW13StripB, kExpW13StripB);
         }
         for (uint32_t s = ch; s < kExpW2Strips; s += 8u) {
             const size_t dst_off = 2u * kExpW13ChB + size_t(s >> 3u) * kExpW2StripB;
-            std::memcpy(ch_buf.data() + dst_off, w2_src + size_t(s) * kExpW2StripB, kExpW2StripB);
+            std::memcpy(dst + dst_off, w2_src + size_t(s) * kExpW2StripB, kExpW2StripB);
         }
         size_t wr_bytes = kExpChTotal;
         if (ch == 0u) {
-            uint8_t *sc = ch_buf.data() + kExpChTotal;
+            uint8_t *sc = dst + kExpChTotal;
             std::memcpy(sc, ag_src, kExpMH * 4u);
             std::memcpy(sc + kExpMH * 4u, au_src, kExpMH * 4u);
             std::memcpy(sc + kExpMH * 8u, ad_src, kExpD * 4u);
             wr_bytes = kExpChTotal + kExpScB;
         }
-        sess.write_dram(chip, ch, slot_dram_addr, ch_buf.data(), wr_bytes);
+        sess.write_dram(chip, ch, slot_dram_addr, dst, wr_bytes);
     }
 }
 
@@ -93,21 +89,27 @@ LingExpertStore::~LingExpertStore() {
     }
 }
 
-void LingExpertStore::start_pool() {
+void LingExpertStore::start_pool(bool is_silicon) {
     shutdown_pool();
     if (cfg_.num_chips <= 1u) {
         raw1_.resize(LING_EXP_COMPACT_CHIP_B);
-        ch_buf1_.assign(kExpChTotal + kExpScB, 0u);
+        ch_buf1_03_.assign(kExpChTotal + kExpScB, 0u);
+        ch_buf1_47_.assign(kExpChTotal, 0u);
         return;
     }
     pool_stop_ = false;
+    pool_work_steal_ = is_silicon;
     pool_gen_ = 0u;
     pool_done_ = 0u;
-    workers_.reserve(cfg_.num_chips);
-    for (size_t r = 0u; r < cfg_.num_chips; ++r) {
-        workers_.emplace_back([this, r]() {
+    const uint32_t n_thr =
+        is_silicon ? std::min<uint32_t>(8u, std::max<uint32_t>(cfg_.num_chips, std::thread::hardware_concurrency()))
+                   : cfg_.num_chips;
+    workers_.reserve(n_thr);
+    for (uint32_t tid = 0u; tid < n_thr; ++tid) {
+        workers_.emplace_back([this, tid]() {
             std::vector<uint8_t> chip_raw(LING_EXP_COMPACT_CHIP_B);
-            std::vector<uint8_t> ch_buf(kExpChTotal + kExpScB, 0u);
+            std::vector<uint8_t> ch_buf_03(kExpChTotal + kExpScB, 0u);
+            std::vector<uint8_t> ch_buf_47(kExpChTotal, 0u);
             uint64_t seen_gen = 0u;
             for (;;) {
                 const UploadJob *jobs = nullptr;
@@ -123,15 +125,35 @@ void LingExpertStore::start_pool() {
                     sess = pool_sess_;
                 }
                 std::string local_err;
-                for (size_t j = 0u; j < njobs; ++j) {
-                    const uint64_t off =
-                        uint64_t(jobs[j].global_eid) * LING_EXP_COMPACT_4CHIP_B + uint64_t(r) * LING_EXP_COMPACT_CHIP_B;
-                    if (!pread_exact(fd_, off, chip_raw.data(), chip_raw.size(), &local_err)) break;
-                    try {
-                        stage_kbfp4_expert_chip(*sess, r, jobs[j].dram_addr, chip_raw.data(), ch_buf);
-                    } catch (const std::exception &ex) {
-                        local_err = ex.what();
-                        break;
+                if (pool_work_steal_) {
+                    const size_t total_items = njobs * cfg_.num_chips;
+                    for (;;) {
+                        const size_t item = pool_next_item_.fetch_add(1u, std::memory_order_relaxed);
+                        if (item >= total_items) break;
+                        const size_t j = item / cfg_.num_chips;
+                        const size_t r = item % cfg_.num_chips;
+                        const uint64_t off = uint64_t(jobs[j].global_eid) * LING_EXP_COMPACT_4CHIP_B +
+                                             uint64_t(r) * LING_EXP_COMPACT_CHIP_B;
+                        if (!pread_exact(fd_, off, chip_raw.data(), chip_raw.size(), &local_err)) break;
+                        try {
+                            stage_kbfp4_expert_chip(*sess, r, jobs[j].dram_addr, chip_raw.data(), ch_buf_03, ch_buf_47);
+                        } catch (const std::exception &ex) {
+                            local_err = ex.what();
+                            break;
+                        }
+                    }
+                } else {
+                    const size_t r = tid;
+                    for (size_t j = 0u; j < njobs; ++j) {
+                        const uint64_t off = uint64_t(jobs[j].global_eid) * LING_EXP_COMPACT_4CHIP_B +
+                                             uint64_t(r) * LING_EXP_COMPACT_CHIP_B;
+                        if (!pread_exact(fd_, off, chip_raw.data(), chip_raw.size(), &local_err)) break;
+                        try {
+                            stage_kbfp4_expert_chip(*sess, r, jobs[j].dram_addr, chip_raw.data(), ch_buf_03, ch_buf_47);
+                        } catch (const std::exception &ex) {
+                            local_err = ex.what();
+                            break;
+                        }
                     }
                 }
                 {
@@ -160,7 +182,7 @@ void LingExpertStore::shutdown_pool() {
     pool_stop_ = false;
 }
 
-void LingExpertStore::upload_batch(TtQb2Session &sess, const UploadJob *jobs, size_t n_jobs) {
+void LingExpertStore::upload_batch(TtQb2Session &sess, const UploadJob *jobs, size_t n_jobs, bool drop_host_cache) {
     if (n_jobs == 0u) return;
     if (cfg_.num_chips == 1u) {
         std::string err;
@@ -169,9 +191,11 @@ void LingExpertStore::upload_batch(TtQb2Session &sess, const UploadJob *jobs, si
             if (!pread_exact(fd_, off, raw1_.data(), raw1_.size(), &err)) {
                 throw std::runtime_error("LingExpertStore: " + err);
             }
-            stage_kbfp4_expert_chip(sess, 0u, jobs[j].dram_addr, raw1_.data(), ch_buf1_);
-            (void)::posix_fadvise(fd_, static_cast<off_t>(off), static_cast<off_t>(LING_EXP_COMPACT_4CHIP_B),
-                                  POSIX_FADV_DONTNEED);
+            stage_kbfp4_expert_chip(sess, 0u, jobs[j].dram_addr, raw1_.data(), ch_buf1_03_, ch_buf1_47_);
+            if (drop_host_cache) {
+                (void)::posix_fadvise(fd_, static_cast<off_t>(off), static_cast<off_t>(LING_EXP_COMPACT_4CHIP_B),
+                                      POSIX_FADV_DONTNEED);
+            }
         }
         return;
     }
@@ -182,6 +206,7 @@ void LingExpertStore::upload_batch(TtQb2Session &sess, const UploadJob *jobs, si
         pool_jobs_ = jobs;
         pool_njobs_ = n_jobs;
         pool_done_ = 0u;
+        pool_next_item_.store(0u, std::memory_order_relaxed);
         pool_err_.clear();
         ++pool_gen_;
     }
@@ -191,10 +216,12 @@ void LingExpertStore::upload_batch(TtQb2Session &sess, const UploadJob *jobs, si
         pool_done_cv_.wait(lk, [&]() { return pool_done_ == workers_.size(); });
         if (!pool_err_.empty()) throw std::runtime_error("LingExpertStore: " + pool_err_);
     }
-    // Zero-swap invariant: drop GDDR6-resident expert bytes from host DDR5 page cache immediately!
-    for (size_t j = 0u; j < n_jobs; ++j) {
-        const off_t off = static_cast<off_t>(uint64_t(jobs[j].global_eid) * LING_EXP_COMPACT_4CHIP_B);
-        (void)::posix_fadvise(fd_, off, static_cast<off_t>(LING_EXP_COMPACT_4CHIP_B), POSIX_FADV_DONTNEED);
+    // Only drop permanently GDDR6-pinned experts from host DDR5 page cache; keep unpinned experts hot in DDR5 RAM!
+    if (drop_host_cache) {
+        for (size_t j = 0u; j < n_jobs; ++j) {
+            const off_t off = static_cast<off_t>(uint64_t(jobs[j].global_eid) * LING_EXP_COMPACT_4CHIP_B);
+            (void)::posix_fadvise(fd_, off, static_cast<off_t>(LING_EXP_COMPACT_4CHIP_B), POSIX_FADV_DONTNEED);
+        }
     }
 }
 
@@ -227,7 +254,7 @@ bool LingExpertStore::init(TtQb2Session &sess, const LingExpertStoreConfig &cfg,
     struct stat st{};
     const uint64_t file_bytes = (::fstat(fd_, &st) == 0 && st.st_size > 0) ? uint64_t(st.st_size) : 0u;
     (void)::posix_fadvise(fd_, 0, 0, POSIX_FADV_RANDOM);
-    start_pool();
+    start_pool(sess.is_silicon());
 
     pinned_addr_.assign(total_experts_, 0u);
     const uint32_t n_pin = std::min(cfg_.pinned_slots, total_experts_);
@@ -249,13 +276,13 @@ bool LingExpertStore::init(TtQb2Session &sess, const LingExpertStoreConfig &cfg,
             pending.push_back(UploadJob{geid, addr});
             ++cur_slot;
             if (pending.size() >= 256u) {
-                upload_batch(sess, pending.data(), pending.size());
+                upload_batch(sess, pending.data(), pending.size(), true);
                 pending.clear();
             }
         }
     }
     if (!pending.empty()) {
-        upload_batch(sess, pending.data(), pending.size());
+        upload_batch(sess, pending.data(), pending.size(), true);
         pending.clear();
     }
 
@@ -285,13 +312,13 @@ bool LingExpertStore::init(TtQb2Session &sess, const LingExpertStoreConfig &cfg,
                 pending.push_back(UploadJob{geid, it->dram_addr});
                 ++it;
                 if (pending.size() >= 256u) {
-                    upload_batch(sess, pending.data(), pending.size());
+                    upload_batch(sess, pending.data(), pending.size(), false);
                     pending.clear();
                 }
             }
         }
         if (!pending.empty()) {
-            upload_batch(sess, pending.data(), pending.size());
+            upload_batch(sess, pending.data(), pending.size(), false);
             pending.clear();
         }
     }
@@ -323,9 +350,9 @@ uint32_t LingExpertStore::lookup_slot(uint32_t moe_idx, uint32_t expert_id) cons
 
 uint32_t LingExpertStore::resolve_and_fetch(TtQb2Session &sess, uint32_t moe_idx, const uint16_t *picks,
                                             uint32_t num_picks, uint32_t *out_slots) {
-    constexpr uint32_t kMaxPicks = LING_MAX_BATCH * LING_FW_TOP_K; // 64
+    constexpr uint32_t kMaxPicks = LING_PREFILL_SUPER_M * LING_FW_TOP_K; // 256
     if (num_picks > kMaxPicks) {
-        throw std::runtime_error("LingExpertStore::resolve_and_fetch: num_picks exceeds 64");
+        throw std::runtime_error("LingExpertStore::resolve_and_fetch: num_picks exceeds 256");
     }
     // First pass: mark all hits (touch LRU to prevent evicting any expert in the same batch!)
     uint32_t miss_indices[kMaxPicks];
@@ -371,7 +398,7 @@ uint32_t LingExpertStore::resolve_and_fetch(TtQb2Session &sess, uint32_t moe_idx
         ++stats_.misses;
     }
 
-    upload_batch(sess, jobs, n_miss);
+    upload_batch(sess, jobs, n_miss, false);
 
     // Live GDDR6 exp_table synchronization so future hits on LRU-cached experts run 100% on-device!
     const uint32_t zero = 0u;
