@@ -173,12 +173,14 @@ static_assert(sizeof(KdaHeadPack) == 2064u, "KdaHeadPack must be 2064 B (16B ali
     }
     sync_chip();
 
-    // 2. BFP8 projections q, k, v, f, g ([2048, 4096]/chip) -> lead Core 0 L1
-    ling_mvmul_generic(ld.kda_q_addr, LING_FW_KDA_PROJ_CHIP, LING_FW_DIM, kKdaL1HNorm, kKdaL1Q, false, false, 0u);
-    ling_mvmul_generic(ld.kda_k_addr, LING_FW_KDA_PROJ_CHIP, LING_FW_DIM, kKdaL1HNorm, kKdaL1K, false, false, 0u);
-    ling_mvmul_generic(ld.kda_v_addr, LING_FW_KDA_PROJ_CHIP, LING_FW_DIM, kKdaL1HNorm, kKdaL1V, false, false, 0u);
-    ling_mvmul_generic(ld.kda_f_addr, LING_FW_KDA_PROJ_CHIP, LING_FW_DIM, kKdaL1HNorm, kKdaL1F, false, false, 0u);
-    ling_mvmul_generic(ld.kda_g_addr, LING_FW_KDA_PROJ_CHIP, LING_FW_DIM, kKdaL1HNorm, kKdaL1G, false, false, 0u);
+    // 2. 5-Way Fused BFP8 projections q, k, v, f, g (5 x 128 = 640 strips across 120 cores in 1 launch!)
+    {
+        const uint32_t wb[5] = {ld.kda_q_addr, ld.kda_k_addr, ld.kda_v_addr, ld.kda_f_addr, ld.kda_g_addr};
+        const uint32_t no[5] = {LING_FW_KDA_PROJ_CHIP, LING_FW_KDA_PROJ_CHIP, LING_FW_KDA_PROJ_CHIP,
+                                LING_FW_KDA_PROJ_CHIP, LING_FW_KDA_PROJ_CHIP};
+        const uint32_t ob[5] = {kKdaL1Q, kKdaL1K, kKdaL1V, kKdaL1F, kKdaL1G};
+        ling_mvmul_multi_proj(wb, no, ob, 5u, LING_FW_DIM, 1u, kKdaL1HNorm, 0u);
+    }
 
     // 3. Load metadata & mcast projections.
     //    On 120-core silicon (nc >= 64): only mcast [q,k,v,f,g,meta] (58 KiB vs 208 KiB) and let

@@ -296,9 +296,13 @@ using CsaPartial = LingCsaPartial;
     }
     sync_chip();
 
-    // 2. q_a [1536, 4096] & kv_a [576, 4096] BFP8
-    ling_mvmul_generic(ld.csa_qa_addr, LING_FW_Q_LORA, LING_FW_DIM, kCsaL1HNorm, kCsaL1QLoraF, false, false, 0u);
-    ling_mvmul_generic(ld.csa_kva_addr, LING_FW_CSA_KV_DIM, LING_FW_DIM, kCsaL1HNorm, kCsaL1KvF, false, false, 0u);
+    // 2. 2-Way Fused q_a [1536, 4096] (96 strips) + kv_a [576, 4096] (36 strips) = 132 strips in 1 launch!
+    {
+        const uint32_t wb[2] = {ld.csa_qa_addr, ld.csa_kva_addr};
+        const uint32_t no[2] = {LING_FW_Q_LORA, LING_FW_CSA_KV_DIM};
+        const uint32_t ob[2] = {kCsaL1QLoraF, kCsaL1KvF};
+        ling_mvmul_multi_proj(wb, no, ob, 2u, LING_FW_DIM, 1u, kCsaL1HNorm, 0u);
+    }
 
     // 3. Multi-core BF16 projections: g_proj[16], wk[128], wk_gate[128], weights_proj[32] across all nc cores!
     const uint32_t total_toks = pos + 1u;

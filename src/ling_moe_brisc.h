@@ -430,10 +430,13 @@ constexpr uint32_t kMoeL1ExpTbl    = LING_L1_ACT_ADDR + 0x14000u;
     }
     sync_chip();
 
-    ling_mvmul_generic(ld.shared_w1_addr, LING_FW_DENSE_HIDDEN_CHIP, LING_FW_DIM, kMoeL1HNorm, kDenseW1Out,
-                       false, false, 0u);
-    ling_mvmul_generic(ld.shared_w3_addr, LING_FW_DENSE_HIDDEN_CHIP, LING_FW_DIM, kMoeL1HNorm, kDenseW3Out,
-                       false, false, 0u);
+    // 2-Way Fused gate_proj (160 strips) + up_proj (160 strips) = 320 strips across 120 cores in 1 launch!
+    {
+        const uint32_t wb[2] = {ld.shared_w1_addr, ld.shared_w3_addr};
+        const uint32_t no[2] = {LING_FW_DENSE_HIDDEN_CHIP, LING_FW_DENSE_HIDDEN_CHIP};
+        const uint32_t ob[2] = {kDenseW1Out, kDenseW3Out};
+        ling_mvmul_multi_proj(wb, no, ob, 2u, LING_FW_DIM, 1u, kMoeL1HNorm, 0u);
+    }
     ling_swiglu_parallel(kDenseW1Out, kDenseW3Out, nullptr, nullptr, kDenseHMid, 1u, LING_FW_DENSE_HIDDEN_CHIP,
                          clamp10, true);
 

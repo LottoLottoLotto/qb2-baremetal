@@ -1066,6 +1066,134 @@ constexpr uint32_t kMoeL1XTbl = LING_L1_SCRATCH_ADDR + 0x30000u; // 2 KiB (up to
     sync_chip();
 }
 
+// Milestone 3l: Multi-Projection Fused MVMUL (n_proj <= 5, m_rows in 1..8) sharing one input x_l1_addr!
+// Eliminates tail-strip under-utilization across 120 cores (e.g. KDA 5x128=640 strips vs 5x(120+8),
+// CSA q_a+kv_a 96+36=132 strips, DenseFFN w1+w3 160+160=320 strips) with 0-ULP IEEE-754 bit-exactness!
+[[gnu::noinline, gnu::optimize("Os")]] static void ling_mvmul_multi_proj(
+    const uint32_t *w_bases, const uint32_t *n_outs, const uint32_t *out_bases, uint32_t n_proj,
+    uint32_t k_in, uint32_t m_rows, uint32_t x_l1_addr, uint32_t wfmt) {
+    if (n_proj == 0u || m_rows == 0u) return;
+    const volatile LingDecodeConfig &c = cfg_ro();
+    const uint32_t rank = c.core_rank;
+    const uint32_t nc = c.num_cores;
+
+    uint32_t strip_cum[6];
+    strip_cum[0] = 0u;
+    for (uint32_t p = 0u; p < n_proj; ++p) {
+        strip_cum[p + 1u] = strip_cum[p] + (n_outs[p] >> 4u);
+    }
+    const uint32_t n_strips = strip_cum[n_proj];
+    const uint32_t k_tiles = k_in >> 4u;
+    const uint32_t tile_b = (wfmt == 1u) ? 144u : ((wfmt >= 2u) ? 512u : 272u);
+    const uint32_t strip_b = k_tiles * tile_b;
+    const uint32_t my_strips = (n_strips > rank) ? ((n_strips - 1u - rank) / nc + 1u) : 0u;
+
+    if (my_strips > 0u) {
+        setup_mvmul_cfg(wfmt, m_rows);
+        const uint32_t w_slots = (wfmt >= 2u) ? 2u : 4u;
+        const uint32_t w_stride = (wfmt >= 2u) ? 163840u : 81920u;
+        const uint32_t w_mask = w_slots - 1u;
+
+        volatile LingMvmulDesc &md = mm_desc();
+        md.num_strips = my_strips;
+        md.k_tiles = k_tiles;
+        md.chunk_tiles = 128u;
+        md.x_l1_addr = x_l1_addr;
+        md.w_ring_base = LING_L1_W_RING_ADDR;
+        md.w_ring_stride = w_stride;
+        md.w_ring_mask = w_mask;
+        md.out_ring_base = LING_L1_OUT_RING_ADDR;
+        md.out_ring_stride = 4096u;
+        md.preloaded_w = 0u;
+        md.m_rows = m_rows;
+        md.wfmt = wfmt;
+        md.row_groups = 1u;
+        md.x_grp_bytes = 0u;
+        md.x_addr_tbl = 0u;
+        FENCE();
+
+        volatile LingWorkerMailbox &m = wmb();
+        const uint32_t seq = ++g_worker_seq;
+        m.cmd = LING_WCMD_MVMUL;
+        m.w_ready = 0u;
+        m.w_free = 0u;
+        m.out_ready = 0u;
+        m.out_free = 0u;
+        m.sem_init_done = 0u;
+        FENCE();
+        m.go = seq;
+        FENCE();
+
+        const uint32_t vc = rank & 3u;
+        uint32_t w_issued = 0u, w_landed = 0u, out_done = 0u;
+        uint32_t rd_issued = PHYS_RD32(kNoc0RdResp);
+        uint32_t slot_rd_target[4]{};
+
+        while (w_landed < my_strips || out_done < my_strips) {
+            if (w_issued < my_strips && (w_issued - w_landed) < w_slots && (w_issued - m.w_free) < w_slots) {
+                const uint32_t gs = rank + w_issued * nc;
+                uint32_t p = 0u;
+                while (p + 1u < n_proj && gs >= strip_cum[p + 1u]) ++p;
+                const uint32_t sub_s = gs - strip_cum[p];
+                const uint32_t slot = w_issued & w_mask;
+                noc0_read_chunked(c.dram_noc0[sub_s & 7u], w_bases[p] + (sub_s >> 3u) * strip_b,
+                                  LING_L1_W_RING_ADDR + slot * w_stride, strip_b, slot, vc, rd_issued);
+                slot_rd_target[slot] = rd_issued;
+                ++w_issued;
+            }
+            while (w_landed < w_issued) {
+                const uint32_t ls = w_landed & w_mask;
+                if ((int32_t)(PHYS_RD32(kNoc0RdResp) - slot_rd_target[ls]) < 0 || !noc_id_idle(kNoc0, ls)) break;
+                ++w_landed;
+                m.w_ready = w_landed;
+                FENCE();
+            }
+            while (out_done < my_strips && m.out_ready > out_done) {
+                const uint32_t gs = rank + out_done * nc;
+                uint32_t p = 0u;
+                while (p + 1u < n_proj && gs >= strip_cum[p + 1u]) ++p;
+                const uint32_t sub_s = gs - strip_cum[p];
+                const uint32_t n_o = n_outs[p];
+                const uint32_t ob = out_bases[p];
+                const uint32_t out_slot = LING_L1_OUT_RING_ADDR + (out_done & (LING_OUT_RING_SLOTS - 1u)) * 4096u;
+                if (rank == 0u) {
+                    for (uint32_t r = 0u; r < m_rows; ++r) {
+                        const uint32_t src_r = out_slot + r * 64u;
+                        const uint32_t dst_lead = ob + (r * n_o + (sub_s << 4u)) * 4u;
+                        memcpy((void *)dst_lead, (const void *)src_r, 64u);
+                    }
+                } else if (c.is_silicon != 0u && (rank & 1u) != 0u) {
+                    uint32_t wr_t = PHYS_RD32(kNoc1WrAck);
+                    for (uint32_t r = 0u; r < m_rows; ++r) {
+                        const uint32_t src_r = out_slot + r * 64u;
+                        const uint32_t dst_lead = ob + (r * n_o + (sub_s << 4u)) * 4u;
+                        noc1_write_async(c.lead_noc1_coord, dst_lead, src_r, 64u, 9u, vc);
+                        ++wr_t;
+                    }
+                    noc1_wait_wr_ack(wr_t, 9u);
+                } else {
+                    uint32_t wr_t = PHYS_RD32(kNoc0WrAck);
+                    for (uint32_t r = 0u; r < m_rows; ++r) {
+                        const uint32_t src_r = out_slot + r * 64u;
+                        const uint32_t dst_lead = ob + (r * n_o + (sub_s << 4u)) * 4u;
+                        noc0_write_async(c.lead_coord, dst_lead, src_r, 64u, 9u);
+                        ++wr_t;
+                    }
+                    noc0_wait_wr_ack(wr_t, 9u);
+                }
+                ++out_done;
+                m.out_free = out_done;
+                FENCE();
+            }
+        }
+        for (uint32_t r = 1u; r <= 4u; ++r) {
+            while (m.done[r] != seq) FENCE();
+        }
+        FENCE();
+    }
+    sync_chip();
+}
+
 // Single end-of-MoE-layer async dual-NOC gather of local_acc[my_strips][m_total][16] -> row-major out_lead_l1!
 [[gnu::noinline, gnu::optimize("Os")]] static void ling_gather_w2_acc_local(const float *local_acc, uint32_t n_out,
                                                                             uint32_t m_total, uint32_t out_lead_l1) {

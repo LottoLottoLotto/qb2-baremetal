@@ -112,12 +112,14 @@ constexpr uint32_t kBkMeta   = LING_L1_ACT_ADDR + 0x78400u; //   9 KiB kda_meta
     ling_tile_x_local_o2((const uint16_t *)kBkQ, M, LING_FW_DIM, kBkXTiled);
     sync_chip();
 
-    // 2. Stream q, k, v, f, g BFP8 weights ONCE for all M tokens!
-    ling_mvmul_batch(ld.kda_q_addr, LING_FW_KDA_PROJ_CHIP, LING_FW_DIM, M, kBkXTiled, kBkQ, false, 0u);
-    ling_mvmul_batch(ld.kda_k_addr, LING_FW_KDA_PROJ_CHIP, LING_FW_DIM, M, kBkXTiled, kBkK, false, 0u);
-    ling_mvmul_batch(ld.kda_v_addr, LING_FW_KDA_PROJ_CHIP, LING_FW_DIM, M, kBkXTiled, kBkV, false, 0u);
-    ling_mvmul_batch(ld.kda_f_addr, LING_FW_KDA_PROJ_CHIP, LING_FW_DIM, M, kBkXTiled, kBkF, false, 0u);
-    ling_mvmul_batch(ld.kda_g_addr, LING_FW_KDA_PROJ_CHIP, LING_FW_DIM, M, kBkXTiled, kBkG, false, 0u);
+    // 2. 5-Way Fused q, k, v, f, g BFP8 (640 strips across 120 cores in 1 launch, streamed ONCE for all M tokens!)
+    {
+        const uint32_t wb[5] = {ld.kda_q_addr, ld.kda_k_addr, ld.kda_v_addr, ld.kda_f_addr, ld.kda_g_addr};
+        const uint32_t no[5] = {LING_FW_KDA_PROJ_CHIP, LING_FW_KDA_PROJ_CHIP, LING_FW_KDA_PROJ_CHIP,
+                                LING_FW_KDA_PROJ_CHIP, LING_FW_KDA_PROJ_CHIP};
+        const uint32_t ob[5] = {kBkQ, kBkK, kBkV, kBkF, kBkG};
+        ling_mvmul_multi_proj(wb, no, ob, 5u, LING_FW_DIM, M, kBkXTiled, 0u);
+    }
 
     if (rank == 0u) {
         const uint32_t proj_b = M * LING_FW_KDA_PROJ_CHIP * 4u;
@@ -455,9 +457,13 @@ constexpr uint32_t kBcBlkScr   = LING_L1_ACT_ADDR + 0x68000u; //  96 KiB blk_sco
     ling_tile_x_local_o2((const uint16_t *)kBcQStates, M, LING_FW_DIM, kBcXTiled);
     sync_chip();
 
-    // 2. Batched q_a [1536, 4096] & kv_a [576, 4096] BFP8 (streamed ONCE!)
-    ling_mvmul_batch(ld.csa_qa_addr, LING_FW_Q_LORA, LING_FW_DIM, M, kBcXTiled, kBcQLoraF, false, 0u);
-    ling_mvmul_batch(ld.csa_kva_addr, LING_FW_CSA_KV_DIM, LING_FW_DIM, M, kBcXTiled, kBcKvF, false, 0u);
+    // 2. 2-Way Fused Batched q_a (96 strips) + kv_a (36 strips) = 132 strips in 1 launch!
+    {
+        const uint32_t wb[2] = {ld.csa_qa_addr, ld.csa_kva_addr};
+        const uint32_t no[2] = {LING_FW_Q_LORA, LING_FW_CSA_KV_DIM};
+        const uint32_t ob[2] = {kBcQLoraF, kBcKvF};
+        ling_mvmul_multi_proj(wb, no, ob, 2u, LING_FW_DIM, M, kBcXTiled, 0u);
+    }
 
     // 3. Lead Core 0: causal per-token q_a_ln, kv_a_ln + RoPE -> write KV cache[pos0..pos0+M-1], update 4:1 indexer
     if (rank == 0u) {
@@ -1019,8 +1025,13 @@ constexpr uint32_t kBcBlkScr   = LING_L1_ACT_ADDR + 0x68000u; //  96 KiB blk_sco
     ling_tile_x_local_o2((const uint16_t *)kBdW1Out, M, LING_FW_DIM, kBdXTiled);
     sync_chip();
 
-    ling_mvmul_batch(ld.shared_w1_addr, LING_FW_DENSE_HIDDEN_CHIP, LING_FW_DIM, M, kBdXTiled, kBdW1Out, false, 0u);
-    ling_mvmul_batch(ld.shared_w3_addr, LING_FW_DENSE_HIDDEN_CHIP, LING_FW_DIM, M, kBdXTiled, kBdW3Out, false, 0u);
+    // 2-Way Fused Batched w1 (160 strips) + w3 (160 strips) = 320 strips in 1 launch!
+    {
+        const uint32_t wb[2] = {ld.shared_w1_addr, ld.shared_w3_addr};
+        const uint32_t no[2] = {LING_FW_DENSE_HIDDEN_CHIP, LING_FW_DENSE_HIDDEN_CHIP};
+        const uint32_t ob[2] = {kBdW1Out, kBdW3Out};
+        ling_mvmul_multi_proj(wb, no, ob, 2u, LING_FW_DIM, M, kBdXTiled, 0u);
+    }
     ling_swiglu_parallel(kBdW1Out, kBdW3Out, nullptr, nullptr, kBdHMid, M, LING_FW_DENSE_HIDDEN_CHIP, clamp10, true);
     ling_tile_x_local_o2((const uint16_t *)kBdHMid, M, LING_FW_DENSE_HIDDEN_CHIP, kBdXTiled);
     sync_chip();

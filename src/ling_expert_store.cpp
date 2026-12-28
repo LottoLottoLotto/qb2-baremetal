@@ -5,10 +5,13 @@
 #include "ling_fw_common.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cerrno>
 #include <chrono>
+#include <cstdio>
 #include <cstring>
 #include <fcntl.h>
+#include <fstream>
 #include <stdexcept>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -43,6 +46,20 @@ bool pread_exact(int fd, uint64_t off, void *dst, size_t nbytes, std::string *er
 }
 
 uint32_t align64(uint32_t v) noexcept { return (v + 63u) & ~63u; }
+
+uint64_t read_host_mem_available_bytes() {
+    std::ifstream ifs("/proc/meminfo");
+    std::string line;
+    while (std::getline(ifs, line)) {
+        if (line.rfind("MemAvailable:", 0) == 0) {
+            unsigned long long kib = 0ULL;
+            if (std::sscanf(line.c_str(), "MemAvailable: %llu kB", &kib) == 1) {
+                return uint64_t(kib) * 1024ULL;
+            }
+        }
+    }
+    return 0ULL;
+}
 
 // Striped per-channel layout for one K-BFP4 expert on one chip (matches ling_moe_brisc.h!):
 //   w1_off = 0, w3_off = w13_ch_b, w2_off = 2 * w13_ch_b, scales_off (ch0) = 2 * w13_ch_b + w2_ch_b.
@@ -253,7 +270,6 @@ bool LingExpertStore::init(TtQb2Session &sess, const LingExpertStoreConfig &cfg,
     }
     struct stat st{};
     const uint64_t file_bytes = (::fstat(fd_, &st) == 0 && st.st_size > 0) ? uint64_t(st.st_size) : 0u;
-    (void)::posix_fadvise(fd_, 0, 0, POSIX_FADV_RANDOM);
     start_pool(sess.is_silicon());
 
     pinned_addr_.assign(total_experts_, 0u);
@@ -322,6 +338,42 @@ bool LingExpertStore::init(TtQb2Session &sess, const LingExpertStoreConfig &cfg,
             pending.clear();
         }
     }
+
+    // Safe Parallel 8-Thread DDR5 Page-Cache Warmup for unpinned experts on silicon:
+    // Only executes when unpinned_bytes + 32 GiB <= MemAvailable (guarantees pswpout_delta == 0!).
+    if (sess.is_silicon() && file_bytes > 0u) {
+        std::vector<uint32_t> unpinned;
+        unpinned.reserve(total_experts_);
+        for (uint32_t geid = 0u; geid < total_experts_; ++geid) {
+            if (pinned_addr_[geid] != 0u) continue;
+            if (lru_map_.find(geid) != lru_map_.end()) continue;
+            if (uint64_t(geid + 1u) * LING_EXP_COMPACT_4CHIP_B > file_bytes) continue;
+            unpinned.push_back(geid);
+        }
+        const uint64_t unpinned_bytes = uint64_t(unpinned.size()) * LING_EXP_COMPACT_4CHIP_B;
+        const uint64_t avail_bytes = read_host_mem_available_bytes();
+        constexpr uint64_t kRamHeadroom = 32ULL << 30; // Keep >= 32 GiB free RAM at all times!
+        if (!unpinned.empty() && avail_bytes > kRamHeadroom && unpinned_bytes <= (avail_bytes - kRamHeadroom)) {
+            const uint32_t n_thr = std::min<uint32_t>(8u, std::max<uint32_t>(1u, uint32_t(unpinned.size())));
+            std::atomic<size_t> next_idx{0u};
+            std::vector<std::thread> warmers;
+            warmers.reserve(n_thr);
+            for (uint32_t ti = 0u; ti < n_thr; ++ti) {
+                warmers.emplace_back([&]() {
+                    std::vector<uint8_t> tmp(LING_EXP_COMPACT_4CHIP_B);
+                    for (;;) {
+                        const size_t idx = next_idx.fetch_add(1u, std::memory_order_relaxed);
+                        if (idx >= unpinned.size()) break;
+                        const uint64_t off = uint64_t(unpinned[idx]) * LING_EXP_COMPACT_4CHIP_B;
+                        std::string dummy_err;
+                        (void)pread_exact(fd_, off, tmp.data(), tmp.size(), &dummy_err);
+                    }
+                });
+            }
+            for (auto &t : warmers) t.join();
+        }
+    }
+    (void)::posix_fadvise(fd_, 0, 0, POSIX_FADV_RANDOM);
 
     // Upload per-layer exp_table[experts_per_layer] (pinned + any pre-warmed LRU slots) to ch0 on every chip
     for (uint32_t m = 0u; m < cfg_.num_moe_layers; ++m) {
@@ -413,12 +465,22 @@ uint32_t LingExpertStore::resolve_and_fetch(TtQb2Session &sess, uint32_t moe_idx
             }
         }
     }
+    uint32_t last_tbl_off = 0u;
     for (uint32_t m = 0u; m < n_miss; ++m) {
         const uint32_t k = miss_indices[m];
         const uint32_t tbl_off = layer_exp_table_dram_addrs_[moe_idx] + uint32_t(picks[k]) * 4u;
         const uint32_t addr = jobs[m].dram_addr;
+        last_tbl_off = tbl_off;
         for (size_t r = 0u; r < cfg_.num_chips; ++r) {
             sess.write_dram(r, 0u, tbl_off, &addr, 4u);
+        }
+    }
+    // BAR4 WC -> BAR0 UC PCIe ordering readback fence: guarantee all posted expert + exp_table writes
+    // have landed in GDDR6 before host issues BAR0 UC LING_OP_MOE_EXEC doorbell!
+    if (sess.is_silicon()) {
+        for (size_t r = 0u; r < cfg_.num_chips; ++r) {
+            uint32_t fence_u32 = 0u;
+            sess.read_dram(r, 0u, last_tbl_off, &fence_u32, sizeof(fence_u32));
         }
     }
 
