@@ -1,49 +1,47 @@
 # QuietBox 2 & P150 LocalMaxxing — Daily Debrief Log
 
 > [!NOTE]
-> **Last Updated:** `2026-12-28T02:09:00Z` | **Repo Copy:** [LOCALMAXXING_REPORT.md](LOCALMAXXING_REPORT.md) | **Live LocalMaxxing Draft (`cmy6gu9e8001rrx01rncc13dd`):** [localmaxxing.com](https://www.localmaxxing.com/en/models/inclusionAI/Ling-3.3-flash/reports/cmy6gu9e8001rrx01rncc13dd)  
+> **Last Updated:** `2026-12-28T04:48:00Z` | **GitHub Hub:** [`LottoLottoLotto/qb2-baremetal`](https://github.com/LottoLottoLotto/qb2-baremetal) | **Live LocalMaxxing Draft (`cmy6gu9e8001rrx01rncc13dd`):** [localmaxxing.com](https://www.localmaxxing.com/en/models/inclusionAI/Ling-3.3-flash/reports/cmy6gu9e8001rrx01rncc13dd)  
 > **Format Rule:** One concise Daily Debrief per calendar day (`3–5` bullets, updated in-place as daily findings land; kept `< 150` lines).
 
 ---
 
 ## 1. Live Scoreboard (`P150` 1-Chip & `QuietBox 2` 4-Chip)
 
-| Box | Model & Reference | Headline Speeds & Quality |
+| Box | Model & Versioned Build Links (GitHub + HF) | Headline Speeds & Quality |
 |---|---|---|
-| **P150** | **Qwen4-35B-A3B (`r6/r7`)** ([LOCALMAXXING_REPORT_qwen4-35b-a3b_p150.md](https://huggingface.co/Lottolabs/Qwen4-35B-A3B-TT-Mixed-BFP4-BFP8-P150-tt-model)) | **`117 t/s`** greedy / **`105 t/s`** sampled (`B=1`, `165 t/s` 4-client), `0.65 s` `32K` reuse TTFT, `AIME25 96.0%`, `DocVQA 99.1%` |
-| **P150** | **Qwen3.8-27B + DFlash2** ([P150_OPTIMIZATION_KNOWLEDGE.md](https://github.com/LottoLottoLotto/tt-model-bundles)) | **`66.7 t/s`** greedy / **`69.3 t/s`** sampled (`4.45` tok/cyc — `4×` dense block-draft win) |
-| **QB2** | **Muse-Glimmer-1.5-30B** ([GLIMMER_SCALED_SERVER.md](experimental/glimmer-1.5-30b-qb2/README.md)) | **`85.6 t/s`** lossless (`+35%`, `324/328` evals, `0` loops) / **`96.0 t/s`** scaled-BFP4 |
-| **QB2** | **NemoChonk-Nano-95B (`13670b4`)** ([README.md](bundles/nemochonk-nano-95b/README.md)) | **`314 t/s`** `B=1` / **`569 t/s`** `B=8` / **`5,265 t/s`** `1M`-tok passkey, `89.4%` GPQA, `93.3%` AIME25, `78.65%` TB-2.1 |
-| **QB2** | **DeepSeek-V4.1-Flash-671B (`bcd0080`)** ([ds109_stage35_final_4chip.out](benchmarks/deepseek_v4.1_flash_stage35_4chip.txt)) | **`45.4 t/s`** turbo / **`19.3 t/s`** lossless spec, **`379–403 t/s`** prefill (Stage-35 Final, paused) |
-| **QB2** | **Ling-3.3-Flash-564B + DSpark (`47a12bf`)** ([ling07b_3h_4chip.out](benchmarks/ling_3.3_flash_milestone3h_4chip.txt)) | **`~6.5 t/s`** greedy / **`~18–25+ t/s`** DSpark hot ceiling (`810 us` DSpark MLA `M=1` [`2.87×`], `3.70 ms` `M=5` [`3.04×`], `323 us/tok` `M=8` MoE; `ling-serve` + Bailing-V3 tokenizer ready; 72L downloading) |
+| **P150** | **Qwen4-35B-A3B (`r7.2`)** ([GH](https://github.com/LottoLottoLotto/tt-model-bundles) · [HF](https://huggingface.co/Lottolabs/Qwen4-35B-A3B-TT-Mixed-BFP4-BFP8-P150-tt-model)) | **`117 t/s`** greedy / **`105 t/s`** sampled (`B=1`, `165 t/s` 4-client), `0.65 s` `32K` reuse TTFT, `AIME25 96.0%`, `DocVQA 99.1%` |
+| **P150** | **Qwen3.8-27B + DFlash2** ([GH](https://github.com/LottoLottoLotto/tt-model-bundles) · [HF](https://huggingface.co/Lottolabs/Qwen3.8-27B-TT-Mixed-BFP4-BFP8-P150-tt-model)) | **`66.7 t/s`** greedy / **`69.3 t/s`** sampled (`4.45` tok/cyc — `4×` dense block-draft win) |
+| **QB2** | **NemoChonk-Nano-95B (`v3.1.0` Release)** ([GH](https://github.com/LottoLottoLotto/qb2-baremetal/releases/tag/v3.1.0-nemochonk-nano-95b) · [HF](https://huggingface.co/Lottolabs/NemoChonk-Nano-95B-A7B-Preview-TT-Mixed-BFP4-BFP8-QB2-tt-model)) | **`301.6 t/s`** `B=1 R=4` real MTP-3 / **`1,520.0 t/s`** agg `B=8 R=2` (`190.0 t/s/u`) / **`14,042 t/s`** 4K & **`9,868 t/s`** 128K prefill (`B1R4` raw `609.7 t/s`, `25.92 GiB/chip` GDDR6, `1.57M` KV) |
+| **QB2** | **Muse-Glimmer-1.5-30B (`v0.2.0-exp`)** ([GH](https://github.com/LottoLottoLotto/qb2-baremetal/releases/tag/v0.2.0-exp-glimmer-1.5-30b) · [HF](https://huggingface.co/Lottolabs/Muse-Glimmer-1.5-30B-TT-QB2-Experimental)) | **`85.6 t/s`** lossless (`+35%`, `324/328` evals, `0` loops) / **`96.0 t/s`** scaled-BFP4 |
+| **QB2** | **DeepSeek-V4.1-Flash-671B (`v0.35.0-exp`)** ([GH](https://github.com/LottoLottoLotto/qb2-baremetal/releases/tag/v0.35.0-exp-deepseek-v4.1-flash) · [HF](https://huggingface.co/Lottolabs/DeepSeek-V4.1-Flash-TT-Baremetal-QB2-Experimental)) | **`45.4 t/s`** turbo `code-spec` / **`19.3 t/s`** lossless spec, **`379–403 t/s`** prefill (Stage-35 Final, paused) |
+| **QB2** | **Ling-3.3-Flash-564B + DSpark (`v0.3i.0-exp`)** ([GH](https://github.com/LottoLottoLotto/qb2-baremetal/releases/tag/v0.3i.0-exp-ling-3.3-flash) · [HF](https://huggingface.co/Lottolabs/Ling-3.3-Flash-TT-Baremetal-QB2-Experimental)) | **`~6.5 t/s`** greedy / **`~18–25+ t/s`** DSpark hot ceiling (`810 us` DSpark MLA `M=1` [`2.87×`], `3.70 ms` `M=5` [`3.04×`], `323 us/tok` `M=8` MoE; `ling-serve` + Bailing-V3 tokenizer ready; 72L downloading) |
 
 ---
 
 ## 2. Daily Debriefs
 
-### `2026-12-28` — Ling-3.3-Flash Milestones 3h (`3×` DSpark MLA & Super-Chunk Prefill) & 3i (`ling-serve` + Native Tokenizer) (`QB2`)
-- **Milestone 3h Silicon Speedups (`a00dcf2`, [ling07b_3h_4chip.out](benchmarks/ling_3.3_flash_milestone3h_4chip.txt)):** Decoupled 64-core `w_kc`/`w_vc` slicing from `n_sel >= 112`, added Load-Once `M`-row `w_kc`/`w_vc` in batched CSA/DSpark MLA + 6-token ping-pong KV DMA/compute overlap, cutting real DSpark L0 MLA **`2.87×`** at `M=1` (`2,323 -> 810 us`, 3L draft `8.9 -> 4.4 ms`) and **`3.04×`** at `M=5` (`11,260 -> 3,700 us`, saving `22.9 ms` per multi-accept spec cycle), all `max_diff_vs_M1 = 0.000000`, `4chip_eq = 1`, `pswpout_delta = 0`.
-- **32-Token Coalesced Super-Chunk Prefill & DDR5 Expert-Store Fix (`a00dcf2`):** Added layer-major `M<=32` prefill with cross-subchunk deduplicated cold-expert fetch, single-token final `LM_HEAD` (`-97%` prefill LM-head work), 8-thread work-stealing BAR4 upload pool, `85/15` pinned/LRU split, and fixed `POSIX_FADV_DONTNEED` to drop only permanently GDDR6-pinned experts (keeping `~218 GiB` unpinned experts hot in `249.3 GiB` DDR5 instead of evicting back to NVMe); simulator 12-tok `8+4` super-chunk verified `PCC = 1.000000`, `max_diff = 0.000000`.
-- **Milestone 3i Production Prework (`47a12bf`):** Built & verified native C++20 `LingTokenizer` + Bailing-V3 chat formatter (`test-ling-tokenizer` 7/7 exact round-trip on real `tokenizer.json`), `ling-run` `--prompt`/`--chat`/`--no-think`/`--bench-matrix` modes, `libling_regen.so` tokenizer C API, and `ling-serve` OpenAI HTTP/SSE server (verified `/health`, `/v1/models`, streaming SSE, and multi-turn Host-RAM KDA prefix-cache hits).
-- **In Progress:** Self-healing 53-shard packer (`12/53` done, Shard `13/53` @ `~4.0 MB/s` after router 5 GHz drop, `1,042 GiB` free) -> automatic `ling08_72l_full_bringup.job` on completion.
+### `2026-12-28` — `NemoChonk-Nano-95B` v3.1.0 Release + Public GitHub/HF Experimental Index & Ling Milestones 3h/3i (`QB2`)
+- **NemoChonk-Nano-95B `v3.1.0` 4-Chip Speed Matrix ([`nc_release_v31_matrix.out`](https://github.com/LottoLottoLotto/qb2-baremetal/blob/main/benchmarks/nemochonk_nano_95b_v3.1.0_4chip.txt), `pswpout_delta=0`):** Verified clean `NC-Stage-1` (`BFP4` draft LM head) across `1K–128K` context: **`301.6 t/s`** `B=1 R=4` (`tau=2.437`), **`1,520.0 t/s` agg** `B=8 R=2` (`190.0 t/s/u`, `tau=1.778`), raw decode step `B1R1=200.3` / `B1R4=609.7` / `B8R4=2,249.9 t/s` (`1K`) and `174.7` / `524.9` / `1,383.1 t/s` (`128K`), real-prompt prefill **`9,706 t/s`** (`1K`), **`14,042 t/s`** (`4K`), **`12,163 t/s`** (`16K`), **`9,868 t/s`** (`128K`, `13.28 s`).
+- **Public GitHub & Hugging Face Releases Published (Zero Weights / Zero Secrets):** Shipped [`LottoLottoLotto/qb2-baremetal`](https://github.com/LottoLottoLotto/qb2-baremetal/releases) + 4 matching public Hugging Face repos under [`Lottolabs`](https://huggingface.co/Lottolabs): official runnable `v3.1.0` `NemoChonk-Nano-95B` bare-metal tarball & `tt-model` v6 bundle, plus version-tagged experimental builds for `DeepSeek-V4.1-Flash` (`v0.35.0-exp`), `Ling-3.3-Flash` (`v0.3i.0-exp`), and `Muse-Glimmer-1.5-30B` (`v0.2.0-exp`).
+- **Ling-3.3-Flash Milestones 3h & 3i (`a00dcf2` → `47a12bf`, [ling07b_3h_4chip.out](https://github.com/LottoLottoLotto/qb2-baremetal/blob/main/benchmarks/ling_3.3_flash_milestone3h_4chip.txt)):** Decoupled 64-core `w_kc`/`w_vc` + Load-Once `M`-row batched CSA/DSpark MLA + 6-tok ping-pong KV overlap cut real DSpark L0 MLA **`2.87×`** at `M=1` (`2,323 -> 810 us`) and **`3.04×`** at `M=5` (`11,260 -> 3,700 us`, `max_diff=0.0`); added `M<=32` super-chunk prefill, 8T DDR5 expert pool (`POSIX_FADV_DONTNEED` fix), native Bailing-V3 C++ tokenizer (7/7 exact), `ling-run`, and `ling-serve` OpenAI HTTP/SSE server with prefix caching.
+- **In Progress:** Self-healing 53-shard Ling stream-packer running autonomously overnight (`15/53` main shards done, `1,020 GiB` free) -> automatic `ling08_72l_full_bringup.job` & `v0.4.0-exp` update on completion.
 
 ### `2026-12-27` — DeepSeek Stage-35 Closeout & Ling-3.3-Flash Bare-Metal Sprint (`QB2`)
 - **DeepSeek-V4.1-Flash Stage-35 Final (`bcd0080`):** Landed `striped8` DRAM AR, `256`-aligned `56`-row MLA, DDR5-pinned Engram scales (`-50%` NVMe IOPS), and overlapped Engram staging (`45.36 t/s` `code-spec`, `403.3 t/s` fast prefill); cleanly paused. Freed **`587 GiB`** of stale TT caches (`1,077 GiB` free on `/`).
-- **Ling-3.3-Flash Milestone 2 → 3g (`227794c -> 083562c`, [ling07_4chip_dspark_fast.out](benchmarks/ling_3.3_flash_milestone3h_4chip.txt)):** Cut CSA **`11.5×`** (`47.1 -> 4.08 ms`, `PCC 1.0`), KDA **`2.6×`** (`1.90 -> 0.73 ms`), DenseFFN **`2.6×`** (`727 -> 283 us/tok`), and 512E MoE to **`952.5 us` `M=1` / `316.2 us/tok` `M=8`** (`5.0×` via 120-core local `w2` accumulate + dual-NOC gather) with **`76.4 us`** on-device GDDR6 rollback and literal `0.000000` `M=1..8` bit-exactness.
-- **DSpark Fixes & Silicon Verification:** Caught unpopulated DSpark MLA KV cache after multi-token `prefill()` / prefix-cache restore; fixed via batched `advance_dspark_batch` + `tap_hidden[3]` snapshots, added 8T Zen-5 AVX2+FMA host pool, and verified real DSpark L0 on 4-chip silicon (`2.96 ms/L`, `M=5` `max_diff=0.0`).
-- **In Progress:** 53-shard stream-packer (`8/53` done, Shard `9/53` streaming at `~4.2 MB/s` Wi-Fi cap) -> `ling08` full 72L bring-up. Scoped `Mistral 5 Flash / NemoChonk-Flash-422B` (`~245 GiB` 100% lossless GDDR6+DDR5 fit on QB2) for later.
+- **Ling-3.3-Flash Milestone 2 → 3g (`227794c -> 083562c`):** Cut CSA **`11.5×`** (`47.1 -> 4.08 ms`, `PCC 1.0`), KDA **`2.6×`** (`1.90 -> 0.73 ms`), DenseFFN **`2.6×`** (`727 -> 283 us/tok`), and 512E MoE to **`952.5 us` `M=1` / `316.2 us/tok` `M=8`** (`5.0×` via 120-core local `w2` accumulate + dual-NOC gather) with **`76.4 us`** on-device GDDR6 rollback and literal `0.000000` `M=1..8` bit-exactness.
+- **DSpark Fixes & Silicon Verification:** Fixed unpopulated DSpark MLA KV cache after multi-token `prefill()` / prefix-cache restore via batched `advance_dspark_batch` + `tap_hidden[3]` snapshots, added 8T Zen-5 AVX2+FMA host pool, and verified real DSpark L0 on 4-chip silicon (`2.96 ms/L`, `M=5` `max_diff=0.0`).
 
 ### `2026-12-26` — QB2 → P150 Bare-Metal & RapidTT Zero-Loss Handoff (`QB2` + `P150`)
-- Sent P150 bare-metal `tt-lab` blueprint ([QB2_TO_P150_BAREMETAL_GUIDE.md](README.md)) and zero-loss RapidTT addendum ([QB2_TO_P150_RAPIDTT_ADDENDUM.md](README.md)) targeting `150–240+ t/s` `Qwen4-35B` and `120–160+ t/s` (`B=8`) `Glimmer-30B` on 1× P150.
+- Sent P150 bare-metal `tt-lab` blueprint and zero-loss RapidTT addendum targeting `150–240+ t/s` `Qwen4-35B` and `120–160+ t/s` (`B=8`) `Glimmer-30B` on 1× P150.
 - Proved static NoC `VC 3` restores PCIe DMA `11 -> 48 GB/s` under heavy GDDR6 load; 64-bit `NOC0` host DMA push is **`4,767×`** faster (`476.7 -> 0.10 ms`) than MMIO `read_l1`; `cfg[113]=0x08` prevents B8 `Unpack1` deadlock; phase-split Dst cuts HiFi2/4 `25->17` / `50->21` cyc; `live_aiclk_mhz` prefill pacing avoids P150's sticky 300W throttle (`+53%` @ `131K`).
 
 ### `2026-12-25` — `NemoChonk-Nano-95B` Bare-Metal v3 & Silicon Bug `budabackend#2730` (`QB2` → `P150`)
 - Certified `NemoChonk-Nano-95B` v3 (`13670b4`, `314 t/s` `B=1` / `569 t/s` `B=8` / `1.57M`-tok CoW KV pool, `10 ms` DVFS settle guard, `0` ARC throttlers).
-- Root-caused & cured Blackhole `budabackend#2730` (`UnpackToDestFp32` + divided Dst silent row drop `~1 in 1,500–2,900` launches, [CHIP_BUG_DST.md](README.md)); proved along-`K` `BFP4_b` (`transpose_b=1`, MSE `{max_exp, max_exp-1}`) cuts Tensix cycles `-40.9%` ([QB2_TO_P150_QWEN4_NOTES.md](README.md)).
+- Root-caused & cured Blackhole `budabackend#2730` (`UnpackToDestFp32` + divided Dst silent row drop `~1 in 1,500–2,900` launches); proved along-`K` `BFP4_b` (`transpose_b=1`, MSE `{max_exp, max_exp-1}`) cuts Tensix cycles `-40.9%`.
 
-### `2026-12-19` – `2026-12-24` — P150 `Qwen4-35B` (`r2→r7`) & QB2 `Glimmer-30B` (`+35%`)
-- **P150 (`Qwen4-35B-A3B`):** Hit `117 t/s` greedy (`105 t/s` sampled), `165 t/s` 4-client, `20–100×` session-reuse TTFT (`0.65 s` @ `32K`), `3.6×` prefill attention speedup (`fp32_dest_acc_en=False`), `r5.1` KV block-ownership assertion gate, on-card `BF16` ViT, and `r7` on-device Gumbel-max sampler. Also verified `Qwen3.8-27B + DFlash2` (`69.3 t/s`, `4×` dense win).
-- **What didn't pay on P150:** `DFlash2`/`MTP-2` on 3B-active MoE, early prefetch on saturated DRAM (`0–0.4 ms`), sparse prefill (`0.3–0.65×`), `BFP8` ViT (`0.935` cosine), naive 2-bit experts.
+### `2026-12-19` – `2026-12-24` — P150 `Qwen4-35B` (`r2→r7.2`) & QB2 `Glimmer-30B` (`+35%`)
+- **P150 (`Qwen4-35B-A3B`):** Hit `117 t/s` greedy (`105 t/s` sampled), `165 t/s` 4-client, `20–100×` session-reuse TTFT (`0.65 s` @ `32K`), `3.6×` prefill attention speedup (`fp32_dest_acc_en=False`), `r5.1` KV block-ownership gate, on-card `BF16` ViT, `r7` on-device Gumbel-max sampler, and `r7.1/r7.2` FP32 DeltaNet decay fix. Also verified `Qwen3.8-27B + DFlash2` (`69.3 t/s`, `4×` dense win).
 - **QB2 (`Muse-Glimmer-1.5-30B`):** `glimmer-next` jumped **`+35%`** lossless (`63.3 -> 85.6 t/s` greedy) via 1-op `cache_rows` KV write + on-chip `top_rows` drafter + `>2048`-tok trace overwrite fix (`96.0 t/s` scaled-BFP4; late layers need `BFP8` to prevent loops).
 
 ---
@@ -55,7 +53,7 @@
 3. **`NOC0` vs `NOC1`:** Stream DRAM exclusively on `NOC0`; keep `NOC1` strictly for silicon L1-to-L1 gathers & `ERISC1` ring, bounded by `sync_chip()`.
 4. **Zero `fdiv`/`fsqrt` & freestanding RV32:** Audit every ELF for `0` hardware `fdiv`/`fsqrt`; avoid runtime 64-bit shifts (`__ashldi3`) and `%` (`__umodsi3`).
 5. **Drafter KV & KV-block safety:** Populate drafter KV during `prefill()`, persist `tap_hidden` in prefix cache, and assert KV block ownership on writes.
-6. **Zero-swap tiering & on-device RB:** Keep rollback slots in GDDR6 (`76.4 us`), `POSIX_FADV_DONTNEED` GDDR6-resident ranges, and live-sync GDDR6 `exp_table`.
+6. **Zero-swap tiering & on-device RB:** Keep rollback slots in GDDR6 (`76.4 us`), `POSIX_FADV_DONTNEED` GDDR6-resident ranges only, and live-sync GDDR6 `exp_table`.
 7. **Divided-Dst bug (`budabackend#2730`):** Pair `UnpackToDestFp32` with `dst_full_sync_en=True` or `packer_done()` wait; stress-test `>= 20K` rotating replays.
 8. **Tensix `B8` & `TRISC` setup:** Set `cfg[113]=0x08` + `SETC16(14, 0x0810)` before `m_rows > 1` `REPLAY`; use `SETADCXY(..., 10u)`; serialize lazy `thread_setup()`.
 9. **Fast PCIe DMA & NoC safety:** Pin PCIe DMA on static `VC 3` (`48 GB/s`), push L1→host via 64-bit `noc0_write_sync_64`, keep `< 256` reads/TRID, `mpfe_weight=0`.
