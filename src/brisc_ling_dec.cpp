@@ -1353,48 +1353,193 @@ constexpr uint32_t kMoeL1XTbl = LING_L1_SCRATCH_ADDR + 0x30000u; // 2 KiB (up to
     }
 }
 
-// Final RMSNorm + TP4 row-sharded BFP8_b lm_head logits -> c.scratch_dram_addr (ch0) + local chip argmax.
-[[gnu::noinline, gnu::optimize("Os")]] static void ling_run_final_lm_head(uint32_t layer_idx) {
+// Milestone 3m: 1-Launch 120-Core Distributed Local-Argmax TP4 Final RMSNorm + BFP8_b LM Head!
+// Streams all n_strips (2,456 strips/chip = 39,296 rows/chip) ONCE across all 120 cores with 4-slot DRAM
+// prefetch; computes per-core local argmax with deterministic smallest-index tie-breaking (0-ULP exact vs
+// sequential scan) and skips writing 157 KiB..1.25 MiB logits to DRAM unless need_logits is set!
+struct alignas(64) LingLmCoreMax {
+    float v[LING_MAX_BATCH];
+    uint32_t idx[LING_MAX_BATCH];
+};
+static_assert(sizeof(LingLmCoreMax) == 64u, "LingLmCoreMax must be 64 B");
+
+[[gnu::noinline, gnu::optimize("Os")]] static void ling_run_final_lm_head_dist(uint32_t layer_idx, uint32_t M,
+                                                                               bool need_logits) {
     const volatile LingDecodeConfig &c = cfg_ro();
     const volatile LingLayerDesc &ld = layer_desc(layer_idx);
     const uint32_t rank = c.core_rank;
+    const uint32_t nc = c.num_cores;
     const uint32_t total_rows = ld.lm_head_rows_chip;
-    constexpr uint32_t kChunk = 1024u; // 64 strips = 4 KiB FP32 output buffer (64 % 8 == 0 exact 8-ch stripe!)
+    const uint32_t n_strips = total_rows >> 4u;
     constexpr uint32_t kStripB = LING_FW_DIM_TILES * 272u; // 69,632 B
 
+    constexpr uint32_t kLmX      = LING_L1_ACT_ADDR + 0x00000u; // 64 KiB [M][4096] BF16
+    constexpr uint32_t kLmXTiled = LING_L1_ACT_ADDR + 0x10000u; // 64 KiB tiled BF16 (M > 1)
+    constexpr uint32_t kLmHNorm  = LING_L1_ACT_ADDR + 0x20000u; // 64 KiB [M][4096] BF16
+    constexpr uint32_t kLmGather = LING_L1_ACT_ADDR + 0x30000u; // 140 * 64 B = 8,960 B per-core argmax slots
+
     if (rank == 0u) {
-        noc0_read_sync(c.dram_noc0[0], ling_x_dram_addr(), LING_L1_ACT_ADDR, LING_FW_DIM * 2u);
+        noc0_read_sync(c.dram_noc0[0], ling_x_dram_addr(), kLmX, M * LING_FW_DIM * 2u);
         noc0_read_sync(c.dram_noc0[0], ld.input_norm_addr, LING_L1_SCRATCH_ADDR, LING_FW_DIM * 4u);
-        ling_rmsnorm_bf16_o2((const uint16_t *)LING_L1_ACT_ADDR, (const float *)LING_L1_SCRATCH_ADDR,
-                             (uint16_t *)(LING_L1_ACT_ADDR + 0x2000u), LING_FW_DIM, 1.0e-6f);
+        for (uint32_t t = 0u; t < M; ++t) {
+            ling_rmsnorm_bf16_o2((const uint16_t *)(kLmX + t * LING_FW_DIM * 2u), (const float *)LING_L1_SCRATCH_ADDR,
+                                 (uint16_t *)(kLmHNorm + t * LING_FW_DIM * 2u), LING_FW_DIM, 1.0e-6f);
+        }
         FENCE();
-        noc0_mcast_all(LING_L1_ACT_ADDR + 0x2000u, LING_L1_ACT_ADDR + 0x2000u, LING_FW_DIM * 2u, false);
+        noc0_mcast_all(kLmHNorm, kLmHNorm, M * LING_FW_DIM * 2u, false);
     }
     sync_chip();
 
-    float best_v = -1.0e30f;
-    uint32_t best_i = 0u;
-    for (uint32_t r0 = 0u; r0 < total_rows; r0 += kChunk) {
-        const uint32_t sub = ((total_rows - r0) > kChunk) ? kChunk : (total_rows - r0);
-        const uint32_t ch_off = ((r0 >> 4) >> 3) * kStripB;
-        ling_mvmul_generic(ld.lm_head_w_addr + ch_off, sub, LING_FW_DIM,
-                           LING_L1_ACT_ADDR + 0x2000u, LING_L1_SCRATCH_ADDR, false, false, 0u);
-        if (rank == 0u) {
-            noc0_write_sync(c.dram_noc0[0], c.scratch_dram_addr + r0 * 4u, LING_L1_SCRATCH_ADDR, sub * 4u);
-            const auto *lg = (const float *)LING_L1_SCRATCH_ADDR;
-            for (uint32_t i = 0u; i < sub; ++i) {
-                if (lg[i] > best_v) {
-                    best_v = lg[i];
-                    best_i = r0 + i;
+    uint32_t x_use = kLmHNorm;
+    if (M > 1u) {
+        ling_tile_x_local_o2((const uint16_t *)kLmHNorm, M, LING_FW_DIM, kLmXTiled);
+        sync_chip();
+        x_use = kLmXTiled;
+    }
+
+    float best_v[LING_MAX_BATCH];
+    uint32_t best_i[LING_MAX_BATCH];
+    for (uint32_t t = 0u; t < M; ++t) {
+        best_v[t] = -1.0e30f;
+        best_i[t] = 0xFFFFFFFFu;
+    }
+
+    const uint32_t my_strips = (n_strips > rank) ? ((n_strips - 1u - rank) / nc + 1u) : 0u;
+    const uint32_t vc = rank & 3u;
+    if (my_strips > 0u) {
+        setup_mvmul_cfg(0u, M);
+        volatile LingMvmulDesc &md = mm_desc();
+        md.num_strips = my_strips;
+        md.k_tiles = LING_FW_DIM_TILES;
+        md.chunk_tiles = 128u;
+        md.x_l1_addr = x_use;
+        md.w_ring_base = LING_L1_W_RING_ADDR;
+        md.w_ring_stride = 81920u;
+        md.w_ring_mask = 3u;
+        md.out_ring_base = LING_L1_OUT_RING_ADDR;
+        md.out_ring_stride = 4096u;
+        md.preloaded_w = 0u;
+        md.m_rows = M;
+        md.wfmt = 0u;
+        md.row_groups = 1u;
+        md.x_grp_bytes = 0u;
+        md.x_addr_tbl = 0u;
+        FENCE();
+
+        volatile LingWorkerMailbox &m = wmb();
+        const uint32_t seq = ++g_worker_seq;
+        m.cmd = LING_WCMD_MVMUL;
+        m.w_ready = 0u;
+        m.w_free = 0u;
+        m.out_ready = 0u;
+        m.out_free = 0u;
+        m.sem_init_done = 0u;
+        FENCE();
+        m.go = seq;
+        FENCE();
+
+        uint32_t w_issued = 0u, w_landed = 0u, out_done = 0u;
+        uint32_t rd_issued = PHYS_RD32(kNoc0RdResp);
+        uint32_t slot_rd_target[4]{};
+
+        while (w_landed < my_strips || out_done < my_strips) {
+            if (w_issued < my_strips && (w_issued - w_landed) < 4u && (w_issued - m.w_free) < 4u) {
+                const uint32_t gs = rank + w_issued * nc;
+                const uint32_t slot = w_issued & 3u;
+                noc0_read_chunked(c.dram_noc0[gs & 7u], ld.lm_head_w_addr + (gs >> 3u) * kStripB,
+                                  LING_L1_W_RING_ADDR + slot * 81920u, kStripB, slot, vc, rd_issued);
+                slot_rd_target[slot] = rd_issued;
+                ++w_issued;
+            }
+            while (w_landed < w_issued) {
+                const uint32_t ls = w_landed & 3u;
+                if ((int32_t)(PHYS_RD32(kNoc0RdResp) - slot_rd_target[ls]) < 0 || !noc_id_idle(kNoc0, ls)) break;
+                ++w_landed;
+                m.w_ready = w_landed;
+                FENCE();
+            }
+            while (out_done < my_strips && m.out_ready > out_done) {
+                const uint32_t gs = rank + out_done * nc;
+                const uint32_t base_row = gs << 4u;
+                const uint32_t out_slot = LING_L1_OUT_RING_ADDR + (out_done & (LING_OUT_RING_SLOTS - 1u)) * 4096u;
+                for (uint32_t t = 0u; t < M; ++t) {
+                    const uint32_t src_t = out_slot + t * 64u;
+                    if (need_logits) {
+                        noc0_write_sync(c.dram_noc0[0], c.scratch_dram_addr + (t * total_rows + base_row) * 4u,
+                                        src_t, 64u);
+                    }
+                    const auto *lg = (const float *)src_t;
+                    float bv = best_v[t];
+                    uint32_t bi = best_i[t];
+                    for (uint32_t i = 0u; i < 16u; ++i) {
+                        const uint32_t idx = base_row + i;
+                        if (idx >= total_rows) break;
+                        const float v = lg[i];
+                        if (v > bv || (v == bv && idx < bi)) {
+                            bv = v;
+                            bi = idx;
+                        }
+                    }
+                    best_v[t] = bv;
+                    best_i[t] = bi;
+                }
+                ++out_done;
+                m.out_free = out_done;
+                FENCE();
+            }
+        }
+        for (uint32_t r = 1u; r <= 4u; ++r) {
+            while (m.done[r] != seq) FENCE();
+        }
+        FENCE();
+    }
+
+    // Gather just 64 B/core local argmax slots to Lead Core 0 -> deterministic chip-wide argmax!
+    const uint32_t my_slot = kLmGather + rank * uint32_t(sizeof(LingLmCoreMax));
+    auto *cm = (LingLmCoreMax *)my_slot;
+    for (uint32_t t = 0u; t < LING_MAX_BATCH; ++t) {
+        cm->v[t] = (t < M) ? best_v[t] : -1.0e30f;
+        cm->idx[t] = (t < M) ? best_i[t] : 0xFFFFFFFFu;
+    }
+    FENCE();
+    if (rank > 0u) {
+        if (c.is_silicon != 0u && (rank & 1u) != 0u) {
+            const uint32_t wr_t = PHYS_RD32(kNoc1WrAck) + 1u;
+            noc1_write_async(c.lead_noc1_coord, my_slot, my_slot, sizeof(LingLmCoreMax), 9u, vc);
+            noc1_wait_wr_ack(wr_t, 9u);
+        } else {
+            noc0_write_sync(c.lead_coord, my_slot, my_slot, sizeof(LingLmCoreMax));
+        }
+    }
+    sync_chip();
+
+    if (rank == 0u) {
+        float g_v[LING_MAX_BATCH];
+        uint32_t g_i[LING_MAX_BATCH];
+        for (uint32_t t = 0u; t < M; ++t) {
+            g_v[t] = -1.0e30f;
+            g_i[t] = 0xFFFFFFFFu;
+        }
+        for (uint32_t rc = 0u; rc < nc; ++rc) {
+            const auto *s = (const LingLmCoreMax *)(kLmGather + rc * uint32_t(sizeof(LingLmCoreMax)));
+            for (uint32_t t = 0u; t < M; ++t) {
+                const uint32_t idx = s->idx[t];
+                const float v = s->v[t];
+                if (idx != 0xFFFFFFFFu && (v > g_v[t] || (v == g_v[t] && idx < g_i[t]))) {
+                    g_v[t] = v;
+                    g_i[t] = idx;
                 }
             }
         }
-    }
-    if (rank == 0u) {
-        uint32_t vb = 0u;
-        memcpy(&vb, &best_v, 4u);
-        step_mb().aux0 = best_i;
-        step_mb().aux1 = vb;
+        auto *am = (LingLmHeadBatchArgmax *)LING_L1_SCALAR_ADDR;
+        for (uint32_t t = 0u; t < M; ++t) {
+            am->best_i[t] = (g_i[t] == 0xFFFFFFFFu) ? 0u : g_i[t];
+            uint32_t vb = 0u;
+            memcpy(&vb, &g_v[t], 4u);
+            am->best_v_bits[t] = vb;
+        }
+        step_mb().aux0 = am->best_i[M - 1u];
+        step_mb().aux1 = am->best_v_bits[M - 1u];
         FENCE();
     }
     sync_chip();
@@ -1406,6 +1551,65 @@ constexpr uint32_t kMoeL1XTbl = LING_L1_SCRATCH_ADDR + 0x30000u; // 2 KiB (up to
 #include "ling_csa_brisc.h"
 #include "ling_moe_brisc.h"
 #include "ling_batch_brisc.h"
+
+namespace {
+
+// Milestone 3m: On-device multi-layer range execution [l_beg .. l_end).
+// Breaks immediately with step_mb().aux0 = 1u, aux1 = li if any MoE layer hits a cold GDDR6 miss!
+[[gnu::noinline, gnu::optimize("Os")]] static void ling_run_forward_range(uint32_t range_packed, uint32_t pos,
+                                                                          uint32_t m_rows, bool save_rb) {
+    const volatile LingDecodeConfig &c = cfg_ro();
+    const uint32_t l_beg = range_packed & 0xFFu;
+    const uint32_t l_end = (range_packed >> 8u) & 0xFFu;
+    if (c.core_rank == 0u) {
+        step_mb().aux0 = 0u;
+        step_mb().aux1 = l_end;
+        FENCE();
+    }
+    sync_chip();
+    for (uint32_t li = l_beg; li < l_end; ++li) {
+        const uint32_t fl = layer_desc(li).flags;
+        const bool is_csa = (fl & LING_LAYER_FLAG_CSA) != 0u;
+        const bool is_moe = (fl & LING_LAYER_FLAG_MOE) != 0u;
+        if (m_rows <= 1u) {
+            if (is_csa) ling_run_csa_layer(li, pos);
+            else ling_run_kda_layer(li);
+            if (!is_moe) {
+                ling_run_dense_ffn_layer(li);
+            } else {
+                ling_run_moe_layer(li);
+                if (((const volatile LingRouterResult *)LING_L1_SCALAR_ADDR)->miss_mask != 0u) {
+                    if (c.core_rank == 0u) {
+                        step_mb().aux0 = 1u;
+                        step_mb().aux1 = li;
+                        FENCE();
+                    }
+                    sync_chip();
+                    return;
+                }
+            }
+        } else {
+            if (is_csa) ling_run_csa_layer_batch(li, pos, m_rows, save_rb);
+            else ling_run_kda_layer_batch(li, m_rows, save_rb);
+            if (!is_moe) {
+                ling_run_dense_ffn_layer_batch(li, m_rows);
+            } else {
+                ling_run_moe_layer_batch(li, m_rows);
+                if (((const volatile LingBatchRouterResult *)LING_L1_SCALAR_ADDR)->miss_mask64 != 0ULL) {
+                    if (c.core_rank == 0u) {
+                        step_mb().aux0 = 1u;
+                        step_mb().aux1 = li;
+                        FENCE();
+                    }
+                    sync_chip();
+                    return;
+                }
+            }
+        }
+    }
+}
+
+} // namespace
 
 extern "C" uint32_t __bss_start[];
 extern "C" uint32_t __bss_end[];
@@ -1464,6 +1668,7 @@ extern "C" [[gnu::optimize("Os")]] void brisc_main() {
         const uint32_t fl = mb.flags;
         const uint32_t m_rows = LING_MB_M_ROWS(fl);
         const bool save_rb = (fl & LING_MB_FLAG_SAVE_RB) != 0u;
+        const bool need_logits = (fl & LING_MB_FLAG_NEED_LOGITS) != 0u;
         const uint32_t t0 = wall_clock();
 
         if (op == LING_OP_STOP) {
@@ -1476,6 +1681,10 @@ extern "C" [[gnu::optimize("Os")]] void brisc_main() {
             for (;;) {}
         } else if (op == LING_OP_RESTORE_RB) {
             ling_run_restore_rb(layer_idx, pos);
+        } else if (op == LING_OP_FORWARD_RANGE) {
+            ling_run_forward_range(layer_idx, pos, m_rows, save_rb);
+        } else if (op == LING_OP_FINAL_LM_HEAD) {
+            ling_run_final_lm_head_dist(layer_idx, m_rows, need_logits);
         } else if (m_rows <= 1u) {
             if (op == LING_OP_KDA_LAYER) {
                 ling_run_kda_layer(layer_idx);
@@ -1487,8 +1696,6 @@ extern "C" [[gnu::optimize("Os")]] void brisc_main() {
                 ling_run_dense_ffn_layer(layer_idx);
             } else if (op == LING_OP_MOE_EXEC) {
                 ling_run_moe_exec(layer_idx);
-            } else if (op == LING_OP_FINAL_LM_HEAD) {
-                ling_run_final_lm_head(layer_idx);
             }
         } else {
             if (op == LING_OP_KDA_LAYER) {
@@ -1501,8 +1708,6 @@ extern "C" [[gnu::optimize("Os")]] void brisc_main() {
                 ling_run_dense_ffn_layer_batch(layer_idx, m_rows);
             } else if (op == LING_OP_MOE_EXEC) {
                 ling_run_moe_exec_batch(layer_idx, m_rows);
-            } else if (op == LING_OP_FINAL_LM_HEAD) {
-                ling_run_final_lm_head_batch(layer_idx, m_rows);
             }
         }
 

@@ -871,6 +871,42 @@ void LingEngine::reset() {
     taps_valid_ = false;
 }
 
+void LingEngine::run_layer_range(uint32_t l_beg, uint32_t l_end, uint32_t pos, uint32_t m_rows, bool save_rb) {
+    if (l_beg >= l_end) return;
+    const uint32_t range_flags = ((m_rows > 1u) ? m_rows : 0u) | (save_rb ? LING_MB_FLAG_SAVE_RB : 0u);
+    const uint32_t exec_flags = (m_rows > 1u) ? m_rows : 0u;
+    uint32_t cur = l_beg;
+    while (cur < l_end) {
+        run_op_all(LING_OP_FORWARD_RANGE, cur | (l_end << 8u), pos, range_flags);
+        const uint32_t need_exp =
+            sess_.read_l1_u32(0u, lead_[0], LING_L1_STEP_MB_ADDR + uint32_t(offsetof(LingStepMailbox, aux0)));
+        if (need_exp == 0u) break;
+        const uint32_t miss_l =
+            sess_.read_l1_u32(0u, lead_[0], LING_L1_STEP_MB_ADDR + uint32_t(offsetof(LingStepMailbox, aux1)));
+        if (m_rows <= 1u) {
+            LingRouterResult rr{};
+            sess_.read_l1(0u, lead_[0], LING_L1_SCALAR_ADDR, &rr, sizeof(rr));
+            expert_store_.resolve_and_fetch(sess_, uint32_t(moe_idx_of_layer_[miss_l]), rr.picks, rr.num_active,
+                                            rr.exp_slots);
+            rr.miss_mask = 0u;
+            for (size_t r = 0u; r < num_chips_; ++r) {
+                sess_.write_l1(r, lead_[r], LING_L1_SCALAR_ADDR, &rr, sizeof(rr));
+            }
+        } else {
+            LingBatchRouterResult br{};
+            sess_.read_l1(0u, lead_[0], LING_L1_SCALAR_ADDR, &br, sizeof(br));
+            expert_store_.resolve_and_fetch(sess_, uint32_t(moe_idx_of_layer_[miss_l]), br.unique_eids,
+                                            br.num_unique, br.unique_slots);
+            br.miss_mask64 = 0ULL;
+            for (size_t r = 0u; r < num_chips_; ++r) {
+                sess_.write_l1(r, lead_[r], LING_L1_SCALAR_ADDR, &br, sizeof(br));
+            }
+        }
+        run_op_all(LING_OP_MOE_EXEC, miss_l, pos, exec_flags);
+        cur = miss_l + 1u;
+    }
+}
+
 int32_t LingEngine::forward_token_internal(int32_t token_id, uint32_t pos, float *out_logits, size_t logits_cap,
                                            bool capture_taps) {
     if (token_id < 0 || uint32_t(token_id) >= vocab_size_) {
@@ -881,42 +917,27 @@ int32_t LingEngine::forward_token_internal(int32_t token_id, uint32_t pos, float
         sess_.write_dram(r, 0u, x_dram_addr_, embed_row_buf_.data(), LING_FW_DIM * 2u);
     }
 
-    for (uint32_t l = 0u; l < num_layers_; ++l) {
-        run_op_all(is_csa_[l] ? LING_OP_CSA_LAYER : LING_OP_KDA_LAYER, l, pos);
-        if (!is_moe_[l]) {
-            run_op_all(LING_OP_DENSE_FFN, l, pos);
-        } else {
-            run_op_all(LING_OP_MOE_LAYER, l, pos);
-            const uint32_t need_exp =
-                sess_.read_l1_u32(0u, lead_[0], LING_L1_STEP_MB_ADDR + uint32_t(offsetof(LingStepMailbox, aux0)));
-            if (need_exp != 0u) {
-                LingRouterResult rr{};
-                sess_.read_l1(0u, lead_[0], LING_L1_SCALAR_ADDR, &rr, sizeof(rr));
-                expert_store_.resolve_and_fetch(sess_, uint32_t(moe_idx_of_layer_[l]), rr.picks, rr.num_active,
-                                                rr.exp_slots);
-                rr.miss_mask = 0u;
-                for (size_t r = 0u; r < num_chips_; ++r) {
-                    sess_.write_l1(r, lead_[r], LING_L1_SCALAR_ADDR, &rr, sizeof(rr));
-                }
-                run_op_all(LING_OP_MOE_EXEC, l, pos);
-            }
-        }
-        if (capture_taps && has_dspark_) {
-            for (int t = 0; t < 3; ++t) {
-                if (l == tap_layers_[t]) {
-                    sess_.read_dram(0u, 0u, x_dram_addr_, embed_row_buf_.data(), LING_FW_DIM * 2u);
-                    for (uint32_t i = 0u; i < LING_FW_DIM; ++i) tap_hidden_[t][i] = bf2f(embed_row_buf_[i]);
-                }
-            }
-        }
-    }
     if (capture_taps && has_dspark_) {
+        uint32_t cur_l = 0u;
+        for (int t = 0; t < 3; ++t) {
+            const uint32_t tap_l = tap_layers_[t];
+            if (tap_l >= cur_l && tap_l < num_layers_) {
+                run_layer_range(cur_l, tap_l + 1u, pos, 1u, false);
+                cur_l = tap_l + 1u;
+            }
+            sess_.read_dram(0u, 0u, x_dram_addr_, embed_row_buf_.data(), LING_FW_DIM * 2u);
+            for (uint32_t i = 0u; i < LING_FW_DIM; ++i) tap_hidden_[t][i] = bf2f(embed_row_buf_[i]);
+        }
+        if (cur_l < num_layers_) run_layer_range(cur_l, num_layers_, pos, 1u, false);
         taps_valid_ = true;
         taps_pos_ = pos;
+    } else {
+        run_layer_range(0u, num_layers_, pos, 1u, false);
     }
 
-    // Final RMSNorm + TP4 LM Head
-    run_op_all(LING_OP_FINAL_LM_HEAD, lm_head_desc_idx_, pos);
+    // Final RMSNorm + 1-launch 120-core Distributed Local-Argmax TP4 LM Head
+    const uint32_t lm_flags = (out_logits && logits_cap > 0u) ? LING_MB_FLAG_NEED_LOGITS : 0u;
+    run_op_all(LING_OP_FINAL_LM_HEAD, lm_head_desc_idx_, pos, lm_flags);
     int32_t best_tok = 0;
     float best_val = -1.0e30f;
     for (size_t r = 0u; r < num_chips_; ++r) {
@@ -966,46 +987,29 @@ void LingEngine::forward_batch_internal(const int32_t *token_ids, uint32_t m_row
         sess_.write_dram(r, 0u, x_dram_addr_, batch_x.data(), batch_x.size() * 2u);
     }
 
-    const uint32_t attn_flags = m_rows | (save_rb ? LING_MB_FLAG_SAVE_RB : 0u);
-    const uint32_t ffn_flags = m_rows;
-    for (uint32_t l = 0u; l < num_layers_; ++l) {
-        run_op_all(is_csa_[l] ? LING_OP_CSA_LAYER : LING_OP_KDA_LAYER, l, start_pos, attn_flags);
-        if (!is_moe_[l]) {
-            run_op_all(LING_OP_DENSE_FFN, l, start_pos, ffn_flags);
-        } else {
-            run_op_all(LING_OP_MOE_LAYER, l, start_pos, ffn_flags);
-            const uint32_t need_exp =
-                sess_.read_l1_u32(0u, lead_[0], LING_L1_STEP_MB_ADDR + uint32_t(offsetof(LingStepMailbox, aux0)));
-            if (need_exp != 0u) {
-                LingBatchRouterResult br{};
-                sess_.read_l1(0u, lead_[0], LING_L1_SCALAR_ADDR, &br, sizeof(br));
-                expert_store_.resolve_and_fetch(sess_, uint32_t(moe_idx_of_layer_[l]), br.unique_eids, br.num_unique,
-                                                br.unique_slots);
-                br.miss_mask64 = 0ULL;
-                for (size_t r = 0u; r < num_chips_; ++r) {
-                    sess_.write_l1(r, lead_[r], LING_L1_SCALAR_ADDR, &br, sizeof(br));
-                }
-                run_op_all(LING_OP_MOE_EXEC, l, start_pos, ffn_flags);
-            }
-        }
-        if (capture_all_taps && has_dspark_) {
-            for (int t = 0; t < 3; ++t) {
-                if (l == tap_layers_[t]) {
-                    sess_.read_dram(0u, 0u, x_dram_addr_, batch_x.data(), batch_x.size() * 2u);
-                    for (uint32_t m = 0u; m < m_rows; ++m) {
-                        for (uint32_t i = 0u; i < D; ++i) tap_batch_[m][t][i] = bf2f(batch_x[size_t(m) * D + i]);
-                    }
-                }
-            }
-        }
-    }
     if (capture_all_taps && has_dspark_) {
+        uint32_t cur_l = 0u;
+        for (int t = 0; t < 3; ++t) {
+            const uint32_t tap_l = tap_layers_[t];
+            if (tap_l >= cur_l && tap_l < num_layers_) {
+                run_layer_range(cur_l, tap_l + 1u, start_pos, m_rows, save_rb);
+                cur_l = tap_l + 1u;
+            }
+            sess_.read_dram(0u, 0u, x_dram_addr_, batch_x.data(), batch_x.size() * 2u);
+            for (uint32_t m = 0u; m < m_rows; ++m) {
+                for (uint32_t i = 0u; i < D; ++i) tap_batch_[m][t][i] = bf2f(batch_x[size_t(m) * D + i]);
+            }
+        }
+        if (cur_l < num_layers_) run_layer_range(cur_l, num_layers_, start_pos, m_rows, save_rb);
         for (int t = 0; t < 3; ++t) tap_hidden_[t] = tap_batch_[m_rows - 1u][t];
         taps_valid_ = true;
         taps_pos_ = start_pos + m_rows - 1u;
+    } else {
+        run_layer_range(0u, num_layers_, start_pos, m_rows, save_rb);
     }
 
-    run_op_all(LING_OP_FINAL_LM_HEAD, lm_head_desc_idx_, start_pos, m_rows);
+    const uint32_t lm_flags = m_rows | ((out_last_logits && logits_cap > 0u) ? LING_MB_FLAG_NEED_LOGITS : 0u);
+    run_op_all(LING_OP_FINAL_LM_HEAD, lm_head_desc_idx_, start_pos, lm_flags);
     int32_t best_tok[LING_MAX_BATCH]{};
     float best_val[LING_MAX_BATCH];
     for (uint32_t m = 0u; m < m_rows; ++m) best_val[m] = -1.0e30f;
@@ -1165,8 +1169,9 @@ int32_t LingEngine::forward_prefill_superchunk(const int32_t *token_ids, uint32_
     int32_t best_tok = -1;
     if (is_final_superchunk) {
         const uint32_t last_row = s_rows - 1u;
-        run_op_all(LING_OP_FINAL_LM_HEAD, lm_head_desc_idx_, start_pos + last_row,
-                   1u | LING_MB_MAKE_X_OFF(last_row));
+        const uint32_t lm_flags =
+            1u | LING_MB_MAKE_X_OFF(last_row) | ((out_last_logits && logits_cap > 0u) ? LING_MB_FLAG_NEED_LOGITS : 0u);
+        run_op_all(LING_OP_FINAL_LM_HEAD, lm_head_desc_idx_, start_pos + last_row, lm_flags);
         float best_val = -1.0e30f;
         best_tok = 0;
         for (size_t r = 0u; r < num_chips_; ++r) {
@@ -1515,16 +1520,13 @@ void LingEngine::advance_dspark_batch(const std::vector<float> (*taps)[3], const
         }
     }
 
-    // 2. Run 3 DSpark MLA + 128E top-4 layers (100% resident in GDDR6, batched when m_rows > 1!)
+    // 2. Run all 3 DSpark MLA + 128E top-4 layers in ONE on-device LING_OP_FORWARD_RANGE call (100% GDDR6-pinned!)
     for (size_t r = 0u; r < num_chips_; ++r) {
         sess_.write_dram(r, 0u, x_dram_addr_, ds_x.data(), ds_x.size() * 2u);
     }
     const uint32_t fl = (m_rows > 1u) ? m_rows : 0u;
-    for (uint32_t dl = 0u; dl < dspark_num_layers_; ++dl) {
-        const uint32_t li = dspark_desc_base_ + dl;
-        run_op_all(LING_OP_CSA_LAYER, li, start_pos, fl);
-        run_op_all(LING_OP_MOE_LAYER, li, start_pos, fl);
-    }
+    run_op_all(LING_OP_FORWARD_RANGE, dspark_desc_base_ | ((dspark_desc_base_ + dspark_num_layers_) << 8u), start_pos,
+               fl);
     dspark_pos_ = start_pos + m_rows;
 
     if (out_last_ds_x) {

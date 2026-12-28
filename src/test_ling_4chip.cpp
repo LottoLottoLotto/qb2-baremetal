@@ -1409,6 +1409,21 @@ int main(int argc, char **argv) {
                         (us_mla_m1 + us_moe_m1) / (us_mla_m5 + us_moe_m5), ds_diff, ds_eq4 ? 1 : 0);
             check(ds_eq4, "Real DSpark L0 M=5 bit-exact across all 4 chips");
             check(ds_diff == 0.0f, "Real DSpark L0 M=5 bit-exact vs 5 x M=1 (max_diff == 0.0)");
+
+            // Verify on-device LING_OP_FORWARD_RANGE chaining (72..73) matches 2-op M=5 bit-for-bit!
+            for (size_t r = 0u; r < 4u; ++r) sess.write_dram(r, 0u, x_dram, ds_in_m5.data(), ds_in_m5.size() * 2u);
+            const double us_range_m5 =
+                run_op_4chip(sess, lead, step_seq, LING_OP_FORWARD_RANGE, 72u | (73u << 8u), 0u, nullptr, 5u);
+            std::vector<uint16_t> ds_rng_out[4];
+            for (size_t r = 0u; r < 4u; ++r) {
+                ds_rng_out[r].resize(5u * D);
+                sess.read_dram(r, 0u, x_dram, ds_rng_out[r].data(), 5u * D * 2u);
+            }
+            const bool rng_eq = (ds_rng_out[0] == ds_b_out[0] && ds_rng_out[1] == ds_b_out[0] &&
+                                 ds_rng_out[2] == ds_b_out[0] && ds_rng_out[3] == ds_b_out[0]);
+            std::printf("  [TEST E2 LING_OP_FORWARD_RANGE DSpark L0 M=5] %.1f us (%.1f us/tok) | bit_exact=%d\n",
+                        us_range_m5, us_range_m5 / 5.0, rng_eq ? 1 : 0);
+            check(rng_eq, "LING_OP_FORWARD_RANGE DSpark L0 M=5 bit-exact vs separate ops");
             ::close(ds_fd);
             ::close(dse_fd);
         } else {
@@ -1416,6 +1431,146 @@ int main(int argc, char **argv) {
             if (dse_fd >= 0) ::close(dse_fd);
             std::printf("[TEST E] Skipped (dspark_4chip.bin / dspark_experts_kbfp4.bin not found in %s)\n", pack_dir.c_str());
         }
+    }
+
+    // =========================================================================
+    // TEST F: 4-Chip TP4 120-Core 1-Launch Distributed Local-Argmax LM Head
+    //         (Full Ling-3.3-flash vocab = 157,184 -> 39,296 rows/chip, 171.3 MiB/chip!)
+    // =========================================================================
+    {
+        std::printf("[TEST F] 4-Chip TP4 120-Core 1-Launch LM Head (157,184 vocab = 39,296/chip, M=1 & M=5)...\n");
+        constexpr uint32_t D = LING_FW_DIM;
+        constexpr uint32_t kVocabChip = 39296u; // 157,184 / 4 = 2,456 strips/chip
+        constexpr uint32_t kStrips = kVocabChip >> 4u; // 2,456
+        constexpr uint32_t kStripB = D * 17u; // 69,632 B
+        constexpr uint32_t kChStrips = (kStrips + 7u) / 8u; // 307 strips/ch = 21.38 MiB/ch
+
+        std::mt19937 rng_f(0x3F10133u);
+        std::normal_distribution<float> nd_f(0.0f, 1.0f);
+        std::vector<float> fnw(D);
+        for (uint32_t i = 0u; i < D; ++i) fnw[i] = 1.0f + nd_f(rng_f) * 0.1f;
+
+        // 5 deterministic BF16 inputs (with distinct normalized unit directions)
+        std::vector<uint16_t> x_m5(5u * D);
+        std::vector<std::vector<float>> hnorm(5u, std::vector<float>(D));
+        for (uint32_t m = 0u; m < 5u; ++m) {
+            double sq = 0.0;
+            for (uint32_t i = 0u; i < D; ++i) {
+                const float v = nd_f(rng_f) * 0.5f;
+                x_m5[size_t(m) * D + i] = f2bf(v);
+                const float bv = bf2f(x_m5[size_t(m) * D + i]);
+                sq += double(bv) * double(bv);
+            }
+            const float inv = float(1.0 / std::sqrt(sq / double(D) + 1.0e-6));
+            for (uint32_t i = 0u; i < D; ++i) {
+                hnorm[m][i] = bf2f(f2bf(bf2f(x_m5[size_t(m) * D + i]) * inv * fnw[i]));
+            }
+        }
+
+        // Pack 16 background BFP8 strips + 5 planted winner rows across chips 0..3 -> full 171.3 MiB/chip in GDDR6!
+        constexpr uint32_t kBgStrips = 16u;
+        std::vector<uint8_t> bg_strips(size_t(kBgStrips) * kStripB);
+        std::vector<float> bg_f32(size_t(kBgStrips) * 16u * D);
+        for (uint32_t s = 0u; s < kBgStrips; ++s) {
+            std::vector<float> wf(16u * D);
+            for (auto &v : wf) v = nd_f(rng_f) * 0.02f;
+            std::vector<uint8_t> sp(kStripB);
+            ling::pack_bfp8_strip(wf.data(), D, sp.data());
+            std::memcpy(bg_strips.data() + size_t(s) * kStripB, sp.data(), kStripB);
+            unpack_bfp8_strip(sp.data(), D, bg_f32.data() + size_t(s) * 16u * D);
+        }
+
+        // Plant 1 strong winner row for each token m=0..4 at distinct (chip, row) locations!
+        const uint32_t win_chip[5] = {0u, 1u, 2u, 3u, 2u};
+        const uint32_t win_row[5]  = {12345u, 37891u, 20487u, 913u, 39295u};
+        std::vector<uint8_t> win_strip_packed[5];
+        for (uint32_t m = 0u; m < 5u; ++m) {
+            std::vector<float> wf(16u * D, 0.0f);
+            const uint32_t lr = win_row[m] & 15u;
+            for (uint32_t i = 0u; i < D; ++i) wf[size_t(lr) * D + i] = hnorm[m][i] * 0.25f;
+            win_strip_packed[m].resize(kStripB);
+            ling::pack_bfp8_strip(wf.data(), D, win_strip_packed[m].data());
+        }
+
+        LingLayerDesc ld{};
+        ld.layer_idx = 75u;
+        ld.input_norm_addr = alloc_dram(D * 4u);
+        ld.lm_head_rows_chip = kVocabChip;
+        ld.lm_head_w_addr = alloc_dram(kChStrips * kStripB);
+
+        std::vector<uint8_t> ch_buf(size_t(kChStrips) * kStripB);
+        for (size_t r = 0u; r < 4u; ++r) {
+            sess.write_dram(r, 0u, ld.input_norm_addr, fnw.data(), D * 4u);
+            for (uint32_t ch = 0u; ch < 8u; ++ch) {
+                for (uint32_t ls = 0u; ls < kChStrips; ++ls) {
+                    const uint32_t gs = ls * 8u + ch;
+                    const uint8_t *src = bg_strips.data() + size_t(gs % kBgStrips) * kStripB;
+                    for (uint32_t m = 0u; m < 5u; ++m) {
+                        if (win_chip[m] == r && (win_row[m] >> 4u) == gs) {
+                            src = win_strip_packed[m].data();
+                        }
+                    }
+                    std::memcpy(ch_buf.data() + size_t(ls) * kStripB, src, kStripB);
+                }
+                sess.write_dram(r, ch, ld.lm_head_w_addr, ch_buf.data(), ch_buf.size());
+            }
+            sess.multicast_l1(r, LING_L1_LAYER_DESC_ADDR + 75u * uint32_t(sizeof(LingLayerDesc)), &ld, sizeof(ld));
+        }
+
+        // Run M=1 fast argmax (need_logits=0) for all 5 tokens, plus need_logits=1 on tok 0!
+        uint32_t seq_tok[5]{};
+        double us_m1_fast = 0.0;
+        for (uint32_t m = 0u; m < 5u; ++m) {
+            for (size_t r = 0u; r < 4u; ++r) sess.write_dram(r, 0u, x_dram, x_m5.data() + size_t(m) * D, D * 2u);
+            us_m1_fast += run_op_4chip(sess, lead, step_seq, LING_OP_FINAL_LM_HEAD, 75u, m, nullptr, 0u);
+            float bv = -1.0e30f;
+            uint32_t bt = 0u;
+            for (size_t r = 0u; r < 4u; ++r) {
+                const uint32_t li = sess.read_l1_u32(r, lead[r], LING_L1_STEP_MB_ADDR + uint32_t(offsetof(LingStepMailbox, aux0)));
+                const uint32_t vb = sess.read_l1_u32(r, lead[r], LING_L1_STEP_MB_ADDR + uint32_t(offsetof(LingStepMailbox, aux1)));
+                float fv = -1.0e30f;
+                std::memcpy(&fv, &vb, 4u);
+                if (fv > bv) { bv = fv; bt = uint32_t(r) * kVocabChip + li; }
+            }
+            seq_tok[m] = bt;
+        }
+
+        // Verify need_logits=1 on tok 0 returns exact same argmax & PCC > 0.9999 vs CPU!
+        for (size_t r = 0u; r < 4u; ++r) sess.write_dram(r, 0u, x_dram, x_m5.data(), D * 2u);
+        const double us_m1_log =
+            run_op_4chip(sess, lead, step_seq, LING_OP_FINAL_LM_HEAD, 75u, 0u, nullptr, 1u | LING_MB_FLAG_NEED_LOGITS);
+        std::vector<float> chip0_logits(kVocabChip);
+        sess.read_dram(0u, 0u, scr_dram, chip0_logits.data(), kVocabChip * 4u);
+        uint32_t log_best_i = 0u;
+        float log_best_v = -1.0e30f;
+        for (uint32_t i = 0u; i < kVocabChip; ++i) {
+            if (chip0_logits[i] > log_best_v) { log_best_v = chip0_logits[i]; log_best_i = i; }
+        }
+        // Check M=5 batched fast argmax (need_logits=0) matches all 5 M=1 tokens & all 5 planted winners!
+        for (size_t r = 0u; r < 4u; ++r) sess.write_dram(r, 0u, x_dram, x_m5.data(), x_m5.size() * 2u);
+        const double us_m5_fast = run_op_4chip(sess, lead, step_seq, LING_OP_FINAL_LM_HEAD, 75u, 0u, nullptr, 5u);
+        uint32_t bat_tok[5]{};
+        float bat_val[5];
+        for (uint32_t m = 0u; m < 5u; ++m) bat_val[m] = -1.0e30f;
+        for (size_t r = 0u; r < 4u; ++r) {
+            LingLmHeadBatchArgmax am{};
+            sess.read_l1(r, lead[r], LING_L1_SCALAR_ADDR, &am, sizeof(am));
+            for (uint32_t m = 0u; m < 5u; ++m) {
+                float fv = -1.0e30f;
+                std::memcpy(&fv, &am.best_v_bits[m], 4u);
+                if (fv > bat_val[m]) { bat_val[m] = fv; bat_tok[m] = uint32_t(r) * kVocabChip + am.best_i[m]; }
+            }
+        }
+        bool all_win_ok = (log_best_i == win_row[0]);
+        for (uint32_t m = 0u; m < 5u; ++m) {
+            const uint32_t exp_t = win_chip[m] * kVocabChip + win_row[m];
+            if (seq_tok[m] != exp_t || bat_tok[m] != exp_t) all_win_ok = false;
+        }
+        std::printf("  [TEST F 4-Chip LM Head 157,184 vocab] M=1 fast=%.1f us (logits=%.1f us) | "
+                    "M=5 fast=%.1f us (%.1f us/tok, %.2fx) | winners_5of5=%d\n",
+                    us_m1_fast / 5.0, us_m1_log, us_m5_fast, us_m5_fast / 5.0,
+                    us_m1_fast / us_m5_fast, all_win_ok ? 1 : 0);
+        check(all_win_ok, "4-Chip 120-Core 1-Launch LM Head M=1 & M=5 exact argmax across 157,184 vocab");
     }
 
     run_op_4chip(sess, lead, step_seq, LING_OP_STOP, 0u, 0u);

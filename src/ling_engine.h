@@ -98,6 +98,7 @@ private:
                                        bool is_final_superchunk, float *out_last_logits = nullptr,
                                        size_t logits_cap = 0u);
     void run_op_all(uint32_t op, uint32_t layer_idx, uint32_t pos, uint32_t flags = 0u);
+    void run_layer_range(uint32_t l_beg, uint32_t l_end, uint32_t pos, uint32_t m_rows, bool save_rb);
     void capture_kda_rollback_state();
     void restore_kda_rollback_state();
     void advance_dspark_batch(const std::vector<float> (*taps)[3], const int32_t *committed_next_toks, uint32_t m_rows,
