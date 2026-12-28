@@ -1077,86 +1077,161 @@ constexpr uint32_t kBmExpTbl  = LING_L1_ACT_ADDR + 0x7B800u; //   2 KiB exp_slot
                             nullptr, nullptr, nullptr, true, false, 0u);
 
     // 4. Deduplicated Unique Routed Experts in strictly ascending expert_id order!
+    // Milestone 3k: Process in windows of U_WIN = 8 consecutive unique experts using kBmAcc+kBmYTmp
+    // ([0x070000..0x09D000), 100% free before Step 5 gather!): parallel 8-core scale load + fused 120-core
+    // cnt==1 (w1+w3) & SwiGLU + fused pipelined w2 across maximal contiguous cnt==1 runs!
+    const uint32_t nc = c.num_cores;
     const uint32_t tile_b = exp_bfp8 ? 272u : 144u;
     const uint32_t w13_ch_b = 3u * LING_FW_DIM_TILES * tile_b;
     const uint32_t w2_ch_b = 32u * LING_FW_MOE_TILES_CHIP * tile_b;
     const auto *br = (const volatile LingBatchRouterResult *)LING_L1_SCALAR_ADDR;
     const uint32_t n_uniq = br->num_unique;
 
-    for (uint32_t u = 0u; u < n_uniq; ++u) {
-        const uint32_t slot_addr = br->unique_slots[u];
-        const uint8_t mask = br->tok_mask[u];
-        if (slot_addr == 0u || mask == 0u) continue;
-        const uint16_t eid = br->unique_eids[u];
+    constexpr uint32_t kUWin = 8u;
+    constexpr uint32_t kBmWinW13   = LING_L1_ACT_ADDR + 0x30000u; //  20 KiB [8][640] FP32
+    constexpr uint32_t kBmWinHMid1 = LING_L1_ACT_ADDR + 0x36000u; //   5 KiB [8][320] BF16 (640 B stride, 16B aligned)
+    constexpr uint32_t kBmWinAdAll = LING_L1_ACT_ADDR + 0x38000u; // 128 KiB [8][4096] FP32
+    constexpr uint32_t kBmWinAgAu  = LING_L1_ACT_ADDR + 0x58000u; //  20 KiB [8][640] FP32 (2,560 B/expert)
+    constexpr uint32_t kBmScTmp    = LING_L1_SCRATCH_ADDR + 0x10000u; // 18,944 B (disjoint from local_acc & kBmAllXTiled)
 
-        uint8_t act_t[LING_MAX_BATCH];
-        float row_w[LING_MAX_BATCH];
-        uint32_t cnt = 0u;
-        for (uint32_t t = 0u; t < M; ++t) {
-            if ((mask & (1u << t)) != 0u) {
-                act_t[cnt] = uint8_t(t);
-                float wt = 0.0f;
-                const uint32_t na = br->tok_num_act[t];
-                for (uint32_t k = 0u; k < na; ++k) {
-                    if (br->tok_picks[t][k] == eid) { wt = br->tok_weights[t][k]; break; }
+    for (uint32_t u0 = 0u; u0 < n_uniq; u0 += kUWin) {
+        uint32_t w1_w[kUWin], w3_w[kUWin], w2_w[kUWin], sc_w[kUWin], cnt_w[kUWin];
+        uint8_t act_w[kUWin][LING_MAX_BATCH];
+        float rw_w[kUWin][LING_MAX_BATCH];
+        uint32_t bn = 0u;
+        const uint32_t u_lim = (u0 + kUWin < n_uniq) ? (u0 + kUWin) : n_uniq;
+        for (uint32_t u = u0; u < u_lim; ++u) {
+            const uint32_t slot_addr = br->unique_slots[u];
+            const uint8_t mask = br->tok_mask[u];
+            if (slot_addr == 0u || mask == 0u) continue;
+            const uint16_t eid = br->unique_eids[u];
+            uint32_t cnt = 0u;
+            for (uint32_t t = 0u; t < M; ++t) {
+                if ((mask & (1u << t)) != 0u) {
+                    act_w[bn][cnt] = uint8_t(t);
+                    float wt = 0.0f;
+                    const uint32_t na = br->tok_num_act[t];
+                    for (uint32_t k = 0u; k < na; ++k) {
+                        if (br->tok_picks[t][k] == eid) { wt = br->tok_weights[t][k]; break; }
+                    }
+                    rw_w[bn][cnt] = wt;
+                    ++cnt;
                 }
-                row_w[cnt] = wt;
-                ++cnt;
             }
+            if (cnt == 0u) continue;
+            w1_w[bn] = slot_addr;
+            w3_w[bn] = slot_addr + w13_ch_b;
+            w2_w[bn] = slot_addr + 2u * w13_ch_b;
+            sc_w[bn] = w2_w[bn] + w2_ch_b;
+            cnt_w[bn] = cnt;
+            ++bn;
+        }
+        if (bn == 0u) continue;
+
+        // 4a. Parallel bn-core scale DRAM load + single mcast for all bn experts in this window!
+        if (!exp_bfp8) {
+            for (uint32_t j = rank; j < bn; j += nc) {
+                noc0_read_sync(c.dram_noc0[0], sc_w[j], kBmScTmp,
+                               (LING_FW_MOE_HIDDEN_CHIP * 2u + LING_FW_DIM) * 4u);
+                const uint32_t agau_dst = kBmWinAgAu + j * (LING_FW_MOE_HIDDEN_CHIP * 2u * 4u);
+                const uint32_t ad_src = kBmScTmp + LING_FW_MOE_HIDDEN_CHIP * 2u * 4u;
+                const uint32_t ad_dst = kBmWinAdAll + j * (LING_FW_DIM * 4u);
+                if (rank == 0u) {
+                    memcpy((void *)agau_dst, (const void *)kBmScTmp, LING_FW_MOE_HIDDEN_CHIP * 2u * 4u);
+                    memcpy((void *)ad_dst, (const void *)ad_src, LING_FW_DIM * 4u);
+                } else {
+                    noc0_write_sync(c.lead_coord, agau_dst, kBmScTmp, LING_FW_MOE_HIDDEN_CHIP * 2u * 4u);
+                    noc0_write_sync(c.lead_coord, ad_dst, ad_src, LING_FW_DIM * 4u);
+                }
+            }
+            sync_chip();
+            if (rank == 0u) {
+                noc0_mcast_all(kBmWinAgAu, kBmWinAgAu, bn * (LING_FW_MOE_HIDDEN_CHIP * 2u * 4u), false);
+                noc0_mcast_all(kBmWinAdAll, kBmWinAdAll, bn * (LING_FW_DIM * 4u), false);
+            }
+            sync_chip();
         }
 
-        const uint32_t w1_addr = slot_addr;
-        const uint32_t w3_addr = slot_addr + w13_ch_b;
-        const uint32_t w2_addr = slot_addr + 2u * w13_ch_b;
-        const uint32_t sc_addr = w2_addr + w2_ch_b;
-
-        if (cnt == 1u) {
-            const uint32_t x_t0 = kBmHNorm + uint32_t(act_t[0]) * LING_FW_DIM * 2u;
-            ling_mvmul_generic(w1_addr, LING_FW_MOE_HIDDEN_CHIP, LING_FW_DIM, x_t0, kBmW1Out, false, false, exp_wfmt);
-            ling_mvmul_generic(w3_addr, LING_FW_MOE_HIDDEN_CHIP, LING_FW_DIM, x_t0, kBmW3Out, false, false, exp_wfmt);
+        // 4b. Fused 120-core (w1 + w3) + parallel SwiGLU for ALL cnt==1 experts in this window!
+        uint32_t u1_j[kUWin], w1_1[kUWin], w3_1[kUWin], x_1[kUWin], j_to_p[kUWin];
+        uint32_t n1 = 0u;
+        for (uint32_t j = 0u; j < bn; ++j) {
+            j_to_p[j] = kUWin;
+            if (cnt_w[j] == 1u) {
+                j_to_p[j] = n1;
+                u1_j[n1] = j;
+                w1_1[n1] = w1_w[j];
+                w3_1[n1] = w3_w[j];
+                x_1[n1] = kBmHNorm + uint32_t(act_w[j][0]) * (LING_FW_DIM * 2u);
+                ++n1;
+            }
+        }
+        if (n1 > 0u) {
+            ling_mvmul_moe_w13_row1_multi(w1_1, w3_1, x_1, n1, kBmWinW13, exp_wfmt, false);
             if (rank == 0u) {
-                const float *ag = nullptr;
-                const float *au = nullptr;
-                if (!exp_bfp8) {
-                    noc0_read_sync(c.dram_noc0[0], sc_addr, kBmScales,
-                                   (LING_FW_MOE_HIDDEN_CHIP * 2u + LING_FW_DIM) * 4u);
-                    noc0_mcast_all(kBmScales, kBmScales, (LING_FW_MOE_HIDDEN_CHIP * 2u + LING_FW_DIM) * 4u, false);
-                    ag = (const float *)kBmScales;
-                    au = ag + LING_FW_MOE_HIDDEN_CHIP;
-                }
-                ling_swiglu_scaled_o2((const float *)kBmW1Out, (const float *)kBmW3Out, ag, au,
-                                      (uint16_t *)kBmHMid, LING_FW_MOE_HIDDEN_CHIP, clamp10);
+                noc0_mcast_all(kBmWinW13, kBmWinW13, n1 * (LING_FW_MOE_HIDDEN_CHIP * 2u * 4u), false);
+            }
+            sync_chip();
+            for (uint32_t p = rank; p < n1; p += nc) {
+                const uint32_t j = u1_j[p];
+                const float *ag = exp_bfp8 ? nullptr : (const float *)(kBmWinAgAu + j * (LING_FW_MOE_HIDDEN_CHIP * 2u * 4u));
+                const float *au = exp_bfp8 ? nullptr : (ag + LING_FW_MOE_HIDDEN_CHIP);
+                const auto *w1_p = (const float *)(kBmWinW13 + p * (LING_FW_MOE_HIDDEN_CHIP * 2u * 4u));
+                const float *w3_p = w1_p + LING_FW_MOE_HIDDEN_CHIP;
+                const uint32_t hm_dst = kBmWinHMid1 + p * (LING_FW_MOE_HIDDEN_CHIP * 2u);
+                ling_swiglu_scaled_o2(w1_p, w3_p, ag, au, (uint16_t *)hm_dst, LING_FW_MOE_HIDDEN_CHIP, clamp10);
                 FENCE();
-            }
-            sync_chip();
-            const float *ad = exp_bfp8 ? nullptr : ((const float *)kBmScales + LING_FW_MOE_HIDDEN_CHIP * 2u);
-            ling_mvmul_w2_acc_local(w2_addr, LING_FW_DIM, LING_FW_MOE_HIDDEN_CHIP, 1u, M, kBmHMid, local_acc,
-                                    act_t, row_w, ad, false, true, exp_wfmt);
-        } else {
-            uint32_t x_use = kBmAllXTiled;
-            if (cnt != M) {
-                ling_tile_x_indexed_o2((const uint16_t *)kBmHNorm, act_t, cnt, LING_FW_DIM, kBmXTiled);
-                sync_chip();
-                x_use = kBmXTiled;
-            }
-            ling_mvmul_batch(w1_addr, LING_FW_MOE_HIDDEN_CHIP, LING_FW_DIM, cnt, x_use, kBmW1Out, false, exp_wfmt);
-            ling_mvmul_batch(w3_addr, LING_FW_MOE_HIDDEN_CHIP, LING_FW_DIM, cnt, x_use, kBmW3Out, false, exp_wfmt);
-            if (!exp_bfp8) {
-                if (rank == 0u) {
-                    noc0_read_sync(c.dram_noc0[0], sc_addr, kBmScales,
-                                   (LING_FW_MOE_HIDDEN_CHIP * 2u + LING_FW_DIM) * 4u);
-                    noc0_mcast_all(kBmScales, kBmScales, (LING_FW_MOE_HIDDEN_CHIP * 2u + LING_FW_DIM) * 4u, false);
+                if (rank > 0u) {
+                    noc0_write_sync(c.lead_coord, hm_dst, hm_dst, LING_FW_MOE_HIDDEN_CHIP * 2u);
                 }
-                sync_chip();
             }
-            const float *ag = exp_bfp8 ? nullptr : (const float *)kBmScales;
-            const float *au = exp_bfp8 ? nullptr : (ag + LING_FW_MOE_HIDDEN_CHIP);
-            const float *ad = exp_bfp8 ? nullptr : (ag + LING_FW_MOE_HIDDEN_CHIP * 2u);
-            ling_swiglu_parallel(kBmW1Out, kBmW3Out, ag, au, kBmHMid, cnt, LING_FW_MOE_HIDDEN_CHIP, clamp10, true);
-            ling_tile_x_local_o2((const uint16_t *)kBmHMid, cnt, LING_FW_MOE_HIDDEN_CHIP, kBmXTiled);
             sync_chip();
-            ling_mvmul_w2_acc_local(w2_addr, LING_FW_DIM, LING_FW_MOE_HIDDEN_CHIP, cnt, M, kBmXTiled, local_acc,
-                                    act_t, row_w, ad, false, false, exp_wfmt);
+            if (rank == 0u) {
+                noc0_mcast_all(kBmWinHMid1, kBmWinHMid1, n1 * (LING_FW_MOE_HIDDEN_CHIP * 2u), false);
+            }
+            sync_chip();
+        }
+
+        // 4c. Strictly ascending w2 accumulation (j = 0 .. bn - 1): fuse maximal contiguous cnt==1 runs!
+        uint32_t j = 0u;
+        while (j < bn) {
+            if (cnt_w[j] == 1u) {
+                uint32_t w2_r[kUWin], hm_r[kUWin], ad_r[kUWin];
+                uint8_t at_r[kUWin];
+                float wt_r[kUWin];
+                uint32_t nr = 0u;
+                while (j < bn && cnt_w[j] == 1u) {
+                    const uint32_t p = j_to_p[j];
+                    w2_r[nr] = w2_w[j];
+                    hm_r[nr] = kBmWinHMid1 + p * (LING_FW_MOE_HIDDEN_CHIP * 2u);
+                    ad_r[nr] = exp_bfp8 ? 0u : (kBmWinAdAll + j * (LING_FW_DIM * 4u));
+                    at_r[nr] = act_w[j][0];
+                    wt_r[nr] = rw_w[j][0];
+                    ++nr;
+                    ++j;
+                }
+                ling_mvmul_moe_w2_row1_multi(w2_r, hm_r, at_r, wt_r, exp_bfp8 ? nullptr : ad_r, nr, M,
+                                             local_acc, exp_wfmt);
+            } else {
+                const uint32_t cnt = cnt_w[j];
+                uint32_t x_use = kBmAllXTiled;
+                if (cnt != M) {
+                    ling_tile_x_indexed_o2((const uint16_t *)kBmHNorm, act_w[j], cnt, LING_FW_DIM, kBmXTiled);
+                    sync_chip();
+                    x_use = kBmXTiled;
+                }
+                ling_mvmul_batch(w1_w[j], LING_FW_MOE_HIDDEN_CHIP, LING_FW_DIM, cnt, x_use, kBmW1Out, false, exp_wfmt);
+                ling_mvmul_batch(w3_w[j], LING_FW_MOE_HIDDEN_CHIP, LING_FW_DIM, cnt, x_use, kBmW3Out, false, exp_wfmt);
+                const float *ag = exp_bfp8 ? nullptr : (const float *)(kBmWinAgAu + j * (LING_FW_MOE_HIDDEN_CHIP * 2u * 4u));
+                const float *au = exp_bfp8 ? nullptr : (ag + LING_FW_MOE_HIDDEN_CHIP);
+                const float *ad = exp_bfp8 ? nullptr : (const float *)(kBmWinAdAll + j * (LING_FW_DIM * 4u));
+                ling_swiglu_parallel(kBmW1Out, kBmW3Out, ag, au, kBmHMid, cnt, LING_FW_MOE_HIDDEN_CHIP, clamp10, true);
+                ling_tile_x_local_o2((const uint16_t *)kBmHMid, cnt, LING_FW_MOE_HIDDEN_CHIP, kBmXTiled);
+                sync_chip();
+                ling_mvmul_w2_acc_local(w2_w[j], LING_FW_DIM, LING_FW_MOE_HIDDEN_CHIP, cnt, M, kBmXTiled, local_acc,
+                                        act_w[j], rw_w[j], ad, false, false, exp_wfmt);
+                ++j;
+            }
         }
     }
 

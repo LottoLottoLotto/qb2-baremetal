@@ -180,7 +180,8 @@ struct alignas(64) LingMvmulDesc {
     uint32_t wfmt;        // 0 = BFP8_b (272 B/tile), 1 = BFP4_b (144 B/tile), 2 = BF16 transp=1, 3 = BF16 transp=0
     uint32_t row_groups;
     uint32_t x_grp_bytes;
-    uint32_t _pad[2];
+    uint32_t x_addr_tbl;  // 0 = use x_l1_addr; non-zero = shared-L1 uint32_t[num_strips] per-strip 16B-aligned x ptrs
+    uint32_t _pad[1];
 };
 static_assert(sizeof(LingMvmulDesc) == 64u, "LingMvmulDesc must be 64 B");
 

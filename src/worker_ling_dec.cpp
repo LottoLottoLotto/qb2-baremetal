@@ -179,6 +179,7 @@ static void run_mvmul_trisc0() {
     const bool row1 = (d.m_rows <= 1u);
     const uint32_t rg = (d.row_groups > 1u) ? d.row_groups : 1u;
     const uint32_t x_grp_b = d.x_grp_bytes;
+    const uint32_t x_tbl = d.x_addr_tbl;
     const uint32_t tile_bytes = (d.wfmt == 1u) ? 144u : ((d.wfmt >= 2u) ? 512u : 272u);
     const bool const_ct = (chunk_tiles == 4u) || (k_tiles <= chunk_tiles);
 
@@ -190,7 +191,7 @@ static void run_mvmul_trisc0() {
     TTI_ZEROSRC(0u, 0u, 1u, 3u);
     tensix_instruction(TT_OP_SEMINIT(15u, 2u, LING_SEM_EMPTY));
     tensix_instruction(TT_OP_SEMINIT(15u, 0u, LING_SEM_FILLED));
-    if (rg == 1u) set_base_pipelined(L1Base::Unpack1, x_base);
+    if (x_tbl == 0u && rg == 1u) set_base_pipelined(L1Base::Unpack1, x_base);
     if (const_ct) {
         const uint32_t ct0 = (k_tiles < chunk_tiles) ? k_tiles : chunk_tiles;
         set_dma_reg((ct0 << 16) | 16u);
@@ -206,10 +207,16 @@ static void run_mvmul_trisc0() {
             while (m.w_ready <= s) FENCE();
         }
         const uint32_t w_addr = preloaded ? (w_base + s * w_stride) : (w_base + (s & w_mask) * w_stride);
+        const uint32_t x_cur = (x_tbl != 0u) ? ((const uint32_t *)x_tbl)[s] : x_base;
+        if (x_tbl != 0u && rg == 1u) {
+            tensix_instruction(TT_OP_STALLWAIT(1u | STALL_CFG | STALL_THCON, WAIT_UNPACK0 | WAIT_UNPACK1));
+            set_base_pipelined(L1Base::Unpack1, x_cur);
+            TTI_NOP; TTI_NOP; TTI_NOP;
+        }
         for (uint32_t g = 0u; g < rg; ++g) {
             if (rg > 1u) {
                 tensix_instruction(TT_OP_STALLWAIT(1u | STALL_CFG | STALL_THCON, WAIT_UNPACK0 | WAIT_UNPACK1));
-                set_base_pipelined(L1Base::Unpack1, x_base + g * x_grp_b);
+                set_base_pipelined(L1Base::Unpack1, x_cur + g * x_grp_b);
                 TTI_NOP; TTI_NOP; TTI_NOP;
             }
             TTI_SETADCXY(3u, 0u, 0u, 0u, 0u, 10u);

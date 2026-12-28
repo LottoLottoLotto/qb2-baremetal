@@ -193,23 +193,27 @@ constexpr uint32_t kMoeL1ExpTbl    = LING_L1_ACT_ADDR + 0x14000u;
 }
 
 // Shared body: executes Shared Expert + Top-K Routed Experts from LingRouterResult::exp_slots[] + AR + residual.
+// Milestone 3k: Fused 120-core multi-expert (w1+w3) + parallel 8-core scale/SwiGLU + fused pipelined w2!
 [[gnu::noinline, gnu::optimize("Os")]] static void ling_run_moe_exec_body(uint32_t layer_idx) {
     const volatile LingDecodeConfig &c = cfg_ro();
     const volatile LingLayerDesc &ld = layer_desc(layer_idx);
     const uint32_t rank = c.core_rank;
+    const uint32_t nc = c.num_cores;
     const bool clamp10 = (ld.flags & LING_LAYER_FLAG_SWIGLU_CLAMP10) != 0u;
     const bool exp_bfp8 = (ld.flags & LING_LAYER_FLAG_EXP_BFP8) != 0u;
     const uint32_t exp_wfmt = exp_bfp8 ? 0u : 1u;
 
-    // 3. Shared Expert (w1/w3/SwiGLU/w2, BFP8_b) -> initialize distributed local_acc in LING_L1_SCRATCH_ADDR!
+    // 3. Shared Expert: fuse (w1 + w3) across 40 cores -> SwiGLU -> w2 into distributed local_acc!
     auto *local_acc = (float *)LING_L1_SCRATCH_ADDR;
-    ling_mvmul_generic(ld.shared_w1_addr, LING_FW_MOE_HIDDEN_CHIP, LING_FW_DIM, kMoeL1HNorm, kMoeL1W1Out,
-                       false, false, 0u);
-    ling_mvmul_generic(ld.shared_w3_addr, LING_FW_MOE_HIDDEN_CHIP, LING_FW_DIM, kMoeL1HNorm, kMoeL1W3Out,
-                       false, false, 0u);
+    {
+        const uint32_t sw1 = ld.shared_w1_addr;
+        const uint32_t sw3 = ld.shared_w3_addr;
+        const uint32_t sx = kMoeL1HNorm;
+        ling_mvmul_moe_w13_row1_multi(&sw1, &sw3, &sx, 1u, kMoeL1W1Out, 0u, true);
+    }
     if (rank == 0u) {
-        ling_swiglu_scaled_o2((const float *)kMoeL1W1Out, (const float *)kMoeL1W3Out, nullptr, nullptr,
-                              (uint16_t *)kMoeL1HMid, LING_FW_MOE_HIDDEN_CHIP, clamp10);
+        ling_swiglu_scaled_o2((const float *)kMoeL1W1Out, (const float *)kMoeL1W1Out + LING_FW_MOE_HIDDEN_CHIP,
+                              nullptr, nullptr, (uint16_t *)kMoeL1HMid, LING_FW_MOE_HIDDEN_CHIP, clamp10);
         FENCE();
     }
     sync_chip();
@@ -238,39 +242,76 @@ constexpr uint32_t kMoeL1ExpTbl    = LING_L1_ACT_ADDR + 0x14000u;
         ord[j] = key;
     }
 
+    // Unused L1 inside LING_L1_ACT_ADDR ([0x056000..0x080000), well below LING_L1_W_RING_ADDR = 0x0C0000)
+    constexpr uint32_t kMoeL1W13All  = LING_L1_ACT_ADDR + 0x16000u; //  20 KiB [8][640] FP32
+    constexpr uint32_t kMoeL1HMidAll = LING_L1_ACT_ADDR + 0x1B000u; //   5 KiB [8][320] BF16 (640 B stride, 16B aligned)
+    constexpr uint32_t kMoeL1AdAll   = LING_L1_ACT_ADDR + 0x20000u; // 128 KiB [8][4096] FP32
+
+    uint32_t w1_arr[LING_FW_TOP_K], w3_arr[LING_FW_TOP_K], w2_arr[LING_FW_TOP_K], sc_arr[LING_FW_TOP_K];
+    uint32_t x_arr[LING_FW_TOP_K], hmid_arr[LING_FW_TOP_K], ad_arr[LING_FW_TOP_K];
+    float wt_arr[LING_FW_TOP_K];
+    uint32_t n_v = 0u;
     for (uint32_t idx = 0u; idx < n_act; ++idx) {
         const uint32_t k = ord[idx];
         const uint32_t slot_addr = rr->exp_slots[k];
         if (slot_addr == 0u) continue;
-        const float wk = rr->weights[k];
+        w1_arr[n_v] = slot_addr;
+        w3_arr[n_v] = slot_addr + w13_ch_b;
+        w2_arr[n_v] = slot_addr + 2u * w13_ch_b;
+        sc_arr[n_v] = w2_arr[n_v] + w2_ch_b;
+        x_arr[n_v] = kMoeL1HNorm;
+        hmid_arr[n_v] = kMoeL1HMidAll + n_v * (LING_FW_MOE_HIDDEN_CHIP * 2u);
+        ad_arr[n_v] = exp_bfp8 ? 0u : (kMoeL1AdAll + n_v * (LING_FW_DIM * 4u));
+        wt_arr[n_v] = rr->weights[k];
+        ++n_v;
+    }
 
-        const uint32_t w1_addr = slot_addr;
-        const uint32_t w3_addr = slot_addr + w13_ch_b;
-        const uint32_t w2_addr = slot_addr + 2u * w13_ch_b;
-        const uint32_t sc_addr = w2_addr + w2_ch_b;
-
-        ling_mvmul_generic(w1_addr, LING_FW_MOE_HIDDEN_CHIP, LING_FW_DIM, kMoeL1HNorm, kMoeL1W1Out,
-                           false, false, exp_wfmt);
-        ling_mvmul_generic(w3_addr, LING_FW_MOE_HIDDEN_CHIP, LING_FW_DIM, kMoeL1HNorm, kMoeL1W3Out,
-                           false, false, exp_wfmt);
+    if (n_v > 0u) {
+        // 4a. Fused 120-core (w1 + w3) across ALL n_v routed experts in 1 launch (320 strips for n_v=8)!
+        ling_mvmul_moe_w13_row1_multi(w1_arr, w3_arr, x_arr, n_v, kMoeL1W13All, exp_wfmt, true);
         if (rank == 0u) {
+            noc0_mcast_all(kMoeL1W13All, kMoeL1W13All, n_v * (LING_FW_MOE_HIDDEN_CHIP * 2u * 4u), false);
+        }
+        sync_chip();
+
+        // 4b. Parallel n_v-core scale DRAM read + SwiGLU!
+        constexpr uint32_t kScTmp = LING_L1_SCRATCH_ADDR + 0x10000u; // 18,944 B (disjoint from local_acc & kMoeL1XTbl)
+        for (uint32_t e = rank; e < n_v; e += nc) {
             const float *ag = nullptr;
             const float *au = nullptr;
             if (!exp_bfp8) {
-                noc0_read_sync(c.dram_noc0[0], sc_addr, kMoeL1Scales,
+                noc0_read_sync(c.dram_noc0[0], sc_arr[e], kScTmp,
                                (LING_FW_MOE_HIDDEN_CHIP * 2u + LING_FW_DIM) * 4u);
-                noc0_mcast_all(kMoeL1Scales, kMoeL1Scales, (LING_FW_MOE_HIDDEN_CHIP * 2u + LING_FW_DIM) * 4u, false);
-                ag = (const float *)kMoeL1Scales;
+                ag = (const float *)kScTmp;
                 au = ag + LING_FW_MOE_HIDDEN_CHIP;
+                const uint32_t ad_src = kScTmp + LING_FW_MOE_HIDDEN_CHIP * 2u * 4u;
+                const uint32_t ad_dst = ad_arr[e];
+                if (rank == 0u) {
+                    memcpy((void *)ad_dst, (const void *)ad_src, LING_FW_DIM * 4u);
+                } else {
+                    noc0_write_sync(c.lead_coord, ad_dst, ad_src, LING_FW_DIM * 4u);
+                }
             }
-            ling_swiglu_scaled_o2((const float *)kMoeL1W1Out, (const float *)kMoeL1W3Out, ag, au,
-                                  (uint16_t *)kMoeL1HMid, LING_FW_MOE_HIDDEN_CHIP, clamp10);
+            const auto *w1_e = (const float *)(kMoeL1W13All + e * (LING_FW_MOE_HIDDEN_CHIP * 2u * 4u));
+            const float *w3_e = w1_e + LING_FW_MOE_HIDDEN_CHIP;
+            ling_swiglu_scaled_o2(w1_e, w3_e, ag, au, (uint16_t *)hmid_arr[e], LING_FW_MOE_HIDDEN_CHIP, clamp10);
             FENCE();
+            if (rank > 0u) {
+                noc0_write_sync(c.lead_coord, hmid_arr[e], hmid_arr[e], LING_FW_MOE_HIDDEN_CHIP * 2u);
+            }
         }
         sync_chip();
-        const float *ad = exp_bfp8 ? nullptr : ((const float *)kMoeL1Scales + LING_FW_MOE_HIDDEN_CHIP * 2u);
-        ling_mvmul_w2_acc_local(w2_addr, LING_FW_DIM, LING_FW_MOE_HIDDEN_CHIP, 1u, 1u, kMoeL1HMid,
-                                local_acc, nullptr, &wk, ad, false, true, exp_wfmt);
+        if (rank == 0u) {
+            noc0_mcast_all(kMoeL1HMidAll, kMoeL1HMidAll, n_v * (LING_FW_MOE_HIDDEN_CHIP * 2u), false);
+            if (!exp_bfp8) {
+                noc0_mcast_all(kMoeL1AdAll, kMoeL1AdAll, n_v * (LING_FW_DIM * 4u), false);
+            }
+        }
+        sync_chip();
+
+        // 4c. Fused 120-core 4-slot pipelined w2 across ALL n_v routed experts in ascending order!
+        ling_mvmul_moe_w2_row1_multi(w2_arr, hmid_arr, nullptr, wt_arr, exp_bfp8 ? nullptr : ad_arr, n_v, 1u,
+                                     local_acc, exp_wfmt);
     }
 
     // 5. Gather distributed local_acc ONCE -> optional 4-chip ERISC1 AR -> residual add into x_dram_addr!
