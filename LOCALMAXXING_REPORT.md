@@ -1,7 +1,7 @@
 # QuietBox 2 & P150 LocalMaxxing — Daily Debrief Log
 
 > [!NOTE]
-> **Last Updated:** `2026-12-27T23:15:00Z` | **Repo Copy:** [LOCALMAXXING_REPORT.md](file:///home/ttuser/work/ling-qb2/LOCALMAXXING_REPORT.md) | **Live LocalMaxxing Draft (`cmy6gu9e8001rrx01rncc13dd`):** [localmaxxing.com](https://www.localmaxxing.com/en/models/inclusionAI/Ling-3.3-flash/reports/cmy6gu9e8001rrx01rncc13dd)  
+> **Last Updated:** `2026-12-28T02:09:00Z` | **Repo Copy:** [LOCALMAXXING_REPORT.md](file:///home/ttuser/work/ling-qb2/LOCALMAXXING_REPORT.md) | **Live LocalMaxxing Draft (`cmy6gu9e8001rrx01rncc13dd`):** [localmaxxing.com](https://www.localmaxxing.com/en/models/inclusionAI/Ling-3.3-flash/reports/cmy6gu9e8001rrx01rncc13dd)  
 > **Format Rule:** One concise Daily Debrief per calendar day (`3–5` bullets, updated in-place as daily findings land; kept `< 150` lines).
 
 ---
@@ -15,11 +15,17 @@
 | **QB2** | **Muse-Glimmer-1.5-30B** ([GLIMMER_SCALED_SERVER.md](file:///home/ttuser/work/handoff/GLIMMER_SCALED_SERVER.md)) | **`85.6 t/s`** lossless (`+35%`, `324/328` evals, `0` loops) / **`96.0 t/s`** scaled-BFP4 |
 | **QB2** | **NemoChonk-Nano-95B (`13670b4`)** ([README.md](file:///home/ttuser/work/scratch/qb2_regen/README.md)) | **`314 t/s`** `B=1` / **`569 t/s`** `B=8` / **`5,265 t/s`** `1M`-tok passkey, `89.4%` GPQA, `93.3%` AIME25, `78.65%` TB-2.1 |
 | **QB2** | **DeepSeek-V4.1-Flash-671B (`bcd0080`)** ([ds109_stage35_final_4chip.out](file:///tmp/queue/done/ds109_stage35_final_4chip.out)) | **`45.4 t/s`** turbo / **`19.3 t/s`** lossless spec, **`379–403 t/s`** prefill (Stage-35 Final, paused) |
-| **QB2** | **Ling-3.3-Flash-564B + DSpark (`083562c`)** ([ling07_4chip_dspark_fast.out](file:///tmp/queue/done/ling07_4chip_dspark_fast.out)) | **`~6.5 t/s`** greedy / **`~15–20+ t/s`** DSpark hot-cache ceiling (`952.5 us` `M=1` & `316.2 us/tok` `M=8` MoE; 72L active) |
+| **QB2** | **Ling-3.3-Flash-564B + DSpark (`47a12bf`)** ([ling07b_3h_4chip.out](file:///tmp/queue/done/ling07b_3h_4chip.out)) | **`~6.5 t/s`** greedy / **`~18–25+ t/s`** DSpark hot ceiling (`810 us` DSpark MLA `M=1` [`2.87×`], `3.70 ms` `M=5` [`3.04×`], `323 us/tok` `M=8` MoE; `ling-serve` + Bailing-V3 tokenizer ready; 72L downloading) |
 
 ---
 
 ## 2. Daily Debriefs
+
+### `2026-12-28` — Ling-3.3-Flash Milestones 3h (`3×` DSpark MLA & Super-Chunk Prefill) & 3i (`ling-serve` + Native Tokenizer) (`QB2`)
+- **Milestone 3h Silicon Speedups (`a00dcf2`, [ling07b_3h_4chip.out](file:///tmp/queue/done/ling07b_3h_4chip.out)):** Decoupled 64-core `w_kc`/`w_vc` slicing from `n_sel >= 112`, added Load-Once `M`-row `w_kc`/`w_vc` in batched CSA/DSpark MLA + 6-token ping-pong KV DMA/compute overlap, cutting real DSpark L0 MLA **`2.87×`** at `M=1` (`2,323 -> 810 us`, 3L draft `8.9 -> 4.4 ms`) and **`3.04×`** at `M=5` (`11,260 -> 3,700 us`, saving `22.9 ms` per multi-accept spec cycle), all `max_diff_vs_M1 = 0.000000`, `4chip_eq = 1`, `pswpout_delta = 0`.
+- **32-Token Coalesced Super-Chunk Prefill & DDR5 Expert-Store Fix (`a00dcf2`):** Added layer-major `M<=32` prefill with cross-subchunk deduplicated cold-expert fetch, single-token final `LM_HEAD` (`-97%` prefill LM-head work), 8-thread work-stealing BAR4 upload pool, `85/15` pinned/LRU split, and fixed `POSIX_FADV_DONTNEED` to drop only permanently GDDR6-pinned experts (keeping `~218 GiB` unpinned experts hot in `249.3 GiB` DDR5 instead of evicting back to NVMe); simulator 12-tok `8+4` super-chunk verified `PCC = 1.000000`, `max_diff = 0.000000`.
+- **Milestone 3i Production Prework (`47a12bf`):** Built & verified native C++20 `LingTokenizer` + Bailing-V3 chat formatter (`test-ling-tokenizer` 7/7 exact round-trip on real `tokenizer.json`), `ling-run` `--prompt`/`--chat`/`--no-think`/`--bench-matrix` modes, `libling_regen.so` tokenizer C API, and `ling-serve` OpenAI HTTP/SSE server (verified `/health`, `/v1/models`, streaming SSE, and multi-turn Host-RAM KDA prefix-cache hits).
+- **In Progress:** Self-healing 53-shard packer (`12/53` done, Shard `13/53` @ `~4.0 MB/s` after router 5 GHz drop, `1,042 GiB` free) -> automatic `ling08_72l_full_bringup.job` on completion.
 
 ### `2026-12-27` — DeepSeek Stage-35 Closeout & Ling-3.3-Flash Bare-Metal Sprint (`QB2`)
 - **DeepSeek-V4.1-Flash Stage-35 Final (`bcd0080`):** Landed `striped8` DRAM AR, `256`-aligned `56`-row MLA, DDR5-pinned Engram scales (`-50%` NVMe IOPS), and overlapped Engram staging (`45.36 t/s` `code-spec`, `403.3 t/s` fast prefill); cleanly paused. Freed **`587 GiB`** of stale TT caches (`1,077 GiB` free on `/`).
