@@ -1,5 +1,8 @@
-tt-lab (NemoChonk-Nano-95B-A7B-Preview Bare-Metal Engine for Tenstorrent Blackhole QuietBox 2)
+qb2-baremetal / tt-lab Bare-Metal Inference Engines for Tenstorrent Blackhole QuietBox 2
+(NemoChonk-Nano-95B, DeepSeek-V4.1-Flash, Ling-3.3-Flash + DSpark, and Experimental Muse-Glimmer-1.5-30B)
+
 Copyright 2026 Tenstorrent USA, Inc.
+Copyright 2026 Lottolabs / LottoLottoLotto contributors
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
@@ -15,15 +18,54 @@ limitations under the License.
 
 ================================================================================
 
-Upstream Model Attribution:
+Upstream Model Attribution (No Model Weights Redistributed):
 
-Model: mistralai/NemoChonk-Nano-95B-A7B-Preview
-License: Mistral 5 Ecosystem Open-Weight License
-Attribution notice: 2026 - Mistral
+This repository downloads upstream weights directly from their respective
+upstream sources and converts them locally on first boot. No model weights are
+redistributed in this repository.
 
-This bundle downloads upstream weights directly from
-https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview and converts
-them locally on first boot. No model weights are redistributed in this bundle.
+1. mistralai/NemoChonk-Nano-95B-A7B-Preview
+   Source: https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview
+   License: Mistral 5 Ecosystem Open-Weight License
+   Attribution notice: 2026 - Mistral
+
+2. deepseek-ai/DeepSeek-V4.1-Flash-1214
+   Source: https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214
+   License: Upstream DeepSeek license
+
+3. inclusionAI/Ling-3.3-flash & inclusionAI/Ling-3.3-flash-dspark
+   Source: https://huggingface.co/inclusionAI/Ling-3.3-flash
+           https://huggingface.co/inclusionAI/Ling-3.3-flash-dspark
+   License: Upstream InclusionAI / Ling license
+
+4. Muse-Glimmer-1.5-30B
+   Source: Meta Muse / https://github.com/meta-models/muse-inference
+   License: Upstream Meta Muse model license
+
+================================================================================
+
+Research, Community & Upstream Software Acknowledgments:
+
+- Tenstorrent Inc. (tt-metal, tt-kmd, sfpi, tt-smi, tt-inference-server,
+  tt-model-manager) & Matt Craighead (tt-lab bare-metal Blackhole runtime,
+  libttsim simulator, and make.py build system)
+- Veso AI Open Source (developerlouie) & Justin Garrison (rothgar):
+  tenstorrent-wormhole-deepseek-v41-flash (MK41 persistent megakernel & qb2 port)
+- Drednauts Engineering: rapidtt (https://github.com/drednauts-engineering/rapidtt)
+- Niko1221: Strata (https://github.com/Niko1221/Strata)
+- yunsooJ: DeepSeek-V4.1-Flash-1214-GSQ-RCO-QB2
+  (https://huggingface.co/yunsooJ/DeepSeek-V4.1-Flash-1214-GSQ-RCO-QB2)
+- Mistral AI (Mistral5-NemoChonk-Preview, NickLucche et al.), DeepSeek-AI,
+  Prime Intellect (Intellect-4), InclusionAI / Ant Group, Moonshot AI (Kimi),
+  Flash-Linear-Attention (fla-org/flash-linear-attention), Meta
+  (meta-models/muse-inference, pytorch/executorch), Alibaba Qwen Team, and
+  DFlash2 speculative block-drafting authors
+- Quantization & engine survey references: Morrowmake (fitq), Cornell RelaxML
+  (qtip, yaqa-quantization — Albert Tseng et al.), turboderp (exllamav3),
+  ggml-org/llama.cpp (incl. Xuan Son Nguyen PR #35028 & Ali Sol),
+  vllm-project/vllm, sgl-project/sglang, NVIDIA/hyperflare-inference,
+  Ash Hart (TensorFold), and Peasant Smith / mw00 (project-maya)
+- LocalMaxxing (https://www.localmaxxing.com & lmx CLI)
 
 ================================================================================
 
