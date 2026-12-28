@@ -6,6 +6,21 @@ Bare-metal C++20 and 5-RISC (`BRISC` / `NCRISC` / `TRISC0–2` / `ERISC1`) Black
 
 ---
 
+## One-Command Quickstart (`ttx` + `emx` for QuietBox 2 & P150)
+
+Install the static `ttx` + `emx` binaries (zero Go, Python, Docker, or SFPI required) and run any of our bare-metal builds or third-party bare-metal / `ttnn` (`tt-model-manager` v5.1/v6) Hugging Face bundles:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/LottoLottoLotto/qb2-baremetal/main/install-ttx.sh | sh
+ttx doctor                                   # checks 4x Blackhole, KMD, 32 GiB BAR4, 1G hugepages, RAM
+ttx list                                     # shows bare-metal & ttnn builds compatible with your box
+ttx run nemochonk-nano-95b                   # pulls bundle, claims chips, serves OpenAI API (301.6 t/s)
+ttx pull <any-org>/<any-tt-bundle>           # pulls any 3rd-party bare-metal or ttnn HF bundle into emx
+ttx serve                                    # unified multi-model auto-swapping OpenAI/Anthropic gateway (:7777)
+```
+
+---
+
 ## Release & Experimental Build Index (LocalMaxxing Version Tracking)
 
 | Model | Status | GitHub Release / Tag | Hugging Face Bundle / Repo | Verified QuietBox 2 Headline Speeds |
@@ -94,6 +109,7 @@ These QuietBox 2 and Blackhole P150 engines stand on the shoulders of foundation
 - **Veso AI Open Source (`developerlouie`) & Justin Garrison (`rothgar`)** — [`Veso-AI-Open-Source/tenstorrent-wormhole-deepseek-v41-flash`](https://github.com/Veso-AI-Open-Source/tenstorrent-wormhole-deepseek-v41-flash) (`MK41` persistent C++ decode megakernel, gated oracle harness, and traps catalog) and the `qb2` Blackhole QuietBox 2 port (TP-4 grouped `wo_a` layout and standalone Engram hash reference).
 - **Drednauts Engineering** — [`drednauts-engineering/rapidtt`](https://github.com/drednauts-engineering/rapidtt) for bare-metal Tenstorrent host/device dispatch patterns, static NoC VC scheduling, and PCIe DMA throughput benchmarks.
 - **Niko1221** — [`Niko1221/Strata`](https://github.com/Niko1221/Strata) for high-efficiency local hybrid/MoE inference architecture and `DeepSeek-V4.1-Flash` / `NemoChonk` / `Ling` reference runtime work.
+- **Olof Johansson ([`olofj/tt-metal`](https://github.com/olofj/tt-metal))** — Fused hyper-connection step adapted in our companion P150 `Qwen4-35B-A3B` release (Apache-2.0).
 - **`yunsooJ`** — [`yunsooJ/DeepSeek-V4.1-Flash-1214-GSQ-RCO-QB2`](https://huggingface.co/yunsooJ/DeepSeek-V4.1-Flash-1214-GSQ-RCO-QB2) for QuietBox 2 DeepSeek-V4.1-Flash quantization, group-scale / row-calibrated outlier (`GSQ-RCO`) scaling ideas, and QuietBox 2 memory-budgeting analysis.
 
 ### 3. Upstream Model Creators, Reference Kernels & Speculative Drafters

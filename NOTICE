@@ -53,6 +53,7 @@ Research, Community & Upstream Software Acknowledgments:
   tenstorrent-wormhole-deepseek-v41-flash (MK41 persistent megakernel & qb2 port)
 - Drednauts Engineering: rapidtt (https://github.com/drednauts-engineering/rapidtt)
 - Niko1221: Strata (https://github.com/Niko1221/Strata)
+- Olof Johansson: olofj/tt-metal (fused hyper-connection step, Apache-2.0)
 - yunsooJ: DeepSeek-V4.1-Flash-1214-GSQ-RCO-QB2
   (https://huggingface.co/yunsooJ/DeepSeek-V4.1-Flash-1214-GSQ-RCO-QB2)
 - Mistral AI (Mistral5-NemoChonk-Preview, NickLucche et al.), DeepSeek-AI,
