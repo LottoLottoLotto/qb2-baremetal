@@ -532,8 +532,9 @@ def rules(ctx):
     ctx.rule('_out/test-ling-4chip', ling_4chip_objs,
              cmd=['g++', *compile_opts, *ling_4chip_objs, '-o', '_out/test-ling-4chip', '-ldl', '-lpthread'])
 
-    # Full 72-layer Ling-3.3-flash + DSpark Engine + libling_regen.so + ling-run + test-ling-engine-sim
-    for lg_eng_file in ('ling_expert_store.cpp', 'ling_engine.cpp', 'ling_c_api.cpp', 'ling_cli.cpp'):
+    # Full 72-layer Ling-3.3-flash + DSpark Engine + Native Tokenizer + libling_regen.so + ling-run + ling-serve
+    for lg_eng_file in ('ling_expert_store.cpp', 'ling_engine.cpp', 'ling_tokenizer.cpp', 'ling_c_api.cpp',
+                        'ling_cli.cpp', 'ling_serve.cpp', 'test_ling_tokenizer.cpp'):
         obj = f'_out/{lg_eng_file.replace(".cpp", ".o")}'
         deps = [f'src/{lg_eng_file}', *ling_fw_incs] if lg_eng_file == 'ling_engine.cpp' else f'src/{lg_eng_file}'
         ctx.rule(obj, deps,
@@ -541,11 +542,11 @@ def rules(ctx):
                  depfile=obj.replace('.o', '.d'))
 
     ling_pic_objs = []
-    for pf in ('ling_expert_store.cpp', 'ling_engine.cpp', 'ling_c_api.cpp', 'ling_pack.cpp', 'ds_safetensors.cpp',
-               'tt_backend.cpp', 'tensor.cpp', 'requant.cpp', 'unicode.cpp', 'tt_matvec_v3.cpp', 'tt_matvec_v4.cpp',
-               'json.cpp'):
+    for pf in ('ling_expert_store.cpp', 'ling_engine.cpp', 'ling_tokenizer.cpp', 'ling_c_api.cpp', 'ling_pack.cpp',
+               'ds_safetensors.cpp', 'tt_backend.cpp', 'tensor.cpp', 'requant.cpp', 'unicode.cpp',
+               'tt_matvec_v3.cpp', 'tt_matvec_v4.cpp', 'json.cpp'):
         pobj = f'_out/{pf.replace(".cpp", ".pic.o")}'
-        if pf in ('ling_expert_store.cpp', 'ling_engine.cpp', 'ling_c_api.cpp', 'ling_pack.cpp'):
+        if pf in ('ling_expert_store.cpp', 'ling_engine.cpp', 'ling_tokenizer.cpp', 'ling_c_api.cpp', 'ling_pack.cpp'):
             deps = [f'src/{pf}', *ling_fw_incs] if pf == 'ling_engine.cpp' else f'src/{pf}'
             ctx.rule(pobj, deps,
                      cmd=['g++', *pic_opts, '-march=native', '-Wno-psabi', '-MMD', '-c', f'src/{pf}', '-o', pobj],
@@ -556,11 +557,17 @@ def rules(ctx):
     ctx.rule('_out/libling_regen.so', ling_pic_objs,
              cmd=['g++', *pic_opts, '-shared', *ling_pic_objs, '-o', '_out/libling_regen.so', '-ldl', '-lpthread'])
 
-    ling_run_objs = ['_out/ling_cli.o', '_out/ling_engine.o', '_out/ling_expert_store.o', '_out/ling_pack.o',
-                     '_out/ds_safetensors.o', '_out/tt_backend.o', '_out/tensor.o', '_out/requant.o',
-                     '_out/unicode.o', '_out/tt_matvec_v3.o', '_out/tt_matvec_v4.o', '_out/yyjson.o', '_out/json.o']
-    ctx.rule('_out/ling-run', ling_run_objs,
-             cmd=['g++', *compile_opts, *ling_run_objs, '-o', '_out/ling-run', '-ldl', '-lpthread'])
+    ling_run_common = ['_out/ling_engine.o', '_out/ling_expert_store.o', '_out/ling_tokenizer.o', '_out/ling_pack.o',
+                       '_out/ds_safetensors.o', '_out/tt_backend.o', '_out/tensor.o', '_out/requant.o',
+                       '_out/unicode.o', '_out/tt_matvec_v3.o', '_out/tt_matvec_v4.o', '_out/yyjson.o', '_out/json.o']
+    ctx.rule('_out/ling-run', ['_out/ling_cli.o', *ling_run_common],
+             cmd=['g++', *compile_opts, '_out/ling_cli.o', *ling_run_common, '-o', '_out/ling-run', '-ldl', '-lpthread'])
+    ctx.rule('_out/ling-serve', ['_out/ling_serve.o', *ling_run_common],
+             cmd=['g++', *compile_opts, '_out/ling_serve.o', *ling_run_common, '-o', '_out/ling-serve', '-ldl', '-lpthread'])
+
+    ling_tok_test_objs = ['_out/test_ling_tokenizer.o', '_out/ling_tokenizer.o', '_out/unicode.o', '_out/yyjson.o']
+    ctx.rule('_out/test-ling-tokenizer', ling_tok_test_objs,
+             cmd=['g++', *compile_opts, *ling_tok_test_objs, '-o', '_out/test-ling-tokenizer', '-lpthread'])
 
     ctx.rule('_out/test_ling_engine_sim.o', ['src/test_ling_engine_sim.cpp', 'src/ling_c_api.h'],
              cmd=['g++', *compile_opts, '-MMD', '-c', 'src/test_ling_engine_sim.cpp', '-o', '_out/test_ling_engine_sim.o'],

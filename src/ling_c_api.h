@@ -86,6 +86,19 @@ int ling_engine_prefill_cached(ling_engine_t *engine, int slot_id, const int32_t
 
 void ling_engine_destroy(ling_engine_t *engine);
 
+// Native Bailing-V3 HuggingFace tokenizer.json C API (zero Python dependency).
+typedef struct ling_tokenizer ling_tokenizer_t;
+
+ling_status_t ling_tokenizer_create(const char *tokenizer_json_path, ling_tokenizer_t **out_tok);
+void ling_tokenizer_destroy(ling_tokenizer_t *tok);
+int ling_tokenizer_encode(const ling_tokenizer_t *tok, const char *text, size_t text_len,
+                          int32_t *out_ids, size_t ids_cap);
+int ling_tokenizer_decode(const ling_tokenizer_t *tok, const int32_t *ids, size_t num_ids,
+                          int skip_special, char *out_buf, size_t buf_cap);
+int ling_tokenizer_is_eos(const ling_tokenizer_t *tok, int32_t token_id);
+int ling_format_chat_prompt(const char *system_prompt, const char *user_prompt,
+                            int enable_thinking, char *out_buf, size_t buf_cap);
+
 #ifdef __cplusplus
 } // extern "C"
 #endif
