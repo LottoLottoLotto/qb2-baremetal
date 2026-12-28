@@ -1,0 +1,282 @@
+=== [Stage-35 Final 4-Chip Silicon Audit] ===
+pswpout_start=211378753
+=== [1/3] Lossy (--expert-mode lossy --max-gen 128, warm cache 6303f3cb4a34274b) ===
+warning: chip 0 PCIe-aligned physical Tensix column 11 is unavailable (harvested); using logical column 1 (physical 1), which may reduce PCIe performance
+[ds-stage5-spec] DRAM plan verified: 5604 MXFP4 slots (dspark=2.19 GiB/chip), 30.99 / 31.00 GiB/chip
+[ds-stage5-spec] AICLK before DVFS: [1350, 1350, 1350, 1350] MHz
+[ds-stage5-spec] AICLK after  DVFS: [1350, 1350, 1350, 1350] MHz
+[ds-stage5-spec] Host NOC-DMA buffer allocated: ptr=0x78c9acd80000 size=524288 B noc_addr=0x13fffffffff80000 pcie_noc0=0x613
+[ds-stage5-spec] Chip 0 PCIe pull HostDmaBuf: ptr=0x78a91ea00000 size=234881024 B (224.00 MiB) noc_addr=0x13fffffff1f80000 pcie_noc0=0x613
+[ds-stage5-spec] Chip 1 PCIe pull HostDmaBuf: ptr=0x78a910a00000 size=234881024 B (224.00 MiB) noc_addr=0x13fffffff2000000 pcie_noc0=0x613
+[ds-stage5-spec] Chip 2 PCIe pull HostDmaBuf: ptr=0x78a902a00000 size=234881024 B (224.00 MiB) noc_addr=0x13fffffff2000000 pcie_noc0=0x613
+[ds-stage5-spec] Chip 3 PCIe pull HostDmaBuf: ptr=0x78a8f4a00000 size=234881024 B (224.00 MiB) noc_addr=0x13fffffff2000000 pcie_noc0=0x613
+[PASS] 4-chip persistent overlay booted (120 cores/chip, 43 DsLayerDescs loaded)
+[ds-stage5-spec] Opened checkpoint (48 shards), experts.bin (3260 experts), tables.npz
+[PASS] Zen-5 AVX-512 DsCpuExperts initialized (8 threads, 15,360 experts indexed in 28.0 ms)
+[ds-stage5-spec] Hybrid Lossy K-NF2 mode ACTIVE: 9677 GDDR6 slots (512 fixed lossless MXFP4 + 9165 dynamic/scratch 2.5-bit K-NF2)
+[PASS] Warm-loaded 40L + DSpark + 9677 GDDR6 experts from NVMe cache (119.51 GiB) in 24.5 s (5.24 GB/s)
+[PASS] Zeroed runtime KV rings + PF32/decode scratch in 26.4 ms
+[PASS] Reserved 54 PCIe stream scratch slots [9623..9676] + unlocked 0 tail fixed -> 512 core fixed + 9111 adaptive dynamic LRU (Stage-29 K-NF2, NVMe cache preserved)
+[PASS] Pinned 14848/14848 exclusive DDR5 K-NF2 experts (152.93 GiB, zero-swap arena) in 65.7 s (safetensors page cache released)
+[PASS] Stage-31 Pinned Engram L1+L14 scale tables in DDR5 (5.72 GiB, -50% NVMe IOPS) in 1463.8 ms
+[PASS] Stage-22B zero-contention 8-thread DsAdaptivePromoter ready (48-slot ring = 0.90 GiB)
+
+====================================================================
+[ds-stage5-spec:france-spec] 6-Row Batched Prefill (17 prompt tokens, adaptive=ON thresh=0.50 ngram=ON)...
+  [france-spec prefill] 17 tok in 1 chunks (m<=32): wall=218.33 ms (77.86 tok/s) | dev=217.90 ms (78.02 tok/s) | aiclk=1350/1350/1350 MHz (start/min/end, pace_sleeps=0)
+  [france-spec prefill breakdown] hc=24.5 attn=29.8(qa=0.0,qb=0.0,core=9.6,wo=0.0) rtr=7.8 sh=6.8 mx=121.9(exp=26.5,mm=4.0) eng=1.5 lm=0.7 eth=2.9 wait=13.1 ms
+  [france-spec Timing Audit] host_overhead=0.4 ms (embed_stage=0.1 other=0.3 | engram_stage_ovl=7.9)
+  [france-spec step  1 pos= 17] acc=6/6 | draft=15.47 ms, vfy=86.00 ms (tot=101.47 ms => 59.1 tok/s) | uniq/L=20.2 | vfy[hc=11.0 attn=20.2 mx=31.9(e=14.3,m=2.1) sh=2.1 lm=0.8 eth=0.9 wait=4.4] | cpu_miss=91 (26.6 ms: rd=0.1 cpu=25.7 wr=0.8)
+  [france-spec step  2 pos= 23] acc=1/2 | draft=9.42 ms, vfy=66.25 ms (tot=75.67 ms => 13.2 tok/s) | uniq/L=10.8 | vfy[hc=6.2 attn=14.4 mx=12.9(e=7.5,m=1.1) sh=1.3 lm=0.8 eth=0.4 wait=20.9] | cpu_miss=121 (33.0 ms: rd=0.0 cpu=32.7 wr=0.3)
+[france-spec] Summary (2 spec steps, 7 emitted tokens, avg_accepted=3.50 tok/step, avg_m_rows=4.00, ngram_hits=0):
+  Accept histogram [1..6]: [1, 0, 0, 0, 0, 1]
+  Latency avg/step: draft=12.44 ms (eth=0.10) | verify=76.13 ms (comp=62.81 eth=0.66 wait=12.66) | total=88.57 ms
+  Verify breakdown: hc=8.57 attn=17.30(qa=5.82,qb=3.16,core=4.32,wo=4.00) rtr=5.42 sh=1.71 mx=22.41(exp=10.95,mm=1.59) eng=1.65 lm=0.78 | uniq_exp/L=15.5
+  Zen-5 CPU cold-miss offload: cpu_miss_count=594 (vfy=212, 106.0/step) | cpu_miss_ms=167.01 ms (vfy=29.80 ms/step, 0.281 ms/exp) | overlapped wait=12.66 ms/step
+  cpu_miss breakdown: rd=0.06 cpu=29.18 wr=0.57 ms/step
+  [Timing Audit] avg/step: draft_wall=12.82(dev=12.44) flush=1.39 engram_stage=1.23 vfy_wall=76.33(dev=76.13, host_delta=0.20) | rtr_poll=43.62 rtr_mmio=0.10 cpu_miss=29.80 ms
+  Expert cache (GDDR6 512 fixed + 9111 LRU): hits=2395 cpu_misses=594 (80.1% GDDR6 hit rate) | promoted=16 (2.8 ms pre-vfy flush) | ddr5_repins=0
+  >>> EFFECTIVE THROUGHPUT: 39.52 tok/s (wall: 38.65 tok/s, 181.1 ms) <<<
+  Generated text: The capital of France is Paris.<｜end▁of▁sentence｜>
+
+France Spec IDs (8): 671 6102 294 8760 344 11111 16 1
+Expected    IDs (8): 671 6102 294 8760 344 11111 16 1
+[PASS:LOSSY:K-NF2] france.pt generated 8/8 exact-ID matches (lossy mode)
+
+====================================================================
+[ds-stage5-spec:bench-spec] 6-Row Batched Prefill (22 prompt tokens, adaptive=ON thresh=0.50 ngram=ON)...
+  [bench-spec prefill] 22 tok in 1 chunks (m<=32): wall=265.01 ms (83.02 tok/s) | dev=262.79 ms (83.72 tok/s) | aiclk=1350/1350/1350 MHz (start/min/end, pace_sleeps=0)
+  [bench-spec prefill breakdown] hc=28.6 attn=32.0(qa=0.0,qb=0.0,core=9.7,wo=0.0) rtr=8.9 sh=7.4 mx=163.2(exp=32.6,mm=4.9) eng=1.8 lm=0.7 eth=3.5 wait=4.9 ms
+  [bench-spec Timing Audit] host_overhead=2.2 ms (embed_stage=1.6 other=0.6 | engram_stage_ovl=6.7)
+  [bench-spec step  1 pos= 22] acc=1/2 | draft=18.31 ms, vfy=47.97 ms (tot=66.27 ms => 15.1 tok/s) | uniq/L=9.5 | vfy[hc=6.1 attn=14.3 mx=14.6(e=8.4,m=1.2) sh=1.3 lm=0.8 eth=0.4 wait=1.2] | cpu_miss=27 (7.6 ms: rd=0.0 cpu=7.4 wr=0.2)
+  [bench-spec step  2 pos= 23] acc=1/2 | draft=6.63 ms, vfy=48.80 ms (tot=55.43 ms => 18.0 tok/s) | uniq/L=9.9 | vfy[hc=6.2 attn=14.4 mx=14.0(e=8.2,m=1.1) sh=1.3 lm=0.8 eth=0.4 wait=2.5] | cpu_miss=33 (9.1 ms: rd=0.0 cpu=8.9 wr=0.2)
+  [bench-spec step  3 pos= 24] acc=2/2 | draft=6.53 ms, vfy=48.64 ms (tot=55.17 ms => 36.3 tok/s) | uniq/L=9.5 | vfy[hc=6.1 attn=14.4 mx=14.1(e=8.3,m=1.2) sh=1.3 lm=0.8 eth=0.4 wait=2.1] | cpu_miss=36 (9.9 ms: rd=0.0 cpu=9.7 wr=0.2)
+  [bench-spec step  4 pos= 26] acc=3/3 | draft=7.22 ms, vfy=56.05 ms (tot=63.27 ms => 47.4 tok/s) | uniq/L=13.2 | vfy[hc=7.5 attn=15.6 mx=18.7(e=10.3,m=1.5) sh=1.5 lm=0.8 eth=0.5 wait=0.9] | cpu_miss=37 (10.3 ms: rd=0.0 cpu=10.0 wr=0.3)
+  [bench-spec step  5 pos= 29] acc=2/2 | draft=7.74 ms, vfy=47.60 ms (tot=55.35 ms => 36.1 tok/s) | uniq/L=9.5 | vfy[hc=6.2 attn=14.5 mx=14.1(e=8.1,m=1.2) sh=1.3 lm=0.8 eth=0.4 wait=1.1] | cpu_miss=17 (5.1 ms: rd=0.0 cpu=4.9 wr=0.1)
+  [bench-spec step  6 pos= 31] acc=2/2 | draft=7.24 ms, vfy=47.88 ms (tot=55.12 ms => 36.3 tok/s) | uniq/L=9.6 | vfy[hc=6.1 attn=14.7 mx=14.7(e=8.5,m=1.2) sh=1.3 lm=0.8 eth=0.4 wait=0.6] | cpu_miss=25 (7.1 ms: rd=0.0 cpu=6.9 wr=0.2)
+  [bench-spec step  7 pos= 33] acc=1/2 | draft=7.11 ms, vfy=49.89 ms (tot=57.00 ms => 17.5 tok/s) | uniq/L=10.1 | vfy[hc=6.1 attn=14.7 mx=14.1(e=8.3,m=1.2) sh=1.3 lm=0.8 eth=0.4 wait=3.2] | cpu_miss=33 (9.3 ms: rd=0.0 cpu=9.1 wr=0.2)
+  [bench-spec step  8 pos= 34] acc=2/2 | draft=6.88 ms, vfy=53.55 ms (tot=60.43 ms => 33.1 tok/s) | uniq/L=9.4 | vfy[hc=6.2 attn=14.7 mx=13.5(e=7.9,m=1.1) sh=1.3 lm=0.8 eth=0.4 wait=7.3] | cpu_miss=65 (18.1 ms: rd=0.0 cpu=17.8 wr=0.3)
+  [bench-spec step  9 pos= 36] acc=2/2 | draft=7.31 ms, vfy=48.98 ms (tot=56.29 ms => 35.5 tok/s) | uniq/L=10.2 | vfy[hc=6.1 attn=14.7 mx=14.5(e=8.4,m=1.2) sh=1.3 lm=0.8 eth=0.4 wait=1.8] | cpu_miss=30 (8.4 ms: rd=0.0 cpu=8.2 wr=0.2)
+  [bench-spec step 10 pos= 38] acc=2/2 | draft=7.19 ms, vfy=47.78 ms (tot=54.97 ms => 36.4 tok/s) | uniq/L=9.4 | vfy[hc=6.2 attn=14.8 mx=14.6(e=8.6,m=1.2) sh=1.3 lm=0.8 eth=0.4 wait=0.6] | cpu_miss=15 (4.4 ms: rd=0.0 cpu=4.3 wr=0.1)
+  [bench-spec step 11 pos= 40] acc=2/2 | draft=7.23 ms, vfy=47.82 ms (tot=55.05 ms => 36.3 tok/s) | uniq/L=8.4 | vfy[hc=6.1 attn=14.8 mx=14.0(e=8.1,m=1.2) sh=1.3 lm=0.8 eth=0.4 wait=1.1] | cpu_miss=23 (6.5 ms: rd=0.0 cpu=6.4 wr=0.1)
+  [bench-spec step 12 pos= 42] acc=2/2 | draft=7.34 ms, vfy=50.13 ms (tot=57.47 ms => 34.8 tok/s) | uniq/L=8.8 | vfy[hc=6.2 attn=14.8 mx=13.1(e=7.8,m=1.1) sh=1.3 lm=0.8 eth=0.4 wait=4.3] | cpu_miss=41 (11.5 ms: rd=0.0 cpu=11.3 wr=0.2)
+  [bench-spec step 13 pos= 44] acc=1/2 | draft=7.39 ms, vfy=51.59 ms (tot=58.98 ms => 17.0 tok/s) | uniq/L=8.9 | vfy[hc=6.2 attn=14.8 mx=14.2(e=8.4,m=1.2) sh=1.3 lm=0.8 eth=0.4 wait=4.7] | cpu_miss=23 (9.9 ms: rd=0.0 cpu=9.8 wr=0.1)
+  [bench-spec step 14 pos= 45] acc=2/2 | draft=6.87 ms, vfy=50.26 ms (tot=57.13 ms => 35.0 tok/s) | uniq/L=10.4 | vfy[hc=6.1 attn=14.9 mx=14.0(e=8.4,m=1.2) sh=1.3 lm=0.8 eth=0.4 wait=3.4] | cpu_miss=43 (11.9 ms: rd=0.0 cpu=11.7 wr=0.2)
+  [bench-spec step 15 pos= 47] acc=2/2 | draft=7.44 ms, vfy=48.83 ms (tot=56.27 ms => 35.5 tok/s) | uniq/L=8.8 | vfy[hc=6.2 attn=15.0 mx=13.2(e=7.9,m=1.1) sh=1.3 lm=0.8 eth=0.4 wait=2.7] | cpu_miss=39 (10.8 ms: rd=0.0 cpu=10.6 wr=0.2)
+  [bench-spec step 16 pos= 49] acc=2/2 | draft=7.33 ms, vfy=48.08 ms (tot=55.41 ms => 36.1 tok/s) | uniq/L=9.1 | vfy[hc=6.2 attn=15.0 mx=14.6(e=8.4,m=1.2) sh=1.3 lm=0.8 eth=0.4 wait=0.7] | cpu_miss=15 (4.4 ms: rd=0.0 cpu=4.3 wr=0.1)
+  [bench-spec step 17 pos= 51] acc=2/2 | draft=7.37 ms, vfy=48.40 ms (tot=55.76 ms => 35.9 tok/s) | uniq/L=9.0 | vfy[hc=6.2 attn=15.1 mx=13.6(e=8.0,m=1.1) sh=1.3 lm=0.8 eth=0.4 wait=1.8] | cpu_miss=28 (8.0 ms: rd=0.0 cpu=7.8 wr=0.2)
+  [bench-spec step 18 pos= 53] acc=2/2 | draft=7.51 ms, vfy=48.67 ms (tot=56.18 ms => 35.6 tok/s) | uniq/L=9.8 | vfy[hc=6.1 attn=15.1 mx=14.5(e=8.6,m=1.2) sh=1.3 lm=0.8 eth=0.4 wait=1.2] | cpu_miss=14 (4.3 ms: rd=0.0 cpu=4.2 wr=0.1)
+  [bench-spec step 19 pos= 55] acc=1/2 | draft=7.39 ms, vfy=48.45 ms (tot=55.84 ms => 17.9 tok/s) | uniq/L=8.8 | vfy[hc=6.2 attn=15.1 mx=14.2(e=8.4,m=1.2) sh=1.3 lm=0.8 eth=0.4 wait=1.2] | cpu_miss=29 (8.2 ms: rd=0.0 cpu=8.0 wr=0.2)
+  [bench-spec step 20 pos= 56] acc=3/3 | draft=7.05 ms, vfy=55.37 ms (tot=62.41 ms => 48.1 tok/s) | uniq/L=11.8 | vfy[hc=7.5 attn=16.2 mx=17.7(e=9.7,m=1.3) sh=1.5 lm=0.8 eth=0.5 wait=0.7] | cpu_miss=28 (8.0 ms: rd=0.0 cpu=7.7 wr=0.3)
+  [bench-spec step 21 pos= 59] acc=1/2 | draft=8.08 ms, vfy=49.14 ms (tot=57.22 ms => 17.5 tok/s) | uniq/L=9.3 | vfy[hc=6.1 attn=15.1 mx=14.4(e=8.4,m=1.2) sh=1.3 lm=0.8 eth=0.4 wait=1.8] | cpu_miss=17 (4.9 ms: rd=0.0 cpu=4.8 wr=0.1)
+  [bench-spec step 22 pos= 60] acc=1/2 | draft=7.18 ms, vfy=49.15 ms (tot=56.34 ms => 17.8 tok/s) | uniq/L=9.4 | vfy[hc=6.2 attn=15.1 mx=14.2(e=8.5,m=1.2) sh=1.3 lm=0.8 eth=0.4 wait=1.9] | cpu_miss=30 (8.4 ms: rd=0.0 cpu=8.2 wr=0.2)
+  [bench-spec step 23 pos= 61] acc=2/2 | draft=7.20 ms, vfy=50.41 ms (tot=57.61 ms => 34.7 tok/s) | uniq/L=9.9 | vfy[hc=6.2 attn=15.2 mx=14.6(e=8.7,m=1.2) sh=1.3 lm=0.8 eth=0.4 wait=2.8] | cpu_miss=36 (10.0 ms: rd=0.0 cpu=9.8 wr=0.2)
+  [bench-spec step 24 pos= 63] acc=1/2 | draft=7.53 ms, vfy=48.52 ms (tot=56.05 ms => 17.8 tok/s) | uniq/L=9.3 | vfy[hc=6.2 attn=15.5 mx=14.4(e=8.7,m=1.2) sh=1.3 lm=0.8 eth=0.4 wait=0.8] | cpu_miss=9 (2.9 ms: rd=0.0 cpu=2.8 wr=0.1)
+  [bench-spec step 25 pos= 64] acc=2/2 | draft=7.17 ms, vfy=47.91 ms (tot=55.08 ms => 36.3 tok/s) | uniq/L=10.1 | vfy[hc=6.2 attn=15.5 mx=13.9(e=8.5,m=1.2) sh=1.3 lm=0.8 eth=0.4 wait=0.6] | cpu_miss=13 (3.9 ms: rd=0.0 cpu=3.8 wr=0.1)
+  [bench-spec step 26 pos= 66] acc=2/2 | draft=7.70 ms, vfy=48.69 ms (tot=56.39 ms => 35.5 tok/s) | uniq/L=9.7 | vfy[hc=6.2 attn=15.6 mx=14.6(e=8.6,m=1.2) sh=1.3 lm=0.8 eth=0.4 wait=0.7] | cpu_miss=11 (3.4 ms: rd=0.0 cpu=3.3 wr=0.1)
+  [bench-spec step 27 pos= 68] acc=2/2 | draft=7.71 ms, vfy=48.41 ms (tot=56.12 ms => 35.6 tok/s) | uniq/L=8.1 | vfy[hc=6.2 attn=15.6 mx=13.8(e=8.0,m=1.1) sh=1.3 lm=0.8 eth=0.4 wait=1.3] | cpu_miss=14 (4.3 ms: rd=0.0 cpu=4.2 wr=0.1)
+  [bench-spec step 28 pos= 70] acc=2/2 | draft=7.79 ms, vfy=48.23 ms (tot=56.03 ms => 35.7 tok/s) | uniq/L=10.1 | vfy[hc=6.1 attn=15.6 mx=14.5(e=8.5,m=1.2) sh=1.3 lm=0.8 eth=0.4 wait=0.3] | cpu_miss=10 (3.2 ms: rd=0.0 cpu=3.1 wr=0.1)
+  [bench-spec step 29 pos= 72] acc=2/2 | draft=7.84 ms, vfy=48.25 ms (tot=56.08 ms => 35.7 tok/s) | uniq/L=10.1 | vfy[hc=6.2 attn=15.6 mx=14.6(e=8.6,m=1.2) sh=1.3 lm=0.8 eth=0.4 wait=0.2] | cpu_miss=10 (3.0 ms: rd=0.0 cpu=2.9 wr=0.1)
+  [bench-spec step 30 pos= 74] acc=2/2 | draft=7.70 ms, vfy=48.48 ms (tot=56.18 ms => 35.6 tok/s) | uniq/L=9.3 | vfy[hc=6.2 attn=15.6 mx=14.7(e=8.4,m=1.2) sh=1.3 lm=0.8 eth=0.4 wait=0.4] | cpu_miss=12 (3.6 ms: rd=0.0 cpu=3.5 wr=0.1)
+  [bench-spec step 31 pos= 76] acc=2/2 | draft=7.88 ms, vfy=48.19 ms (tot=56.07 ms => 35.7 tok/s) | uniq/L=9.1 | vfy[hc=6.2 attn=15.7 mx=14.0(e=8.3,m=1.1) sh=1.3 lm=0.8 eth=0.4 wait=0.7] | cpu_miss=16 (4.8 ms: rd=0.0 cpu=4.7 wr=0.1)
+  [bench-spec step 32 pos= 78] acc=3/3 | draft=7.76 ms, vfy=57.60 ms (tot=65.36 ms => 45.9 tok/s) | uniq/L=11.8 | vfy[hc=7.5 attn=16.9 mx=17.2(e=9.6,m=1.3) sh=1.5 lm=0.8 eth=0.5 wait=2.7] | cpu_miss=46 (12.8 ms: rd=0.0 cpu=12.5 wr=0.4)
+  [bench-spec step 33 pos= 81] acc=2/2 | draft=8.08 ms, vfy=48.60 ms (tot=56.68 ms => 35.3 tok/s) | uniq/L=9.1 | vfy[hc=6.1 attn=15.8 mx=14.6(e=8.5,m=1.2) sh=1.3 lm=0.8 eth=0.4 wait=0.4] | cpu_miss=13 (4.0 ms: rd=0.0 cpu=3.9 wr=0.1)
+  [bench-spec step 34 pos= 83] acc=4/4 | draft=7.98 ms, vfy=69.08 ms (tot=77.06 ms => 51.9 tok/s) | uniq/L=16.7 | vfy[hc=8.6 attn=18.6 mx=24.3(e=13.2,m=1.8) sh=1.7 lm=0.8 eth=0.6 wait=2.8] | cpu_miss=49 (14.0 ms: rd=0.0 cpu=13.5 wr=0.4)
+  [bench-spec step 35 pos= 87] acc=2/2 | draft=8.81 ms, vfy=49.36 ms (tot=58.17 ms => 34.4 tok/s) | uniq/L=10.0 | vfy[hc=6.2 attn=16.1 mx=13.7(e=8.3,m=1.2) sh=1.3 lm=0.8 eth=0.4 wait=1.7] | cpu_miss=25 (7.0 ms: rd=0.0 cpu=6.9 wr=0.1)
+  [bench-spec step 36 pos= 89] acc=2/2 | draft=7.96 ms, vfy=50.87 ms (tot=58.83 ms => 34.0 tok/s) | uniq/L=8.8 | vfy[hc=6.2 attn=16.1 mx=13.4(e=8.0,m=1.1) sh=1.3 lm=0.8 eth=0.4 wait=3.5] | cpu_miss=39 (10.9 ms: rd=0.0 cpu=10.6 wr=0.2)
+  [bench-spec step 37 pos= 91] acc=1/2 | draft=7.93 ms, vfy=51.74 ms (tot=59.67 ms => 16.8 tok/s) | uniq/L=10.0 | vfy[hc=6.2 attn=16.1 mx=13.9(e=8.5,m=1.2) sh=1.3 lm=0.8 eth=0.4 wait=3.8] | cpu_miss=42 (11.8 ms: rd=0.0 cpu=11.5 wr=0.2)
+  [bench-spec step 38 pos= 92] acc=1/2 | draft=7.67 ms, vfy=53.95 ms (tot=61.62 ms => 16.2 tok/s) | uniq/L=9.9 | vfy[hc=6.2 attn=16.1 mx=13.7(e=8.3,m=1.1) sh=1.3 lm=0.8 eth=0.4 wait=6.2] | cpu_miss=55 (15.7 ms: rd=0.0 cpu=15.4 wr=0.3)
+  [bench-spec step 39 pos= 93] acc=2/2 | draft=7.58 ms, vfy=54.35 ms (tot=61.93 ms => 32.3 tok/s) | uniq/L=9.8 | vfy[hc=6.1 attn=16.1 mx=13.3(e=8.2,m=1.1) sh=1.3 lm=0.8 eth=0.4 wait=7.0] | cpu_miss=59 (16.2 ms: rd=0.0 cpu=15.9 wr=0.3)
+  [bench-spec step 40 pos= 95] acc=3/3 | draft=8.07 ms, vfy=57.13 ms (tot=65.20 ms => 46.0 tok/s) | uniq/L=12.8 | vfy[hc=7.5 attn=17.5 mx=18.1(e=10.1,m=1.4) sh=1.5 lm=0.8 eth=0.5 wait=0.8] | cpu_miss=31 (8.8 ms: rd=0.0 cpu=8.5 wr=0.3)
+  [bench-spec step 41 pos= 98] acc=5/5 | draft=8.76 ms, vfy=80.51 ms (tot=89.27 ms => 56.0 tok/s) | uniq/L=18.9 | vfy[hc=10.0 attn=20.0 mx=28.8(e=14.2,m=2.0) sh=1.9 lm=0.8 eth=0.9 wait=4.7] | cpu_miss=75 (22.6 ms: rd=0.1 cpu=21.8 wr=0.7)
+  [bench-spec step 42 pos=103] acc=2/6[NG] | draft=0.00 ms, vfy=92.29 ms (tot=92.29 ms => 21.7 tok/s) | uniq/L=21.5 | vfy[hc=11.0 attn=21.5 mx=32.4(e=15.8,m=2.2) sh=2.1 lm=0.8 eth=0.9 wait=8.9] | cpu_miss=105 (31.6 ms: rd=0.1 cpu=30.7 wr=0.8)
+  [bench-spec step 43 pos=105] acc=1/2 | draft=10.88 ms, vfy=48.89 ms (tot=59.76 ms => 16.7 tok/s) | uniq/L=9.8 | vfy[hc=6.2 attn=16.1 mx=14.7(e=8.6,m=1.2) sh=1.3 lm=0.8 eth=0.4 wait=0.3] | cpu_miss=7 (2.2 ms: rd=0.0 cpu=2.1 wr=0.0)
+  [bench-spec step 44 pos=106] acc=1/2 | draft=7.64 ms, vfy=48.82 ms (tot=56.46 ms => 17.7 tok/s) | uniq/L=9.1 | vfy[hc=6.2 attn=16.3 mx=14.5(e=8.6,m=1.2) sh=1.3 lm=0.8 eth=0.4 wait=0.2] | cpu_miss=9 (2.7 ms: rd=0.0 cpu=2.6 wr=0.1)
+  [bench-spec step 45 pos=107] acc=1/2 | draft=7.64 ms, vfy=49.13 ms (tot=56.77 ms => 17.6 tok/s) | uniq/L=9.1 | vfy[hc=6.2 attn=16.3 mx=14.6(e=8.7,m=1.2) sh=1.3 lm=0.8 eth=0.4 wait=0.5] | cpu_miss=6 (1.8 ms: rd=0.0 cpu=1.8 wr=0.0)
+  [bench-spec step 46 pos=108] acc=2/2 | draft=7.62 ms, vfy=48.62 ms (tot=56.24 ms => 35.6 tok/s) | uniq/L=8.6 | vfy[hc=6.2 attn=16.3 mx=13.7(e=8.2,m=1.1) sh=1.3 lm=0.8 eth=0.4 wait=0.8] | cpu_miss=18 (5.3 ms: rd=0.0 cpu=5.1 wr=0.1)
+  [bench-spec step 47 pos=110] acc=2/2 | draft=8.15 ms, vfy=49.44 ms (tot=57.59 ms => 34.7 tok/s) | uniq/L=9.0 | vfy[hc=6.2 attn=16.3 mx=14.3(e=8.5,m=1.2) sh=1.3 lm=0.8 eth=0.4 wait=1.0] | cpu_miss=20 (5.7 ms: rd=0.0 cpu=5.6 wr=0.1)
+  [bench-spec step 48 pos=112] acc=1/2 | draft=8.37 ms, vfy=49.40 ms (tot=57.77 ms => 17.3 tok/s) | uniq/L=9.4 | vfy[hc=6.2 attn=16.3 mx=13.9(e=8.5,m=1.1) sh=1.3 lm=0.8 eth=0.4 wait=1.3] | cpu_miss=32 (8.9 ms: rd=0.0 cpu=8.7 wr=0.2)
+  [bench-spec step 49 pos=113] acc=2/2 | draft=7.90 ms, vfy=49.04 ms (tot=56.93 ms => 35.1 tok/s) | uniq/L=8.8 | vfy[hc=6.2 attn=16.3 mx=13.9(e=8.4,m=1.1) sh=1.3 lm=0.8 eth=0.4 wait=1.0] | cpu_miss=26 (7.5 ms: rd=0.0 cpu=7.3 wr=0.2)
+  [bench-spec step 50 pos=115] acc=1/2 | draft=8.38 ms, vfy=48.98 ms (tot=57.35 ms => 17.4 tok/s) | uniq/L=9.6 | vfy[hc=6.2 attn=16.3 mx=14.3(e=8.3,m=1.2) sh=1.3 lm=0.8 eth=0.4 wait=0.6] | cpu_miss=20 (5.7 ms: rd=0.0 cpu=5.6 wr=0.1)
+  [bench-spec step 51 pos=116] acc=2/2 | draft=7.80 ms, vfy=50.11 ms (tot=57.91 ms => 34.5 tok/s) | uniq/L=8.8 | vfy[hc=6.1 attn=16.3 mx=13.3(e=8.1,m=1.1) sh=1.3 lm=0.8 eth=0.4 wait=2.7] | cpu_miss=36 (9.9 ms: rd=0.0 cpu=9.7 wr=0.2)
+  [bench-spec step 52 pos=118] acc=3/3 | draft=8.36 ms, vfy=58.97 ms (tot=67.34 ms => 44.6 tok/s) | uniq/L=13.5 | vfy[hc=7.5 attn=17.4 mx=20.0(e=11.4,m=1.6) sh=1.5 lm=0.8 eth=0.5 wait=0.9] | cpu_miss=29 (8.2 ms: rd=0.0 cpu=7.9 wr=0.2)
+  [bench-spec step 53 pos=121] acc=2/2 | draft=8.91 ms, vfy=49.50 ms (tot=58.41 ms => 34.2 tok/s) | uniq/L=10.3 | vfy[hc=6.2 attn=16.3 mx=14.6(e=8.6,m=1.2) sh=1.3 lm=0.8 eth=0.4 wait=0.7] | cpu_miss=14 (4.5 ms: rd=0.0 cpu=4.3 wr=0.1)
+  [bench-spec step 54 pos=123] acc=2/2 | draft=8.30 ms, vfy=50.04 ms (tot=58.34 ms => 34.3 tok/s) | uniq/L=9.3 | vfy[hc=6.1 attn=16.3 mx=14.4(e=8.4,m=1.2) sh=1.3 lm=0.8 eth=0.4 wait=1.5] | cpu_miss=17 (4.9 ms: rd=0.0 cpu=4.8 wr=0.1)
+  [bench-spec step 55 pos=125] acc=1/2 | draft=8.45 ms, vfy=48.93 ms (tot=57.38 ms => 17.4 tok/s) | uniq/L=9.5 | vfy[hc=6.2 attn=16.3 mx=14.7(e=8.6,m=1.2) sh=1.3 lm=0.8 eth=0.4 wait=0.2] | cpu_miss=10 (2.8 ms: rd=0.0 cpu=2.7 wr=0.1)
+  [bench-spec step 56 pos=126] acc=1/2 | draft=7.89 ms, vfy=50.10 ms (tot=57.99 ms => 17.2 tok/s) | uniq/L=8.9 | vfy[hc=6.2 attn=16.3 mx=14.6(e=8.8,m=1.2) sh=1.3 lm=0.8 eth=0.4 wait=1.5] | cpu_miss=15 (4.4 ms: rd=0.0 cpu=4.4 wr=0.1)
+  [bench-spec step 57 pos=127] acc=1/2 | draft=7.80 ms, vfy=49.42 ms (tot=57.21 ms => 17.5 tok/s) | uniq/L=9.1 | vfy[hc=6.2 attn=16.3 mx=14.5(e=8.7,m=1.2) sh=1.3 lm=0.8 eth=0.4 wait=0.8] | cpu_miss=17 (5.1 ms: rd=0.0 cpu=4.9 wr=0.1)
+  [bench-spec step 58 pos=128] acc=2/2 | draft=8.01 ms, vfy=49.70 ms (tot=57.72 ms => 34.7 tok/s) | uniq/L=9.6 | vfy[hc=6.2 attn=16.3 mx=14.2(e=8.6,m=1.2) sh=1.3 lm=0.8 eth=0.4 wait=1.4] | cpu_miss=22 (6.4 ms: rd=0.0 cpu=6.2 wr=0.2)
+  [bench-spec step 59 pos=130] acc=1/2 | draft=8.29 ms, vfy=49.14 ms (tot=57.43 ms => 17.4 tok/s) | uniq/L=9.6 | vfy[hc=6.2 attn=16.3 mx=14.5(e=8.9,m=1.2) sh=1.3 lm=0.8 eth=0.4 wait=0.5] | cpu_miss=18 (5.2 ms: rd=0.0 cpu=5.0 wr=0.1)
+  [bench-spec step 60 pos=131] acc=1/2 | draft=8.07 ms, vfy=51.51 ms (tot=59.58 ms => 16.8 tok/s) | uniq/L=9.1 | vfy[hc=6.2 attn=16.3 mx=14.5(e=8.7,m=1.2) sh=1.3 lm=0.8 eth=0.4 wait=3.0] | cpu_miss=13 (6.2 ms: rd=0.0 cpu=6.1 wr=0.1)
+  [bench-spec step 61 pos=132] acc=1/2 | draft=7.88 ms, vfy=48.96 ms (tot=56.84 ms => 17.6 tok/s) | uniq/L=7.9 | vfy[hc=6.1 attn=16.3 mx=13.9(e=8.3,m=1.1) sh=1.3 lm=0.8 eth=0.4 wait=1.0] | cpu_miss=15 (5.0 ms: rd=0.0 cpu=4.9 wr=0.1)
+  [bench-spec step 62 pos=133] acc=2/2 | draft=7.96 ms, vfy=50.07 ms (tot=58.02 ms => 34.5 tok/s) | uniq/L=9.3 | vfy[hc=6.2 attn=16.3 mx=14.7(e=8.9,m=1.2) sh=1.3 lm=0.8 eth=0.4 wait=1.3] | cpu_miss=15 (4.4 ms: rd=0.0 cpu=4.3 wr=0.1)
+  [bench-spec step 63 pos=135] acc=2/2 | draft=8.47 ms, vfy=48.96 ms (tot=57.43 ms => 34.8 tok/s) | uniq/L=9.4 | vfy[hc=6.2 attn=16.3 mx=14.6(e=8.5,m=1.2) sh=1.3 lm=0.8 eth=0.4 wait=0.3] | cpu_miss=4 (1.2 ms: rd=0.0 cpu=1.2 wr=0.0)
+  [bench-spec step 64 pos=137] acc=2/2 | draft=8.28 ms, vfy=48.87 ms (tot=57.15 ms => 35.0 tok/s) | uniq/L=8.7 | vfy[hc=6.2 attn=16.3 mx=14.4(e=8.5,m=1.2) sh=1.3 lm=0.8 eth=0.4 wait=0.4] | cpu_miss=10 (3.1 ms: rd=0.0 cpu=3.0 wr=0.1)
+  [bench-spec step 65 pos=139] acc=2/2 | draft=8.36 ms, vfy=48.90 ms (tot=57.26 ms => 34.9 tok/s) | uniq/L=9.3 | vfy[hc=6.2 attn=16.3 mx=14.6(e=8.7,m=1.2) sh=1.3 lm=0.8 eth=0.4 wait=0.2] | cpu_miss=12 (3.5 ms: rd=0.0 cpu=3.4 wr=0.1)
+  [bench-spec step 66 pos=141] acc=1/2 | draft=8.34 ms, vfy=49.12 ms (tot=57.46 ms => 17.4 tok/s) | uniq/L=8.7 | vfy[hc=6.2 attn=16.3 mx=14.3(e=8.4,m=1.2) sh=1.3 lm=0.8 eth=0.4 wait=0.8] | cpu_miss=10 (2.8 ms: rd=0.0 cpu=2.7 wr=0.1)
+  [bench-spec step 67 pos=142] acc=2/2 | draft=7.81 ms, vfy=48.93 ms (tot=56.74 ms => 35.3 tok/s) | uniq/L=11.1 | vfy[hc=6.2 attn=16.3 mx=14.3(e=8.6,m=1.2) sh=1.3 lm=0.8 eth=0.4 wait=0.5] | cpu_miss=10 (3.0 ms: rd=0.0 cpu=2.9 wr=0.1)
+  [bench-spec step 68 pos=144] acc=1/2 | draft=8.37 ms, vfy=48.94 ms (tot=57.30 ms => 17.5 tok/s) | uniq/L=9.4 | vfy[hc=6.2 attn=16.3 mx=14.7(e=8.5,m=1.2) sh=1.3 lm=0.8 eth=0.4 wait=0.2] | cpu_miss=10 (2.9 ms: rd=0.0 cpu=2.8 wr=0.1)
+  [bench-spec step 69 pos=145] acc=4/5 | draft=7.93 ms, vfy=74.88 ms (tot=82.81 ms => 48.3 tok/s) | uniq/L=16.9 | vfy[hc=10.0 attn=20.3 mx=27.6(e=13.4,m=1.9) sh=1.9 lm=0.8 eth=0.9 wait=0.3] | cpu_miss=28 (8.3 ms: rd=0.0 cpu=7.8 wr=0.4)
+[bench-spec] Summary (69 spec steps, 127 emitted tokens, avg_accepted=1.84 tok/step, avg_m_rows=2.25, ngram_hits=1):
+  Accept histogram [1..6]: [23, 38, 5, 2, 1, 0]
+  Latency avg/step: draft=7.84 ms (eth=0.11) | verify=51.64 ms (comp=49.46 eth=0.42 wait=1.75) | total=59.48 ms
+  Verify breakdown: hc=6.47 attn=15.99(qa=5.43,qb=2.26,core=4.74,wo=3.56) rtr=5.13 sh=1.39 mx=15.33(exp=8.88,mm=1.23) eng=1.63 lm=0.78 | uniq_exp/L=10.1
+  Zen-5 CPU cold-miss offload: cpu_miss_count=2151 (vfy=1761, 25.5/step) | cpu_miss_ms=617.95 ms (vfy=7.43 ms/step, 0.291 ms/exp) | overlapped wait=1.75 ms/step
+  cpu_miss breakdown: rd=0.02 cpu=7.24 wr=0.17 ms/step
+  [Timing Audit] avg/step: draft_wall=8.26(dev=7.84) flush=0.92 engram_stage=0.99 vfy_wall=51.76(dev=51.64, host_delta=0.12) | rtr_poll=41.97 rtr_mmio=0.08 cpu_miss=7.43 ms
+  Expert cache (GDDR6 512 fixed + 9111 LRU): hits=27953 cpu_misses=2151 (92.9% GDDR6 hit rate) | promoted=354 (63.4 ms pre-vfy flush) | ddr5_repins=0
+  >>> EFFECTIVE THROUGHPUT: 30.94 tok/s (wall: 30.19 tok/s, 4206.1 ms) <<<
+  Generated text: Paris, the capital of France, boasts a rich history spanning over two millennia, evolving from a small Gallic settlement called Lutetia into a major Roman city, medieval capital, and eventually the epicenter of the French Revolution and modern European culture. Its geography is defined by the winding Seine River, which bisects the city into the Right Bank (Rive Droite) and Left Bank (Rive Droite), and by its distinctive arrangement of twenty arrondissements spiraling outward from the center, while the city itself sits in the fertile Paris Basin of northern France, surrounded by gentle hills and plains. Among its most famous landmarks,
+
+====================================================================
+[ds-stage5-spec:code-spec] 6-Row Batched Prefill (82 prompt tokens, adaptive=ON thresh=0.50 ngram=ON)...
+  [code-spec prefill] 82 tok in 1 chunks (m<=2048): wall=484.35 ms (169.30 tok/s) | dev=481.85 ms (170.18 tok/s) | aiclk=1350/1350/1350 MHz (start/min/end, pace_sleeps=0)
+  [code-spec prefill breakdown] hc=60.2 attn=69.5(qa=17.4,qb=2.9,core=25.2,wo=23.4) rtr=20.3 sh=1.7 mx=163.0(exp=67.4,mm=13.1) eng=6.3 lm=0.7 eth=6.4 wait=134.7 ms
+  [code-spec Timing Audit] host_overhead=2.5 ms (embed_stage=1.7 other=0.7 | engram_stage_ovl=25.7)
+  [code-spec step  1 pos= 82] acc=2/2 | draft=52.71 ms, vfy=50.24 ms (tot=102.95 ms => 19.4 tok/s) | uniq/L=9.2 | vfy[hc=6.1 attn=15.8 mx=14.4(e=7.9,m=1.2) sh=1.3 lm=0.8 eth=0.4 wait=2.1] | cpu_miss=40 (11.0 ms: rd=0.0 cpu=10.7 wr=0.2)
+  [code-spec step  2 pos= 84] acc=2/2 | draft=8.02 ms, vfy=49.26 ms (tot=57.28 ms => 34.9 tok/s) | uniq/L=9.7 | vfy[hc=6.2 attn=16.0 mx=14.4(e=8.0,m=1.2) sh=1.3 lm=0.8 eth=0.4 wait=0.9] | cpu_miss=24 (6.7 ms: rd=0.0 cpu=6.6 wr=0.1)
+  [code-spec step  3 pos= 86] acc=3/5 | draft=7.89 ms, vfy=81.85 ms (tot=89.75 ms => 33.4 tok/s) | uniq/L=19.9 | vfy[hc=10.0 attn=19.9 mx=28.8(e=14.2,m=2.1) sh=1.9 lm=0.8 eth=0.9 wait=6.1] | cpu_miss=92 (27.3 ms: rd=0.1 cpu=26.4 wr=0.8)
+  [code-spec step  4 pos= 89] acc=3/6[NG] | draft=0.00 ms, vfy=91.20 ms (tot=91.20 ms => 32.9 tok/s) | uniq/L=23.0 | vfy[hc=11.0 attn=21.3 mx=36.2(e=16.6,m=2.4) sh=2.1 lm=0.8 eth=0.9 wait=4.1] | cpu_miss=84 (24.6 ms: rd=0.1 cpu=23.8 wr=0.8)
+  [code-spec step  5 pos= 92] acc=1/2 | draft=10.26 ms, vfy=51.23 ms (tot=61.48 ms => 16.3 tok/s) | uniq/L=10.1 | vfy[hc=6.2 attn=16.1 mx=14.2(e=8.1,m=1.2) sh=1.3 lm=0.8 eth=0.4 wait=3.0] | cpu_miss=46 (12.6 ms: rd=0.0 cpu=12.3 wr=0.3)
+  [code-spec step  6 pos= 93] acc=1/2 | draft=7.59 ms, vfy=49.67 ms (tot=57.26 ms => 17.5 tok/s) | uniq/L=10.7 | vfy[hc=6.1 attn=16.1 mx=14.3(e=8.2,m=1.2) sh=1.3 lm=0.8 eth=0.4 wait=1.5] | cpu_miss=21 (6.0 ms: rd=0.0 cpu=5.8 wr=0.1)
+  [code-spec step  7 pos= 94] acc=3/6 | draft=7.62 ms, vfy=90.19 ms (tot=97.81 ms => 30.7 tok/s) | uniq/L=22.9 | vfy[hc=11.0 attn=21.4 mx=35.8(e=16.4,m=2.4) sh=2.1 lm=0.8 eth=0.9 wait=3.5] | cpu_miss=82 (24.2 ms: rd=0.1 cpu=23.3 wr=0.8)
+  [code-spec step  8 pos= 97] acc=6/6 | draft=8.78 ms, vfy=89.97 ms (tot=98.74 ms => 60.8 tok/s) | uniq/L=22.9 | vfy[hc=11.0 attn=21.4 mx=34.9(e=16.5,m=2.4) sh=2.1 lm=0.8 eth=0.9 wait=4.1] | cpu_miss=93 (27.6 ms: rd=0.1 cpu=26.7 wr=0.9)
+  [code-spec step  9 pos=103] acc=6/6[NG] | draft=0.00 ms, vfy=96.16 ms (tot=96.16 ms => 62.4 tok/s) | uniq/L=21.1 | vfy[hc=11.0 attn=21.5 mx=32.4(e=14.6,m=2.1) sh=2.1 lm=0.8 eth=0.9 wait=12.7] | cpu_miss=136 (40.0 ms: rd=0.1 cpu=39.0 wr=0.9)
+  [code-spec step 10 pos=109] acc=6/6[NG] | draft=0.00 ms, vfy=96.71 ms (tot=96.71 ms => 62.0 tok/s) | uniq/L=22.5 | vfy[hc=11.0 attn=21.5 mx=32.7(e=14.9,m=2.2) sh=2.1 lm=0.8 eth=0.9 wait=12.8] | cpu_miss=141 (39.3 ms: rd=0.1 cpu=38.4 wr=0.9)
+  [code-spec step 11 pos=115] acc=3/6[NG] | draft=0.00 ms, vfy=95.20 ms (tot=95.20 ms => 31.5 tok/s) | uniq/L=22.2 | vfy[hc=11.0 attn=21.5 mx=32.6(e=14.7,m=2.1) sh=2.1 lm=0.8 eth=0.9 wait=11.5] | cpu_miss=141 (41.5 ms: rd=0.1 cpu=40.5 wr=0.9)
+  [code-spec step 12 pos=118] acc=6/6 | draft=19.31 ms, vfy=93.24 ms (tot=112.55 ms => 53.3 tok/s) | uniq/L=21.8 | vfy[hc=11.0 attn=21.5 mx=33.2(e=14.9,m=2.2) sh=2.1 lm=0.8 eth=0.9 wait=8.9] | cpu_miss=118 (33.9 ms: rd=0.1 cpu=33.0 wr=0.9)
+  [code-spec step 13 pos=124] acc=6/6[NG] | draft=0.00 ms, vfy=92.02 ms (tot=92.02 ms => 65.2 tok/s) | uniq/L=21.2 | vfy[hc=11.0 attn=21.5 mx=32.7(e=14.7,m=2.1) sh=2.1 lm=0.8 eth=0.9 wait=8.3] | cpu_miss=119 (33.5 ms: rd=0.1 cpu=32.6 wr=0.9)
+  [code-spec step 14 pos=130] acc=2/6[NG] | draft=0.00 ms, vfy=100.55 ms (tot=100.55 ms => 19.9 tok/s) | uniq/L=23.7 | vfy[hc=11.0 attn=21.5 mx=33.6(e=15.5,m=2.2) sh=2.1 lm=0.8 eth=0.9 wait=15.8] | cpu_miss=160 (46.9 ms: rd=0.1 cpu=45.9 wr=0.9)
+  [code-spec step 15 pos=132] acc=2/4 | draft=15.43 ms, vfy=73.08 ms (tot=88.50 ms => 22.6 tok/s) | uniq/L=16.0 | vfy[hc=8.6 attn=18.8 mx=22.5(e=11.7,m=1.7) sh=1.7 lm=0.8 eth=0.6 wait=8.2] | cpu_miss=79 (25.0 ms: rd=0.1 cpu=24.4 wr=0.6)
+  [code-spec step 16 pos=134] acc=6/6 | draft=8.77 ms, vfy=95.15 ms (tot=103.92 ms => 57.7 tok/s) | uniq/L=23.7 | vfy[hc=11.0 attn=21.5 mx=34.6(e=16.2,m=2.3) sh=2.1 lm=0.8 eth=0.9 wait=9.5] | cpu_miss=129 (36.1 ms: rd=0.1 cpu=35.1 wr=0.9)
+  [code-spec step 17 pos=140] acc=3/6 | draft=11.13 ms, vfy=91.39 ms (tot=102.52 ms => 29.3 tok/s) | uniq/L=21.2 | vfy[hc=11.0 attn=21.5 mx=32.8(e=15.0,m=2.1) sh=2.1 lm=0.8 eth=0.9 wait=7.5] | cpu_miss=114 (33.1 ms: rd=0.1 cpu=32.2 wr=0.9)
+  [code-spec step 18 pos=143] acc=6/6 | draft=8.82 ms, vfy=91.13 ms (tot=99.95 ms => 60.0 tok/s) | uniq/L=18.6 | vfy[hc=11.0 attn=21.5 mx=30.4(e=12.9,m=1.9) sh=2.1 lm=0.8 eth=0.9 wait=9.8] | cpu_miss=107 (32.5 ms: rd=0.1 cpu=31.6 wr=0.8)
+  [code-spec step 19 pos=149] acc=4/6[NG] | draft=0.00 ms, vfy=93.94 ms (tot=93.94 ms => 42.6 tok/s) | uniq/L=24.6 | vfy[hc=11.0 attn=21.5 mx=35.5(e=17.0,m=2.4) sh=2.1 lm=0.8 eth=0.9 wait=7.4] | cpu_miss=113 (32.4 ms: rd=0.1 cpu=31.6 wr=0.8)
+  [code-spec step 20 pos=153] acc=6/6 | draft=12.79 ms, vfy=88.96 ms (tot=101.75 ms => 59.0 tok/s) | uniq/L=21.1 | vfy[hc=11.0 attn=21.5 mx=33.6(e=15.0,m=2.2) sh=2.1 lm=0.8 eth=0.9 wait=4.4] | cpu_miss=93 (26.6 ms: rd=0.1 cpu=25.7 wr=0.8)
+  [code-spec step 21 pos=159] acc=6/6 | draft=10.62 ms, vfy=92.39 ms (tot=103.01 ms => 58.2 tok/s) | uniq/L=20.4 | vfy[hc=11.0 attn=21.5 mx=33.9(e=14.4,m=2.1) sh=2.1 lm=0.8 eth=0.9 wait=7.5] | cpu_miss=91 (26.8 ms: rd=0.1 cpu=26.0 wr=0.8)
+  [code-spec step 22 pos=165] acc=2/3 | draft=10.85 ms, vfy=60.86 ms (tot=71.71 ms => 27.9 tok/s) | uniq/L=14.1 | vfy[hc=7.5 attn=17.7 mx=19.2(e=10.7,m=1.5) sh=1.5 lm=0.8 eth=0.5 wait=3.1] | cpu_miss=55 (15.2 ms: rd=0.0 cpu=14.8 wr=0.4)
+  [code-spec step 23 pos=167] acc=6/6 | draft=8.29 ms, vfy=97.33 ms (tot=105.62 ms => 56.8 tok/s) | uniq/L=24.2 | vfy[hc=11.0 attn=21.5 mx=35.0(e=16.8,m=2.4) sh=2.1 lm=0.8 eth=0.9 wait=11.3] | cpu_miss=129 (36.7 ms: rd=0.1 cpu=35.8 wr=0.8)
+  [code-spec step 24 pos=173] acc=6/6 | draft=10.75 ms, vfy=93.97 ms (tot=104.72 ms => 57.3 tok/s) | uniq/L=22.0 | vfy[hc=11.0 attn=21.5 mx=33.7(e=15.6,m=2.2) sh=2.1 lm=0.8 eth=0.9 wait=9.3] | cpu_miss=110 (32.2 ms: rd=0.1 cpu=31.3 wr=0.9)
+  [code-spec step 25 pos=179] acc=2/2 | draft=11.05 ms, vfy=51.27 ms (tot=62.32 ms => 32.1 tok/s) | uniq/L=10.0 | vfy[hc=6.2 attn=16.3 mx=14.1(e=8.2,m=1.2) sh=1.3 lm=0.8 eth=0.4 wait=2.9] | cpu_miss=36 (10.2 ms: rd=0.0 cpu=10.0 wr=0.2)
+  [code-spec step 26 pos=181] acc=6/6 | draft=8.47 ms, vfy=91.00 ms (tot=99.47 ms => 60.3 tok/s) | uniq/L=21.2 | vfy[hc=11.0 attn=21.5 mx=32.4(e=14.8,m=2.1) sh=2.1 lm=0.8 eth=0.9 wait=7.6] | cpu_miss=108 (31.1 ms: rd=0.1 cpu=30.1 wr=0.9)
+  [code-spec step 27 pos=187] acc=6/6 | draft=10.98 ms, vfy=98.94 ms (tot=109.92 ms => 54.6 tok/s) | uniq/L=26.2 | vfy[hc=11.0 attn=21.5 mx=35.1(e=18.0,m=2.5) sh=2.1 lm=0.8 eth=0.9 wait=12.6] | cpu_miss=142 (42.1 ms: rd=0.1 cpu=41.2 wr=0.9)
+  [code-spec step 28 pos=193] acc=6/6 | draft=10.84 ms, vfy=90.62 ms (tot=101.46 ms => 59.1 tok/s) | uniq/L=24.2 | vfy[hc=11.0 attn=21.5 mx=36.8(e=17.3,m=2.5) sh=2.1 lm=0.8 eth=0.9 wait=2.7] | cpu_miss=87 (25.1 ms: rd=0.1 cpu=24.2 wr=0.8)
+  [code-spec step 29 pos=199] acc=6/6 | draft=10.86 ms, vfy=87.97 ms (tot=98.83 ms => 60.7 tok/s) | uniq/L=20.8 | vfy[hc=11.0 attn=21.5 mx=34.1(e=14.9,m=2.2) sh=2.1 lm=0.8 eth=0.9 wait=3.0] | cpu_miss=82 (23.5 ms: rd=0.1 cpu=22.7 wr=0.8)
+  [code-spec step 30 pos=205] acc=4/6 | draft=10.93 ms, vfy=91.59 ms (tot=102.52 ms => 39.0 tok/s) | uniq/L=22.4 | vfy[hc=11.0 attn=21.5 mx=36.1(e=16.2,m=2.3) sh=2.1 lm=0.8 eth=0.9 wait=4.5] | cpu_miss=81 (23.4 ms: rd=0.1 cpu=22.6 wr=0.7)
+[code-spec] Summary (30 spec steps, 127 emitted tokens, avg_accepted=4.23 tok/step, avg_m_rows=5.13, ngram_hits=7):
+  Accept histogram [1..6]: [2, 6, 5, 2, 0, 15]
+  Latency avg/step: draft=9.42 ms (eth=0.08) | verify=83.90 ms (comp=76.22 eth=0.81 wait=6.87) | total=93.33 ms
+  Verify breakdown: hc=9.96 attn=20.30(qa=6.08,qb=3.76,core=6.21,wo=4.25) rtr=5.62 sh=1.92 mx=29.66(exp=13.99,mm=2.03) eng=1.66 lm=0.78 | uniq_exp/L=19.7
+  Zen-5 CPU cold-miss offload: cpu_miss_count=3858 (vfy=2853, 95.1/step) | cpu_miss_ms=1104.18 ms (vfy=27.57 ms/step, 0.290 ms/exp) | overlapped wait=6.87 ms/step
+  cpu_miss breakdown: rd=0.06 cpu=26.80 wr=0.71 ms/step
+  [Timing Audit] avg/step: draft_wall=9.70(dev=9.42) flush=0.56 engram_stage=1.17 vfy_wall=84.15(dev=83.90, host_delta=0.25) | rtr_poll=53.90 rtr_mmio=0.10 cpu_miss=27.57 ms
+  Expert cache (GDDR6 512 fixed + 9111 LRU): hits=24276 cpu_misses=3858 (86.3% GDDR6 hit rate) | promoted=176 (16.9 ms pre-vfy flush) | ddr5_repins=0
+  >>> EFFECTIVE THROUGHPUT: 45.36 tok/s (wall: 44.83 tok/s, 2833.0 ms) <<<
+  Generated text: Here is the completed Python LRU cache implementation with type annotations and a usage example:
+
+```python
+from collections import OrderedDict
+from typing import Optional
+
+class LRUCache:
+    def __init__(self, capacity: int) -> None:
+        self.capacity = capacity
+        self.cache: OrderedDict[int, int] = OrderedDict()
+
+    def get(self, key: int) -> int:
+        if key not in self.cache:
+            return -1
+        self.cache.move_to_end(key)
+        return self.cache[key]
+
+    def put(self, key: int, value: int) ->
+
+====================================================================
+[ds-stage5-spec:prefill-256] Benchmarking 256-token 6-row batched prefill (300W TDP paced)...
+  [prefill-256 prefill] 256 tok in 1 chunks (m<=2048): wall=891.12 ms (287.28 tok/s) | dev=889.73 ms (287.73 tok/s) | aiclk=1350/1350/1350 MHz (start/min/end, pace_sleeps=0)
+  [prefill-256 prefill breakdown] hc=148.9 attn=185.9(qa=45.7,qb=7.0,core=69.6,wo=62.5) rtr=55.3 sh=4.9 mx=302.8(exp=83.2,mm=28.8) eng=18.9 lm=0.7 eth=17.9 wait=98.1 ms
+  [prefill-256 Timing Audit] host_overhead=1.4 ms (embed_stage=0.8 other=0.6 | engram_stage_ovl=4.2)
+  [prefill-256] first_tok=9854 | hits=4286 cpu_misses=1178 (78.4% GDDR6 hit rate) | promoted=0 (0.0 ms idle-chip flush) | cpu_miss=390.0 ms (rd=0.0 cpu=390.0 wr=0.0)
+
+====================================================================
+[ds-stage5-spec:prefill-1024] Benchmarking 1024-token layer-by-layer batched prefill...
+  [prefill-1024 prefill] 1024 tok in 1 chunks (m<=2048): wall=2859.51 ms (358.10 tok/s) | dev=2853.73 ms (358.83 tok/s) | aiclk=1350/1350/1350 MHz (start/min/end, pace_sleeps=0)
+  [prefill-1024 prefill breakdown] hc=505.4 attn=736.9(qa=179.8,qb=25.7,core=287.2,wo=239.6) rtr=198.6 sh=19.5 mx=895.2(exp=95.2,mm=112.2) eng=75.7 lm=0.7 eth=70.5 wait=132.6 ms
+  [prefill-1024 Timing Audit] host_overhead=5.8 ms (embed_stage=4.8 other=1.0 | engram_stage_ovl=11.2)
+  [prefill-1024] first_tok=9544 | hits=4480 cpu_misses=989 (77.3% GDDR6 hit rate) | streamed=328 (host=278.1 ms: pack=276.9 desc=1.2, 0.848 ms/exp, 13.04 GB/s) | promoted=0 (0.0 ms idle-chip flush) | cpu_miss=409.6 ms (rd=0.0 cpu=409.5 wr=0.0)
+
+====================================================================
+[ds-stage5-spec:prefill-2048] Benchmarking 2048-token layer-by-layer batched prefill...
+  [prefill-2048 prefill] 2048 tok in 1 chunks (m<=2048): wall=5404.51 ms (378.94 tok/s) | dev=5396.06 ms (379.54 tok/s) | aiclk=1350/1350/1350 MHz (start/min/end, pace_sleeps=0)
+  [prefill-2048 prefill breakdown] hc=979.7 attn=1473.6(qa=358.6,qb=50.7,core=577.5,wo=478.0) rtr=393.1 sh=38.8 mx=1637.0(exp=98.0,mm=222.1) eng=151.3 lm=0.7 eth=140.8 wait=147.9 ms
+  [prefill-2048 Timing Audit] host_overhead=8.5 ms (embed_stage=7.6 other=0.8 | engram_stage_ovl=20.3)
+  [prefill-2048] first_tok=201 | hits=4534 cpu_misses=978 (76.9% GDDR6 hit rate) | streamed=382 (host=326.0 ms: pack=325.0 desc=1.1, 0.854 ms/exp, 12.96 GB/s) | promoted=0 (0.0 ms idle-chip flush) | cpu_miss=533.1 ms (rd=0.0 cpu=533.0 wr=0.0)
+
+====================================================================
+[ds-stage5-spec:prefill-256-fast] Benchmarking 256-token fast (top_k=4) batched prefill...
+  [prefill-256-fast prefill] 256 tok in 1 chunks (m<=2048): wall=756.78 ms (338.28 tok/s) | dev=755.59 ms (338.81 tok/s) | aiclk=1350/1350/1350 MHz (start/min/end, pace_sleeps=0)
+  [prefill-256-fast prefill breakdown] hc=148.9 attn=185.9(qa=45.8,qb=7.0,core=69.6,wo=62.5) rtr=54.4 sh=4.9 mx=230.1(exp=67.9,mm=21.3) eng=18.9 lm=0.7 eth=17.9 wait=40.2 ms
+  [prefill-256-fast Timing Audit] host_overhead=1.2 ms (embed_stage=0.8 other=0.4 | engram_stage_ovl=2.0)
+  [prefill-256-fast] first_tok=9544 | hits=3500 cpu_misses=780 (81.8% GDDR6 hit rate) | promoted=0 (0.0 ms idle-chip flush) | cpu_miss=244.7 ms (rd=0.0 cpu=244.7 wr=0.0)
+
+====================================================================
+[ds-stage5-spec:prefill-1024-fast] Benchmarking 1024-token fast (top_k=4) batched prefill...
+  [prefill-1024-fast prefill] 1024 tok in 1 chunks (m<=2048): wall=2539.16 ms (403.28 tok/s) | dev=2535.64 ms (403.84 tok/s) | aiclk=1350/1350/1350 MHz (start/min/end, pace_sleeps=0)
+  [prefill-1024-fast prefill breakdown] hc=505.4 attn=736.8(qa=179.8,qb=25.7,core=287.2,wo=239.6) rtr=195.9 sh=19.5 mx=648.6(exp=76.6,mm=80.8) eng=75.7 lm=0.7 eth=70.4 wait=76.5 ms
+  [prefill-1024-fast Timing Audit] host_overhead=3.5 ms (embed_stage=3.0 other=0.5 | engram_stage_ovl=7.3)
+  [prefill-1024-fast] first_tok=9544 | hits=3689 cpu_misses=723 (80.1% GDDR6 hit rate) | streamed=192 (host=164.5 ms: pack=163.5 desc=1.0, 0.857 ms/exp, 23.23 GB/s) | promoted=0 (0.0 ms idle-chip flush) | cpu_miss=298.3 ms (rd=0.0 cpu=298.3 wr=0.0)
+
+ALL DS-STAGE5-SPEC 4-CHIP END-TO-END SPECULATIVE DECODE TESTS PASSED!
+=== [2/3] Lossless Default (--no-bench, warm cache 0300ecb92f052575, france.pt 8/8 bit-exact) ===
+warning: chip 0 PCIe-aligned physical Tensix column 11 is unavailable (harvested); using logical column 1 (physical 1), which may reduce PCIe performance
+[ds-stage5-spec] DRAM plan verified: 5418 MXFP4 slots (dspark=2.19 GiB/chip), 30.99 / 31.00 GiB/chip
+[ds-stage5-spec] AICLK before DVFS: [1350, 1350, 1350, 1350] MHz
+[ds-stage5-spec] AICLK after  DVFS: [1350, 1350, 1350, 1350] MHz
+[ds-stage5-spec] Host NOC-DMA buffer allocated: ptr=0x7e97fc666000 size=524288 B noc_addr=0x13fffffffff80000 pcie_noc0=0x613
+[ds-stage5-spec] Chip 0 PCIe pull HostDmaBuf: ptr=0x7e776e400000 size=234881024 B (224.00 MiB) noc_addr=0x13fffffff1f80000 pcie_noc0=0x613
+[ds-stage5-spec] Chip 1 PCIe pull HostDmaBuf: ptr=0x7e7760400000 size=234881024 B (224.00 MiB) noc_addr=0x13fffffff2000000 pcie_noc0=0x613
+[ds-stage5-spec] Chip 2 PCIe pull HostDmaBuf: ptr=0x7e7752400000 size=234881024 B (224.00 MiB) noc_addr=0x13fffffff2000000 pcie_noc0=0x613
+[ds-stage5-spec] Chip 3 PCIe pull HostDmaBuf: ptr=0x7e7744400000 size=234881024 B (224.00 MiB) noc_addr=0x13fffffff2000000 pcie_noc0=0x613
+[PASS] 4-chip persistent overlay booted (120 cores/chip, 43 DsLayerDescs loaded)
+[ds-stage5-spec] Opened checkpoint (48 shards), experts.bin (3260 experts), tables.npz
+[PASS] Zen-5 AVX-512 DsCpuExperts initialized (8 threads, 15,360 experts indexed in 29.0 ms)
+[PASS] Warm-loaded 40L + DSpark + 5418 GDDR6 experts from NVMe cache (119.50 GiB) in 24.1 s (5.32 GB/s)
+[PASS] Zeroed runtime KV rings + PF32/decode scratch in 26.2 ms
+[PASS] Reserved 30 PCIe stream scratch slots [5388..5417] + unlocked 3370 tail fixed -> 1024 core fixed + 4364 adaptive dynamic LRU (Stage-22, NVMe cache preserved)
+[PASS] Pinned 10624/10624 exclusive DDR5 MXFP4 experts (186.02 GiB, zero-swap arena) in 46.0 s (safetensors page cache released)
+[PASS] Stage-31 Pinned Engram L1+L14 scale tables in DDR5 (5.72 GiB, -50% NVMe IOPS) in 1490.2 ms
+[PASS] Stage-22B zero-contention 8-thread DsAdaptivePromoter ready (48-slot ring = 0.90 GiB)
+
+====================================================================
+[ds-stage5-spec:france-spec] 6-Row Batched Prefill (17 prompt tokens, adaptive=ON thresh=0.50 ngram=ON)...
+  [france-spec prefill] 17 tok in 1 chunks (m<=32): wall=435.96 ms (38.99 tok/s) | dev=435.31 ms (39.05 tok/s) | aiclk=1350/1350/1350 MHz (start/min/end, pace_sleeps=0)
+  [france-spec prefill breakdown] hc=24.5 attn=31.2(qa=0.0,qb=0.0,core=9.6,wo=0.0) rtr=7.8 sh=7.2 mx=88.7(exp=15.8,mm=2.9) eng=1.8 lm=0.7 eth=2.9 wait=262.1 ms
+  [france-spec Timing Audit] host_overhead=0.6 ms (embed_stage=0.1 other=0.5 | engram_stage_ovl=9.3)
+  [france-spec step  1 pos= 17] acc=5/6 | draft=15.49 ms, vfy=178.49 ms (tot=193.98 ms => 25.8 tok/s) | uniq/L=20.7 | vfy[hc=11.0 attn=21.3 mx=24.0(e=10.5,m=1.7) sh=2.2 lm=0.8 eth=0.9 wait=103.1] | cpu_miss=276 (129.0 ms: rd=0.1 cpu=128.0 wr=0.9)
+  [france-spec step  2 pos= 22] acc=2/3 | draft=8.56 ms, vfy=160.61 ms (tot=169.18 ms => 11.8 tok/s) | uniq/L=15.8 | vfy[hc=7.5 attn=16.7 mx=13.2(e=7.2,m=1.2) sh=1.6 lm=0.8 eth=0.5 wait=109.1] | cpu_miss=286 (123.5 ms: rd=0.1 cpu=123.0 wr=0.5)
+[france-spec] Summary (2 spec steps, 7 emitted tokens, avg_accepted=3.50 tok/step, avg_m_rows=4.50, ngram_hits=0):
+  Accept histogram [1..6]: [0, 1, 0, 0, 1, 0]
+  Latency avg/step: draft=12.03 ms (eth=0.11) | verify=169.55 ms (comp=62.78 eth=0.70 wait=106.07) | total=181.58 ms
+  Verify breakdown: hc=9.27 attn=19.01(qa=5.87,qb=3.83,core=4.45,wo=4.86) rtr=5.73 sh=1.90 mx=18.58(exp=8.87,mm=1.44) eng=1.97 lm=0.78 | uniq_exp/L=18.2
+  Zen-5 CPU cold-miss offload: cpu_miss_count=1379 (vfy=562, 281.0/step) | cpu_miss_ms=603.56 ms (vfy=126.26 ms/step, 0.449 ms/exp) | overlapped wait=106.07 ms/step
+  cpu_miss breakdown: rd=0.07 cpu=125.50 wr=0.69 ms/step
+  [Timing Audit] avg/step: draft_wall=12.67(dev=12.03) flush=1.87 engram_stage=1.76 vfy_wall=169.80(dev=169.55, host_delta=0.25) | rtr_poll=40.55 rtr_mmio=0.12 cpu_miss=126.26 ms
+  Expert cache (GDDR6 1024 fixed + 4364 LRU): hits=1852 cpu_misses=1379 (57.3% GDDR6 hit rate) | promoted=10 (3.7 ms pre-vfy flush) | ddr5_repins=0
+  >>> EFFECTIVE THROUGHPUT: 19.28 tok/s (wall: 18.99 tok/s, 368.7 ms) <<<
+  Generated text: The capital of France is Paris.<｜end▁of▁sentence｜>
+
+France Spec IDs (8): 671 6102 294 8760 344 11111 16 1
+Expected    IDs (8): 671 6102 294 8760 344 11111 16 1
+[PASS] france.pt 8/8 100% BIT-EXACT GREEDY SPECULATIVE PARITY!
+
+ALL DS-STAGE5-SPEC 4-CHIP END-TO-END SPECULATIVE DECODE TESTS PASSED!
+=== [3/3] libds_regen.so C API (--silicon, decode_pcc=1.000000) ===
+warning: chip 0 PCIe-aligned physical Tensix column 11 is unavailable (harvested); using logical column 1 (physical 1), which may reduce PCIe performance
+[PASS] ds_status_str & invalid-arg error handling
+[test-ds-c-api] Running 4-chip silicon Host-RAM KV Prefix Cache + Warm Boot test...
+[silicon-kv] Cold 256-tok prefix: tok=671 wall=1847.01 ms (138.60 tok/s)
+[PASS] Silicon Host-RAM KV Prefix Cache: cached=256/272, computed=16, ref_tok=671 warm_tok=671 | decode_pcc=1.000000 max_diff=0.0000e+00 | warm TTFT=336.97 ms (effective 807.2 tok/s!)
+ALL DS C API TESTS PASSED!
+pswpout_end=211378753 pswpout_delta=0
+STAGE35_FINAL_4CHIP_ALL_PASSED
+end 0 19:41:44

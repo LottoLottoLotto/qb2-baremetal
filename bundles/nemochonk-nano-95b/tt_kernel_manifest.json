@@ -1,0 +1,96 @@
+{
+  "schema_version": "6",
+  "name": "nemochonk-nano-95b-a7b-preview-tt-mixed-bfp4-bfp8-qb2",
+  "tt_metal_version": "regen-bare-metal-v3.1.0-nc-stage1",
+  "arch": "blackhole",
+  "device_count": 4,
+  "producer": {
+    "tt_kernel_version": "0.2.0",
+    "created_at": "2026-12-28T04:45:00+00:00",
+    "hostname": ""
+  },
+  "weights": {
+    "repo_id": "mistralai/NemoChonk-Nano-95B-A7B-Preview",
+    "revision": "001e8a39c5a0559a4da5683056bcc5547f0a2a18",
+    "allow_patterns": [
+      "consolidated-*.safetensors",
+      "consolidated.safetensors.index.json",
+      "params.json",
+      "tekken.json",
+      "LICENSE.md"
+    ],
+    "ignore_patterns": null,
+    "repo_type": "model"
+  },
+  "auxiliary_weights": [],
+  "mesh": {
+    "devices": 4,
+    "topology": "P300x2",
+    "fabric": null
+  },
+  "entrypoint": null,
+  "resources": {
+    "max_model_len": 1048576,
+    "max_num_seqs": 8,
+    "block_size": 256,
+    "trace_region_bytes": null,
+    "tt_additional_config": {
+      "prefill_safe_mhz_default": 1100,
+      "vision_safe_mhz_default": 1100,
+      "decode_mhz": 1350,
+      "first_boot_native_conversion": true,
+      "weight_profiles": {
+        "performance_default": {
+          "description": "Tier 1b (BFP4 routed MoE + BFP8 dense/GDP/DSA/KV) + Adaptive MTP-3/1 + Pixtral ViT SP=4 BFP8",
+          "converted_total_bytes": 60960858112,
+          "files": {
+            "nemochonk-nano-tier1b.ttq": 56820449280,
+            "nemochonk-nano-mtp-expbfp4.ttq": 1896185856,
+            "nemochonk-nano-lmh-bfp4.ttq": 452988928,
+            "nemochonk-nano-vision-bfp8.ttq": 1791234048
+          }
+        },
+        "accuracy_mode": {
+          "description": "Tier 3 (Lossless All-BFP8 backbone + MTP-BFP8 + Pixtral ViT TP=4 BFP8)",
+          "converted_total_bytes": 107215638528,
+          "files": {
+            "nemochonk-nano-bfp8.ttq": 101917605888,
+            "nemochonk-nano-mtp-bfp8.ttq": 3506798592,
+            "nemochonk-nano-vision-bfp8.ttq": 1791234048
+          }
+        }
+      },
+      "prefill_quantum_default": 4096,
+      "ina228_settle_ms": 10
+    },
+    "extra_args": [
+      "--users",
+      "8"
+    ],
+    "command_override": {}
+  },
+  "capabilities": {
+    "tool_parser": "mistral",
+    "reasoning_parser": "mistral"
+  },
+  "env": {
+    "TT_NC_WEIGHTS_REPO": "mistralai/NemoChonk-Nano-95B-A7B-Preview",
+    "TT_MODEL_WEIGHTS_REVISION": "001e8a39c5a0559a4da5683056bcc5547f0a2a18"
+  },
+  "bundled": null,
+  "deps": {
+    "python": null,
+    "requirements": "requirements.txt",
+    "wheels": [],
+    "wheels_dir": null,
+    "models_wheels": [],
+    "custom_ops": [],
+    "vllm": null,
+    "model_dir": ".",
+    "extra_code_dir": "extra_code",
+    "verify": [],
+    "kind": "vllm",
+    "app": null
+  },
+  "container": null
+}

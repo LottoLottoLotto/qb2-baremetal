@@ -1,0 +1,22 @@
+warning: chip 0 PCIe-aligned physical Tensix column 11 is unavailable (harvested); using logical column 1 (physical 1), which may reduce PCIe performance
+[test-ling-4chip] Opening 4-chip Blackhole QB2 silicon (pack_dir=/home/ttuser/work/models/Ling-3.3-flash-packed)...
+[test-ling-4chip] AICLK before DVFS: [1350, 1350, 1350, 1350] MHz
+[test-ling-4chip] AICLK after  DVFS: [1350, 1350, 1350, 1350] MHz
+[PASS] 4-chip persistent 5-RISC + ERISC1 Ling overlay booted (120 cores/chip)
+[TEST A] Real Packed Ling-3.3-flash Layer 0 (KDA + Dense FFN, 4 tokens, 4-chip TP4 + ERISC1)...
+  [Real L0 tok 0 (tid=100)] PCC=0.999981 max_diff=0.00098 | KDA=788.9 us (960307 cyc) | DenseFFN=419.2 us (489350 cyc) | 4chip_eq=1
+  [Real L0 tok 1 (tid=101)] PCC=0.999987 max_diff=0.00098 | KDA=768.3 us (960694 cyc) | DenseFFN=419.0 us (488805 cyc) | 4chip_eq=1
+  [Real L0 tok 2 (tid=102)] PCC=0.999989 max_diff=0.00049 | KDA=779.6 us (960564 cyc) | DenseFFN=437.9 us (489429 cyc) | 4chip_eq=1
+  [Real L0 tok 3 (tid=103)] PCC=0.999988 max_diff=0.00293 | KDA=764.8 us (959939 cyc) | DenseFFN=419.5 us (488810 cyc) | 4chip_eq=1
+  [TEST D1 Real L0 M=4 Batch] max_diff_vs_M1=0.000000 | KDA=2338.8 us (584.7 us/tok) | DenseFFN=1139.5 us (284.9 us/tok) | RB=76.3 us rb_diff=0.000000 | 4chip_eq=1
+[TEST B] 4-Chip TP4 + ERISC1 CSA Sparse MLA + 4:1 Indexer (pos=2055, 514>512 blks, 64 heads)...
+  [4-Chip CSA pos=2055 (64 heads, 514>512 blks)] PCC=1.000000 max_diff=0.00391 | 4064.7 us (5422907 cyc) | 4chip_eq=1
+  [TEST B2 4-Chip CSA M=4 Batch pos=2052..2055] max_diff_vs_M1=0.000000 | 15904.8 us (3976.2 us/tok, 1.01x speedup) | 4chip_eq=1
+[TEST C] 4-Chip TP4 + ERISC1 512-Expert Top-8 MoE (Lossless BF16 Router + K-BFP4 + clamp10)...
+  [4-Chip MoE K-BFP4+BF16rtr+clamp10] picks=8/8 | hw_vs_kbfp4_ref=0.999975 (max=0.50000) | hw_vs_fp32=0.984189 | 1022.1 us (1273006 cyc) | 4chip_eq=1
+  [TEST D2 4-Chip MoE M=8 Batch] max_diff_vs_M1=0.000000 | 2587.3 us (323.4 us/tok, 3.16x speedup) | 4chip_eq=1
+[TEST E] Real Official Ling-3.3-flash-dspark Layer 0 (MLA + 128E Top-4 K-BFP4) M=1 vs M=5...
+  [TEST E Real DSpark L0 M=1 & M=5] M=1: MLA=810.0 us MoE=646.6 us (1456.6 us/L) | M=5: MLA=3699.5 us (739.9/tok) MoE=2511.5 us (502.3/tok, 1.17x) | max_diff_vs_M1=0.000000 | 4chip_eq=1
+ALL 4-CHIP LING-3.3-FLASH SILICON TESTS PASSED!
+pswpout_delta=0
+end 0 02:02:53

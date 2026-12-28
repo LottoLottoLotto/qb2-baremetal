@@ -1,1 +1,16 @@
 _out/
+build/
+dist/
+*.ttq
+*.safetensors
+*.gguf
+*.pt
+*.pth
+*.npz
+*.npy
+*.tar.gz
+*.o
+*.d
+__pycache__/
+*.pyc
+.DS_Store

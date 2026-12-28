@@ -1,0 +1,344 @@
+=== NemoChonk-Nano-95B Bare-Metal v3.1.0 (NC-Stage-1) 4-Chip Speed Matrix ===
+timestamp_utc=2026-12-28T04:40:00Z
+git_commit=6536186
+pswpout_start=211378753
+=== [1/10] RAW DECODE MATRIX: ctx=1024 ===
+warning: chip 0 PCIe-aligned physical Tensix column 11 is unavailable (harvested); using logical column 1 (physical 1), which may reduce PCIe performance
+[nc_runtime] 4-chip parallel BAR4 WC load complete in 18.35 s (3.19 GiB/s aggregate)
+
+=== NemoChonk-Nano-95B Audited Per-Chip GDDR6 Ledger (Safe Cap: 31.00 GiB / 32.00 GiB) ===
+  Host-RAM mmap tok_embeddings (BF16)       :   1.500 GiB (0.000 GiB GDDR6)
+  Routed Experts (single-copy 16-row strips):  11.812 GiB
+  Non-Expert Dense Weights (decode strips)  :   0.861 GiB
+  Non-Expert Dense Weights (prefill 64x64)  :   1.765 GiB
+  LM Head (65,536 rows/chip)                :   0.199 GiB
+  Metadata (norms/biases/conv/decay/idx)    :    9.82 MiB
+  GDP Live States (32L x 40 slots FP32+conv):  285.00 MiB
+  GDP Snapshot Reserve (64 slots)           :  474.93 MiB
+  DSA Paged BFP8 KV+Idx Pool (9L, 6144 pgs) :   8.969 GiB  (1572864 max KV tokens = 1536.0K)
+  Stage 3 MTP Drafter (reserve)             :   0.830 GiB
+  Stage 6 Vision Encoder (reserve)          :   0.400 GiB
+  Runtime Scratch / Overlays / Logits/Snaps :  517.16 MiB
+  -------------------------------------------------------------------------
+  TOTAL ALLOCATED + RESERVED / CHIP         :  26.176 GiB / 31.00 GiB  (free: 4.824 GiB)
+  LIVE WEIGHT PRECISION                     : exp=(w1:BFP4,w2:BFP4) gdp=(qkv:BFP8,wo:BFP8) dsa=(qkv:BFP8,wo:BFP8,idx:BFP8) ffn=(dense:BFP8,sh:BFP8) lat=(d:BFP8,u:BFP8) lmh=BFP8 dlmh=off mtp_exp=off
+
+[nc_runtime] Resident ERISC1 + nc_tramp + overlay_decode booted across 4x120=480 cores (tramp 80.3 us)
+
+=== 4-Chip Silicon Decode Benchmark (ctx=1024, 4x120=480 cores) ===
+Shape     M   host_ms    dev_ms     tok/s  mixer_ms    ffn_ms    lmh_ms   norm_ms    eth_ms
+B1R1      1     4.992     4.983     200.3     2.116     1.800     0.434     0.593     0.580
+B1R2      2     6.155     6.145     324.9     2.237     2.381     0.461     1.021     0.620
+B1R4      4     6.561     6.550     609.7     2.132     2.842     0.461     1.076     0.538
+B8R1      8     7.273     7.260    1099.9     2.453     3.080     0.461     1.228     0.642
+B8R2     16     9.691     9.673    1651.0     2.760     4.925     0.451     1.493     0.804
+B8R4     32    14.223    14.198    2249.9     3.628     7.930     0.457     2.140     1.141
+=== [2/10] RAW DECODE MATRIX: ctx=8192 ===
+warning: chip 0 PCIe-aligned physical Tensix column 11 is unavailable (harvested); using logical column 1 (physical 1), which may reduce PCIe performance
+[nc_runtime] 4-chip parallel BAR4 WC load complete in 8.80 s (6.66 GiB/s aggregate)
+
+=== NemoChonk-Nano-95B Audited Per-Chip GDDR6 Ledger (Safe Cap: 31.00 GiB / 32.00 GiB) ===
+  Host-RAM mmap tok_embeddings (BF16)       :   1.500 GiB (0.000 GiB GDDR6)
+  Routed Experts (single-copy 16-row strips):  11.812 GiB
+  Non-Expert Dense Weights (decode strips)  :   0.861 GiB
+  Non-Expert Dense Weights (prefill 64x64)  :   1.765 GiB
+  LM Head (65,536 rows/chip)                :   0.199 GiB
+  Metadata (norms/biases/conv/decay/idx)    :    9.82 MiB
+  GDP Live States (32L x 40 slots FP32+conv):  285.00 MiB
+  GDP Snapshot Reserve (64 slots)           :  474.93 MiB
+  DSA Paged BFP8 KV+Idx Pool (9L, 6144 pgs) :   8.969 GiB  (1572864 max KV tokens = 1536.0K)
+  Stage 3 MTP Drafter (reserve)             :   0.830 GiB
+  Stage 6 Vision Encoder (reserve)          :   0.400 GiB
+  Runtime Scratch / Overlays / Logits/Snaps :  517.16 MiB
+  -------------------------------------------------------------------------
+  TOTAL ALLOCATED + RESERVED / CHIP         :  26.176 GiB / 31.00 GiB  (free: 4.824 GiB)
+  LIVE WEIGHT PRECISION                     : exp=(w1:BFP4,w2:BFP4) gdp=(qkv:BFP8,wo:BFP8) dsa=(qkv:BFP8,wo:BFP8,idx:BFP8) ffn=(dense:BFP8,sh:BFP8) lat=(d:BFP8,u:BFP8) lmh=BFP8 dlmh=off mtp_exp=off
+
+[nc_runtime] Resident ERISC1 + nc_tramp + overlay_decode booted across 4x120=480 cores (tramp 88.6 us)
+
+=== 4-Chip Silicon Decode Benchmark (ctx=8192, 4x120=480 cores) ===
+Shape     M   host_ms    dev_ms     tok/s  mixer_ms    ffn_ms    lmh_ms   norm_ms    eth_ms
+B1R1      1     5.421     5.408     184.5     2.547     1.795     0.433     0.594     0.643
+B1R2      2     6.686     6.675     299.2     2.772     2.380     0.461     1.021     0.691
+B1R4      4     7.205     7.188     555.2     2.765     2.842     0.461     1.080     0.629
+B8R1      8     7.838     7.863    1020.6     3.026     3.089     0.463     1.244     0.742
+B8R2     16    10.346    10.381    1546.4     3.414     4.961     0.453     1.508     0.901
+B8R4     32    14.994    15.046    2134.2     4.447     7.939     0.459     2.157     1.236
+=== [3/10] RAW DECODE MATRIX: ctx=32768 ===
+warning: chip 0 PCIe-aligned physical Tensix column 11 is unavailable (harvested); using logical column 1 (physical 1), which may reduce PCIe performance
+[nc_runtime] 4-chip parallel BAR4 WC load complete in 8.87 s (6.61 GiB/s aggregate)
+
+=== NemoChonk-Nano-95B Audited Per-Chip GDDR6 Ledger (Safe Cap: 31.00 GiB / 32.00 GiB) ===
+  Host-RAM mmap tok_embeddings (BF16)       :   1.500 GiB (0.000 GiB GDDR6)
+  Routed Experts (single-copy 16-row strips):  11.812 GiB
+  Non-Expert Dense Weights (decode strips)  :   0.861 GiB
+  Non-Expert Dense Weights (prefill 64x64)  :   1.765 GiB
+  LM Head (65,536 rows/chip)                :   0.199 GiB
+  Metadata (norms/biases/conv/decay/idx)    :    9.82 MiB
+  GDP Live States (32L x 40 slots FP32+conv):  285.00 MiB
+  GDP Snapshot Reserve (64 slots)           :  474.93 MiB
+  DSA Paged BFP8 KV+Idx Pool (9L, 6144 pgs) :   8.969 GiB  (1572864 max KV tokens = 1536.0K)
+  Stage 3 MTP Drafter (reserve)             :   0.830 GiB
+  Stage 6 Vision Encoder (reserve)          :   0.400 GiB
+  Runtime Scratch / Overlays / Logits/Snaps :  517.16 MiB
+  -------------------------------------------------------------------------
+  TOTAL ALLOCATED + RESERVED / CHIP         :  26.176 GiB / 31.00 GiB  (free: 4.824 GiB)
+  LIVE WEIGHT PRECISION                     : exp=(w1:BFP4,w2:BFP4) gdp=(qkv:BFP8,wo:BFP8) dsa=(qkv:BFP8,wo:BFP8,idx:BFP8) ffn=(dense:BFP8,sh:BFP8) lat=(d:BFP8,u:BFP8) lmh=BFP8 dlmh=off mtp_exp=off
+
+[nc_runtime] Resident ERISC1 + nc_tramp + overlay_decode booted across 4x120=480 cores (tramp 89.9 us)
+
+=== 4-Chip Silicon Decode Benchmark (ctx=32768, 4x120=480 cores) ===
+Shape     M   host_ms    dev_ms     tok/s  mixer_ms    ffn_ms    lmh_ms   norm_ms    eth_ms
+B1R1      1     5.535     5.550     180.7     2.669     1.804     0.436     0.598     0.644
+B1R2      2     6.795     6.817     294.3     2.895     2.391     0.463     1.027     0.687
+B1R4      4     7.313     7.334     547.0     2.889     2.855     0.462     1.087     0.602
+B8R1      8     8.001     7.988     999.9     3.173     3.076     0.461     1.237     0.742
+B8R2     16    10.612    10.593    1507.8     3.656     4.937     0.450     1.507     0.898
+B8R4     32    17.084    17.040    1873.1     6.495     7.894     0.457     2.147     1.227
+=== [4/10] RAW DECODE MATRIX: ctx=131072 (128K) ===
+warning: chip 0 PCIe-aligned physical Tensix column 11 is unavailable (harvested); using logical column 1 (physical 1), which may reduce PCIe performance
+[nc_runtime] 4-chip parallel BAR4 WC load complete in 8.81 s (6.65 GiB/s aggregate)
+
+=== NemoChonk-Nano-95B Audited Per-Chip GDDR6 Ledger (Safe Cap: 31.00 GiB / 32.00 GiB) ===
+  Host-RAM mmap tok_embeddings (BF16)       :   1.500 GiB (0.000 GiB GDDR6)
+  Routed Experts (single-copy 16-row strips):  11.812 GiB
+  Non-Expert Dense Weights (decode strips)  :   0.861 GiB
+  Non-Expert Dense Weights (prefill 64x64)  :   1.765 GiB
+  LM Head (65,536 rows/chip)                :   0.199 GiB
+  Metadata (norms/biases/conv/decay/idx)    :    9.82 MiB
+  GDP Live States (32L x 40 slots FP32+conv):  285.00 MiB
+  GDP Snapshot Reserve (64 slots)           :  474.93 MiB
+  DSA Paged BFP8 KV+Idx Pool (9L, 6144 pgs) :   8.969 GiB  (1572864 max KV tokens = 1536.0K)
+  Stage 3 MTP Drafter (reserve)             :   0.830 GiB
+  Stage 6 Vision Encoder (reserve)          :   0.400 GiB
+  Runtime Scratch / Overlays / Logits/Snaps :  517.16 MiB
+  -------------------------------------------------------------------------
+  TOTAL ALLOCATED + RESERVED / CHIP         :  26.176 GiB / 31.00 GiB  (free: 4.824 GiB)
+  LIVE WEIGHT PRECISION                     : exp=(w1:BFP4,w2:BFP4) gdp=(qkv:BFP8,wo:BFP8) dsa=(qkv:BFP8,wo:BFP8,idx:BFP8) ffn=(dense:BFP8,sh:BFP8) lat=(d:BFP8,u:BFP8) lmh=BFP8 dlmh=off mtp_exp=off
+
+[nc_runtime] Resident ERISC1 + nc_tramp + overlay_decode booted across 4x120=480 cores (tramp 80.2 us)
+
+=== 4-Chip Silicon Decode Benchmark (ctx=131072, 4x120=480 cores) ===
+Shape     M   host_ms    dev_ms     tok/s  mixer_ms    ffn_ms    lmh_ms   norm_ms    eth_ms
+B1R1      1     5.726     5.744     174.7     2.864     1.807     0.436     0.598     0.642
+B1R2      2     7.041     7.066     284.0     3.133     2.397     0.464     1.027     0.694
+B1R4      4     7.621     7.644     524.9     3.198     2.852     0.463     1.092     0.598
+B8R1      8     8.993     8.982     889.6     4.164     3.077     0.461     1.240     0.743
+B8R2     16    11.812    11.790    1354.6     4.855     4.937     0.449     1.505     0.897
+B8R4     32    23.136    23.053    1383.1    12.510     7.898     0.455     2.147     1.306
+=== [5/10] REAL-PROMPT MTP-3 SPEC DECODE: B=1, R=1,2,3,4 (temp=0.0, BFP4 draft LMH) ===
+warning: chip 0 PCIe-aligned physical Tensix column 11 is unavailable (harvested); using logical column 1 (physical 1), which may reduce PCIe performance
+[nc-spec-bench] Loaded 4 real prompts from /tmp/nc_real_prompts.jsonl
+[nc_runtime] 4-chip parallel BAR4 WC load complete in 11.48 s (5.31 GiB/s aggregate)
+
+=== NemoChonk-Nano-95B Audited Per-Chip GDDR6 Ledger (Safe Cap: 31.00 GiB / 32.00 GiB) ===
+  Host-RAM mmap tok_embeddings (BF16)       :   1.500 GiB (0.000 GiB GDDR6)
+  Routed Experts (single-copy 16-row strips):  11.812 GiB
+  Non-Expert Dense Weights (decode strips)  :   0.861 GiB
+  Non-Expert Dense Weights (prefill 64x64)  :   1.765 GiB
+  LM Head (65,536 rows/chip)                :   0.199 GiB
+  Draft LM Head (BFP4 along-K, 65K/chip)    :   0.105 GiB
+  Metadata (norms/biases/conv/decay/idx)    :    9.95 MiB
+  GDP Live States (32L x 40 slots FP32+conv):  285.00 MiB
+  GDP Snapshot Reserve (64 slots)           :  474.93 MiB
+  DSA Paged BFP8 KV+Idx Pool (9L, 6144 pgs) :   8.969 GiB  (1572864 max KV tokens = 1536.0K)
+  Stage 3 MTP Drafter (LOADED )             :   0.470 GiB
+  Stage 6 Vision Encoder (reserve)          :   0.400 GiB
+  Runtime Scratch / Overlays / Logits/Snaps :  517.16 MiB
+  -------------------------------------------------------------------------
+  TOTAL ALLOCATED + RESERVED / CHIP         :  25.922 GiB / 31.00 GiB  (free: 5.078 GiB)
+  LIVE WEIGHT PRECISION                     : exp=(w1:BFP4,w2:BFP4) gdp=(qkv:BFP8,wo:BFP8) dsa=(qkv:BFP8,wo:BFP8,idx:BFP8) ffn=(dense:BFP8,sh:BFP8) lat=(d:BFP8,u:BFP8) lmh=BFP8 dlmh=BFP4 mtp_exp=BFP4
+
+[nc_runtime] Resident ERISC1 + nc_tramp + overlay_decode booted across 4x120=480 cores (tramp 80.2 us)
+
+[nc-spec-bench] B=1, gen_tokens=256, T=0.00, top_p=1.000, min_p=0.0050, top_k=0, draft_lmh=BFP4
+B    R    tau     pos0/pos1/pos2 (%)  t_draft_h  t_draft_d  t_ver_h    t_comm_h   tok/s/u    tail_fb     
+1    1    1.000     0.0/  0.0/  0.0      0.000ms    0.000ms    4.989ms    0.000ms     195.5  0/1020
+1    2    1.763    76.3/  0.0/  0.0      0.469ms    0.461ms    6.061ms    0.045ms     262.9  0/1737
+     MTP draft breakdown (ms/round): step0=0.469 step1=0.000 step2=0.000 | dev stages: mixer=0.079 ffn=0.083 lmh=0.256 norm=0.041
+1    3    2.291    77.4/ 51.8/  0.0      0.925ms    0.909ms    6.682ms    0.075ms     292.1  0/2230
+     MTP draft breakdown (ms/round): step0=0.470 step1=0.454 step2=0.000 | dev stages: mixer=0.153 ffn=0.166 lmh=0.513 norm=0.075
+1    4    2.437    70.3/ 47.5/ 25.9      1.378ms    1.355ms    6.421ms    0.108ms     301.6  0/2947
+     MTP draft breakdown (ms/round): step0=0.470 step1=0.454 step2=0.454 | dev stages: mixer=0.227 ffn=0.248 lmh=0.769 norm=0.109
+=== [6/10] REAL-PROMPT MTP-3 SPEC DECODE: B=8, R=1,2,3,4 (temp=0.0, BFP4 draft LMH) ===
+warning: chip 0 PCIe-aligned physical Tensix column 11 is unavailable (harvested); using logical column 1 (physical 1), which may reduce PCIe performance
+[nc-spec-bench] Loaded 4 real prompts from /tmp/nc_real_prompts.jsonl
+[nc_runtime] 4-chip parallel BAR4 WC load complete in 11.22 s (5.43 GiB/s aggregate)
+
+=== NemoChonk-Nano-95B Audited Per-Chip GDDR6 Ledger (Safe Cap: 31.00 GiB / 32.00 GiB) ===
+  Host-RAM mmap tok_embeddings (BF16)       :   1.500 GiB (0.000 GiB GDDR6)
+  Routed Experts (single-copy 16-row strips):  11.812 GiB
+  Non-Expert Dense Weights (decode strips)  :   0.861 GiB
+  Non-Expert Dense Weights (prefill 64x64)  :   1.765 GiB
+  LM Head (65,536 rows/chip)                :   0.199 GiB
+  Draft LM Head (BFP4 along-K, 65K/chip)    :   0.105 GiB
+  Metadata (norms/biases/conv/decay/idx)    :    9.95 MiB
+  GDP Live States (32L x 40 slots FP32+conv):  285.00 MiB
+  GDP Snapshot Reserve (64 slots)           :  474.93 MiB
+  DSA Paged BFP8 KV+Idx Pool (9L, 6144 pgs) :   8.969 GiB  (1572864 max KV tokens = 1536.0K)
+  Stage 3 MTP Drafter (LOADED )             :   0.470 GiB
+  Stage 6 Vision Encoder (reserve)          :   0.400 GiB
+  Runtime Scratch / Overlays / Logits/Snaps :  517.16 MiB
+  -------------------------------------------------------------------------
+  TOTAL ALLOCATED + RESERVED / CHIP         :  25.922 GiB / 31.00 GiB  (free: 5.078 GiB)
+  LIVE WEIGHT PRECISION                     : exp=(w1:BFP4,w2:BFP4) gdp=(qkv:BFP8,wo:BFP8) dsa=(qkv:BFP8,wo:BFP8,idx:BFP8) ffn=(dense:BFP8,sh:BFP8) lat=(d:BFP8,u:BFP8) lmh=BFP8 dlmh=BFP4 mtp_exp=BFP4
+
+[nc_runtime] Resident ERISC1 + nc_tramp + overlay_decode booted across 4x120=480 cores (tramp 80.5 us)
+
+[nc-spec-bench] B=8, gen_tokens=256, T=0.00, top_p=1.000, min_p=0.0050, top_k=0, draft_lmh=BFP4
+B    R    tau     pos0/pos1/pos2 (%)  t_draft_h  t_draft_d  t_ver_h    t_comm_h   tok/s/u    tail_fb     
+8    1    1.000     0.0/  0.0/  0.0      0.000ms    0.000ms    6.443ms    0.000ms     151.4  0/1224
+8    2    1.778    77.8/  0.0/  0.0      0.575ms    0.563ms    8.326ms    0.246ms     190.0  0/3456
+     MTP draft breakdown (ms/round): step0=0.575 step1=0.000 step2=0.000 | dev stages: mixer=0.107 ffn=0.109 lmh=0.274 norm=0.073
+8    3    2.125    70.8/ 41.7/  0.0      1.137ms    1.119ms   10.144ms    0.475ms     174.3  0/4800
+     MTP draft breakdown (ms/round): step0=0.584 step1=0.553 step2=0.000 | dev stages: mixer=0.205 ffn=0.220 lmh=0.552 norm=0.141
+8    4    2.020    51.0/ 34.7/ 16.3      1.677ms    1.642ms   12.011ms    0.672ms     135.7  0/2744
+     MTP draft breakdown (ms/round): step0=0.579 step1=0.551 step2=0.547 | dev stages: mixer=0.289 ffn=0.327 lmh=0.822 norm=0.202
+=== [7/10] PREFILL TTFT: 1024 ===
+warning: chip 0 PCIe-aligned physical Tensix column 11 is unavailable (harvested); using logical column 1 (physical 1), which may reduce PCIe performance
+[nc_runtime] 4-chip parallel BAR4 WC load complete in 10.84 s (5.41 GiB/s aggregate)
+
+=== NemoChonk-Nano-95B Audited Per-Chip GDDR6 Ledger (Safe Cap: 31.00 GiB / 32.00 GiB) ===
+  Host-RAM mmap tok_embeddings (BF16)       :   1.500 GiB (0.000 GiB GDDR6)
+  Routed Experts (single-copy 16-row strips):  11.812 GiB
+  Non-Expert Dense Weights (decode strips)  :   0.861 GiB
+  Non-Expert Dense Weights (prefill 64x64)  :   1.765 GiB
+  LM Head (65,536 rows/chip)                :   0.199 GiB
+  Metadata (norms/biases/conv/decay/idx)    :    9.82 MiB
+  GDP Live States (32L x 40 slots FP32+conv):  285.00 MiB
+  GDP Snapshot Reserve (64 slots)           :  474.93 MiB
+  DSA Paged BFP8 KV+Idx Pool (9L, 6144 pgs) :   8.969 GiB  (1572864 max KV tokens = 1536.0K)
+  Stage 3 MTP Drafter (reserve)             :   0.830 GiB
+  Stage 6 Vision Encoder (reserve)          :   0.400 GiB
+  Runtime Scratch / Overlays / Logits/Snaps :  517.16 MiB
+  -------------------------------------------------------------------------
+  TOTAL ALLOCATED + RESERVED / CHIP         :  26.176 GiB / 31.00 GiB  (free: 4.824 GiB)
+  LIVE WEIGHT PRECISION                     : exp=(w1:BFP4,w2:BFP4) gdp=(qkv:BFP8,wo:BFP8) dsa=(qkv:BFP8,wo:BFP8,idx:BFP8) ffn=(dense:BFP8,sh:BFP8) lat=(d:BFP8,u:BFP8) lmh=BFP8 dlmh=off mtp_exp=off
+
+[nc_runtime] Resident ERISC1 + nc_tramp + overlay_decode booted across 4x120=480 cores (tramp 113.0 us)
+
+=== Live nc_tramp Overlay Switching (4x120=480 cores, ZERO host BRISC/ERISC resets) ===
+  Pure nc_tramp (park+reload+boot): D->P median 160.1 us (min 114.5 us) | P->D median 89.0 us (min 88.9 us)
+  Total (+ SMC DVFS 1100<->1350 MHz): D->P median 2884.5 us (min 2076.1 us) | P->D median 12727.8 us (min 12133.0 us)
+  [HL7 Clock Check] live_aiclk_mhz(0..3) = [1100, 1100, 1100, 1100] MHz (cap=1100 MHz) -> PASS
+
+=== Real-Prompt 4-Chip Silicon Prefill Benchmark pos=0 (C=1024, chunk=4096 @ 1100 MHz, 4x120=480 cores, src=/tmp/nc_prompt_132k.jsonl) ===
+  host_ms=105.50  dev_ms=105.48  tok/s=9706.1  | mixer=43.07  ffn=44.10  lmh=0.63  norm=17.53  eth=9.60 ms
+  [LOGITS FP] top1=1032 (7.7409)  l2=1716.4764  fnv64=cb4bb7ac4ccaac4c
+
+[nc-verify-prefill] OVERALL: PASS
+=== [8/10] PREFILL TTFT: 4096 ===
+warning: chip 0 PCIe-aligned physical Tensix column 11 is unavailable (harvested); using logical column 1 (physical 1), which may reduce PCIe performance
+[nc_runtime] 4-chip parallel BAR4 WC load complete in 10.72 s (5.47 GiB/s aggregate)
+
+=== NemoChonk-Nano-95B Audited Per-Chip GDDR6 Ledger (Safe Cap: 31.00 GiB / 32.00 GiB) ===
+  Host-RAM mmap tok_embeddings (BF16)       :   1.500 GiB (0.000 GiB GDDR6)
+  Routed Experts (single-copy 16-row strips):  11.812 GiB
+  Non-Expert Dense Weights (decode strips)  :   0.861 GiB
+  Non-Expert Dense Weights (prefill 64x64)  :   1.765 GiB
+  LM Head (65,536 rows/chip)                :   0.199 GiB
+  Metadata (norms/biases/conv/decay/idx)    :    9.82 MiB
+  GDP Live States (32L x 40 slots FP32+conv):  285.00 MiB
+  GDP Snapshot Reserve (64 slots)           :  474.93 MiB
+  DSA Paged BFP8 KV+Idx Pool (9L, 6144 pgs) :   8.969 GiB  (1572864 max KV tokens = 1536.0K)
+  Stage 3 MTP Drafter (reserve)             :   0.830 GiB
+  Stage 6 Vision Encoder (reserve)          :   0.400 GiB
+  Runtime Scratch / Overlays / Logits/Snaps :  517.16 MiB
+  -------------------------------------------------------------------------
+  TOTAL ALLOCATED + RESERVED / CHIP         :  26.176 GiB / 31.00 GiB  (free: 4.824 GiB)
+  LIVE WEIGHT PRECISION                     : exp=(w1:BFP4,w2:BFP4) gdp=(qkv:BFP8,wo:BFP8) dsa=(qkv:BFP8,wo:BFP8,idx:BFP8) ffn=(dense:BFP8,sh:BFP8) lat=(d:BFP8,u:BFP8) lmh=BFP8 dlmh=off mtp_exp=off
+
+[nc_runtime] Resident ERISC1 + nc_tramp + overlay_decode booted across 4x120=480 cores (tramp 79.6 us)
+
+=== Live nc_tramp Overlay Switching (4x120=480 cores, ZERO host BRISC/ERISC resets) ===
+  Pure nc_tramp (park+reload+boot): D->P median 159.8 us (min 116.1 us) | P->D median 89.0 us (min 88.9 us)
+  Total (+ SMC DVFS 1100<->1350 MHz): D->P median 2427.7 us (min 2319.1 us) | P->D median 12326.8 us (min 12215.8 us)
+  [HL7 Clock Check] live_aiclk_mhz(0..3) = [1100, 1100, 1100, 1100] MHz (cap=1100 MHz) -> PASS
+
+=== Real-Prompt 4-Chip Silicon Prefill Benchmark pos=0 (C=4096, chunk=4096 @ 1100 MHz, 4x120=480 cores, src=/tmp/nc_prompt_132k.jsonl) ===
+  host_ms=291.70  dev_ms=291.68  tok/s=14041.7  | mixer=147.60  ffn=92.00  lmh=0.63  norm=51.17  eth=34.06 ms
+  [LOGITS FP] top1=1032 (7.5842)  l2=1576.0861  fnv64=d227d7a295934e73
+
+[nc-verify-prefill] OVERALL: PASS
+=== [9/10] PREFILL TTFT: 16384 (16K) ===
+warning: chip 0 PCIe-aligned physical Tensix column 11 is unavailable (harvested); using logical column 1 (physical 1), which may reduce PCIe performance
+[nc_runtime] 4-chip parallel BAR4 WC load complete in 10.82 s (5.42 GiB/s aggregate)
+
+=== NemoChonk-Nano-95B Audited Per-Chip GDDR6 Ledger (Safe Cap: 31.00 GiB / 32.00 GiB) ===
+  Host-RAM mmap tok_embeddings (BF16)       :   1.500 GiB (0.000 GiB GDDR6)
+  Routed Experts (single-copy 16-row strips):  11.812 GiB
+  Non-Expert Dense Weights (decode strips)  :   0.861 GiB
+  Non-Expert Dense Weights (prefill 64x64)  :   1.765 GiB
+  LM Head (65,536 rows/chip)                :   0.199 GiB
+  Metadata (norms/biases/conv/decay/idx)    :    9.82 MiB
+  GDP Live States (32L x 40 slots FP32+conv):  285.00 MiB
+  GDP Snapshot Reserve (64 slots)           :  474.93 MiB
+  DSA Paged BFP8 KV+Idx Pool (9L, 6144 pgs) :   8.969 GiB  (1572864 max KV tokens = 1536.0K)
+  Stage 3 MTP Drafter (reserve)             :   0.830 GiB
+  Stage 6 Vision Encoder (reserve)          :   0.400 GiB
+  Runtime Scratch / Overlays / Logits/Snaps :  517.16 MiB
+  -------------------------------------------------------------------------
+  TOTAL ALLOCATED + RESERVED / CHIP         :  26.176 GiB / 31.00 GiB  (free: 4.824 GiB)
+  LIVE WEIGHT PRECISION                     : exp=(w1:BFP4,w2:BFP4) gdp=(qkv:BFP8,wo:BFP8) dsa=(qkv:BFP8,wo:BFP8,idx:BFP8) ffn=(dense:BFP8,sh:BFP8) lat=(d:BFP8,u:BFP8) lmh=BFP8 dlmh=off mtp_exp=off
+
+[nc_runtime] Resident ERISC1 + nc_tramp + overlay_decode booted across 4x120=480 cores (tramp 89.3 us)
+
+=== Live nc_tramp Overlay Switching (4x120=480 cores, ZERO host BRISC/ERISC resets) ===
+  Pure nc_tramp (park+reload+boot): D->P median 114.9 us (min 113.2 us) | P->D median 89.0 us (min 88.9 us)
+  Total (+ SMC DVFS 1100<->1350 MHz): D->P median 3194.0 us (min 2570.2 us) | P->D median 12802.9 us (min 12693.6 us)
+  [HL7 Clock Check] live_aiclk_mhz(0..3) = [1100, 1100, 1100, 1100] MHz (cap=1100 MHz) -> PASS
+
+=== Real-Prompt 0->16384 Prefill TTFT [rep 1/1] (chunk=4096, 4x120=480 cores, detail=0, src=/tmp/nc_prompt_132k.jsonl) ===
+  chunk pos=     0..  4096 (C=4096 @ 1100 MHz): host_ms=291.09  dev_ms=291.07  tok/s=14071.4  | mixer=147.55  ffn=92.04  norm=51.21  eth=33.94 ms
+  chunk pos= 12288.. 16384 (C=4096 @ 1100 MHz): host_ms=351.10  dev_ms=351.07  tok/s=11666.3  | mixer=207.53  ffn=91.50  norm=51.13  eth=37.50 ms
+  [SEQ SUMMARY] total_len=16384  chunks=4  e2e_wall_ms=1347.1 (1.347 s)  sum_host_ms=1313.5  sum_dev_ms=1313.4 (1.313 s)  avg_tok/s=12162.9  clk=1100 MHz
+  [LOGITS FP] top1=3852 (10.3921)  l2=1157.5399  fnv64=54bef0a2b3bdf0df
+  [LAST CHUNK pos=12288 C=4096 @ 1100 MHz] host_ms=351.10  dev_ms=351.07  tok/s=11666.3
+
+[nc-verify-prefill] OVERALL: PASS
+=== [10/10] PREFILL TTFT: 131072 (128K) ===
+warning: chip 0 PCIe-aligned physical Tensix column 11 is unavailable (harvested); using logical column 1 (physical 1), which may reduce PCIe performance
+[nc_runtime] 4-chip parallel BAR4 WC load complete in 10.91 s (5.37 GiB/s aggregate)
+
+=== NemoChonk-Nano-95B Audited Per-Chip GDDR6 Ledger (Safe Cap: 31.00 GiB / 32.00 GiB) ===
+  Host-RAM mmap tok_embeddings (BF16)       :   1.500 GiB (0.000 GiB GDDR6)
+  Routed Experts (single-copy 16-row strips):  11.812 GiB
+  Non-Expert Dense Weights (decode strips)  :   0.861 GiB
+  Non-Expert Dense Weights (prefill 64x64)  :   1.765 GiB
+  LM Head (65,536 rows/chip)                :   0.199 GiB
+  Metadata (norms/biases/conv/decay/idx)    :    9.82 MiB
+  GDP Live States (32L x 40 slots FP32+conv):  285.00 MiB
+  GDP Snapshot Reserve (64 slots)           :  474.93 MiB
+  DSA Paged BFP8 KV+Idx Pool (9L, 6144 pgs) :   8.969 GiB  (1572864 max KV tokens = 1536.0K)
+  Stage 3 MTP Drafter (reserve)             :   0.830 GiB
+  Stage 6 Vision Encoder (reserve)          :   0.400 GiB
+  Runtime Scratch / Overlays / Logits/Snaps :  517.16 MiB
+  -------------------------------------------------------------------------
+  TOTAL ALLOCATED + RESERVED / CHIP         :  26.176 GiB / 31.00 GiB  (free: 4.824 GiB)
+  LIVE WEIGHT PRECISION                     : exp=(w1:BFP4,w2:BFP4) gdp=(qkv:BFP8,wo:BFP8) dsa=(qkv:BFP8,wo:BFP8,idx:BFP8) ffn=(dense:BFP8,sh:BFP8) lat=(d:BFP8,u:BFP8) lmh=BFP8 dlmh=off mtp_exp=off
+
+[nc_runtime] Resident ERISC1 + nc_tramp + overlay_decode booted across 4x120=480 cores (tramp 88.5 us)
+
+=== Live nc_tramp Overlay Switching (4x120=480 cores, ZERO host BRISC/ERISC resets) ===
+  Pure nc_tramp (park+reload+boot): D->P median 159.8 us (min 159.7 us) | P->D median 120.3 us (min 89.0 us)
+  Total (+ SMC DVFS 1100<->1350 MHz): D->P median 2246.1 us (min 2105.7 us) | P->D median 12801.8 us (min 12711.8 us)
+  [HL7 Clock Check] live_aiclk_mhz(0..3) = [1100, 1100, 1100, 1100] MHz (cap=1100 MHz) -> PASS
+
+=== Real-Prompt 0->131072 Prefill TTFT [rep 1/1] (chunk=4096, 4x120=480 cores, detail=0, src=/tmp/nc_prompt_132k.jsonl) ===
+  chunk pos=     0..  4096 (C=4096 @ 1100 MHz): host_ms=291.06  dev_ms=291.04  tok/s=14072.9  | mixer=147.58  ffn=91.99  norm=51.19  eth=34.06 ms
+  chunk pos= 16384.. 20480 (C=4096 @ 1100 MHz): host_ms=361.21  dev_ms=361.18  tok/s=11339.6  | mixer=217.88  ffn=91.81  norm=51.22  eth=36.75 ms
+  chunk pos= 32768.. 36864 (C=4096 @ 1100 MHz): host_ms=383.12  dev_ms=383.10  tok/s=10691.0  | mixer=239.18  ffn=92.32  norm=51.33  eth=36.92 ms
+  chunk pos= 49152.. 53248 (C=4096 @ 1100 MHz): host_ms=404.77  dev_ms=404.75  tok/s=10119.4  | mixer=260.05  ffn=93.09  norm=51.32  eth=37.25 ms
+  chunk pos= 65536.. 69632 (C=4096 @ 1100 MHz): host_ms=420.15  dev_ms=420.13  tok/s=9748.8  | mixer=275.11  ffn=93.20  norm=51.54  eth=38.32 ms
+  chunk pos= 81920.. 86016 (C=4096 @ 1100 MHz): host_ms=429.43  dev_ms=429.41  tok/s=9538.3  | mixer=284.75  ffn=93.00  norm=51.37  eth=38.17 ms
+  chunk pos= 98304..102400 (C=4096 @ 1100 MHz): host_ms=439.16  dev_ms=439.14  tok/s=9326.9  | mixer=294.57  ffn=92.96  norm=51.33  eth=37.05 ms
+  chunk pos=114688..118784 (C=4096 @ 1100 MHz): host_ms=453.96  dev_ms=453.94  tok/s=9022.8  | mixer=309.40  ffn=93.05  norm=51.22  eth=38.56 ms
+  chunk pos=126976..131072 (C=4096 @ 1100 MHz): host_ms=461.43  dev_ms=461.40  tok/s=8876.8  | mixer=315.86  ffn=93.18  norm=51.44  eth=39.71 ms
+  [SEQ SUMMARY] total_len=131072  chunks=32  e2e_wall_ms=13282.1 (13.282 s)  sum_host_ms=13034.9  sum_dev_ms=13034.2 (13.034 s)  avg_tok/s=9868.3  clk=1100 MHz
+  [LOGITS FP] top1=9183 (31.2675)  l2=2426.9995  fnv64=e2b720852e0eef37
+  [LAST CHUNK pos=126976 C=4096 @ 1100 MHz] host_ms=461.43  dev_ms=461.40  tok/s=8876.8
+
+[nc-verify-prefill] OVERALL: PASS
+pswpout_end=211378753 pswpout_delta=0
+=== MATRIX COMPLETE: pswpout_delta=0 PASS ===
+end 0 04:42:43

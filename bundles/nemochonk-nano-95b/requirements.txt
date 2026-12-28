@@ -1,0 +1,4 @@
+# Bare-metal C++20 inference engine (runtime/tt-lab) with 32 embedded Blackhole RISC-V
+# firmware ELFs and bundled glibc/libstdc++ runtime loader (runtime/*).
+# Zero Python, PyTorch, TT-Metal, SFPI, or framework runtime dependencies are required.
+# Full C++20/firmware source is inspectable in extra_code/nemochonk_nano_95b_regen/.

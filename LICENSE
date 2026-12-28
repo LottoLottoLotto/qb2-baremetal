@@ -1,3 +1,20 @@
+# Licensing Summary
+
+This repository contains two separately licensed components:
+
+1. **Bare-Metal Inference Engine, Firmware & Source (`runtime/tt-lab`, `extra_code/`, `run.sh`, `install.sh`):**
+   Licensed under the **Apache License, Version 2.0** (full text below), with statically linked
+   permissive third-party C/C++ libraries listed in `THIRD_PARTY_LICENSES.md` and `NOTICE`.
+
+2. **Upstream Model Weights (`mistralai/NemoChonk-Nano-95B-A7B-Preview`):**
+   This bundle does **not** redistribute model weights or derivative weight archives. Upstream
+   weights are downloaded directly by the user from Hugging Face (`mistralai/NemoChonk-Nano-95B-A7B-Preview`)
+   and converted locally on first launch. Use of the model weights and outputs is governed by the
+   **Mistral 5 Ecosystem Open-Weight License** (`LICENSE.md` inside the upstream model repository;
+   Attribution notice: `2026 - Mistral`; commercial license required for Model-as-a-Service or
+   aggregate revenue > $1B USD unless exempt under Section 3).
+
+================================================================================
 
                                  Apache License
                            Version 2.0, January 2004
@@ -175,28 +192,3 @@
       of your accepting any such warranty or additional liability.
 
    END OF TERMS AND CONDITIONS
-
-   APPENDIX: How to apply the Apache License to your work.
-
-      To apply the Apache License to your work, attach the following
-      boilerplate notice, with the fields enclosed by brackets "[]"
-      replaced with your own identifying information. (Don't include
-      the brackets!)  The text should be enclosed in the appropriate
-      comment syntax for the file format. We also recommend that a
-      file or class name and description of purpose be included on the
-      same "printed page" as the copyright notice for easier
-      identification within third-party archives.
-
-   Copyright [yyyy] [name of copyright owner]
-
-   Licensed under the Apache License, Version 2.0 (the "License");
-   you may not use this file except in compliance with the License.
-   You may obtain a copy of the License at
-
-       http://www.apache.org/licenses/LICENSE-2.0
-
-   Unless required by applicable law or agreed to in writing, software
-   distributed under the License is distributed on an "AS IS" BASIS,
-   WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-   See the License for the specific language governing permissions and
-   limitations under the License.
