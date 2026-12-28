@@ -12,6 +12,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <deque>
+#include <future>
 #include <memory>
 #include <mutex>
 #include <thread>
@@ -38,6 +39,12 @@ class NcServeEngine {
         health_.model = cfg.model_id;
         health_.max_slots.store(max_batch_, std::memory_order_relaxed);
         health_.kv_total_pages.store(pcache_.num_pages(), std::memory_order_relaxed);
+        health_.max_slot_pages.store(pcache_.max_slot_pages(), std::memory_order_relaxed);
+        if (cfg.ddr5_cache_gib > 0.0) {
+            const uint64_t budget = uint64_t(cfg.ddr5_cache_gib * 1024.0 * 1024.0 * 1024.0);
+            pcache_.set_ddr5_budget_bytes(budget);
+        }
+        health_.ddr5_budget_bytes.store(pcache_.ddr5_budget_bytes(), std::memory_order_relaxed);
         if (const char *fe = std::getenv("TT_NC_TEST_FAULT_AFTER_REQUESTS"); fe && *fe) {
             const long v = std::strtol(fe, nullptr, 10);
             if (v > 0) {
@@ -81,7 +88,45 @@ class NcServeEngine {
 
     void notify() { cv_.notify_one(); }
 
+    TenantEvictStats evict_tenant_sync(std::string tenant) {
+        if (health_.faulted.load(std::memory_order_acquire) || stop_flag_.load(std::memory_order_acquire)) {
+            return TenantEvictStats{};
+        }
+        auto req = std::make_shared<EvictReq>();
+        req->tenant = std::move(tenant);
+        auto fut = req->prom.get_future();
+        {
+            std::lock_guard<std::mutex> lk(q_mu_);
+            evict_reqs_.push_back(req);
+        }
+        cv_.notify_one();
+        if (fut.wait_for(std::chrono::seconds(10)) == std::future_status::ready) {
+            return fut.get();
+        }
+        return TenantEvictStats{};
+    }
+
   private:
+    struct EvictReq {
+        std::string tenant;
+        std::promise<TenantEvictStats> prom;
+    };
+
+    void process_evict_reqs() {
+        std::deque<std::shared_ptr<EvictReq>> batch;
+        {
+            std::lock_guard<std::mutex> lk(q_mu_);
+            batch.swap(evict_reqs_);
+        }
+        if (batch.empty()) {
+            return;
+        }
+        for (auto &er : batch) {
+            const TenantEvictStats st = pcache_.evict_tenant(er->tenant);
+            er->prom.set_value(st);
+        }
+        update_health();
+    }
     void send_error(const ServeRequest &req, int status, const std::string &msg,
                     const char *err_type = "invalid_request_error") {
         if (req.disconnected()) {
@@ -112,6 +157,9 @@ class NcServeEngine {
         health_.kv_cached_pages.store(pcache_.cached_only_pages_count(), std::memory_order_relaxed);
         health_.active_slots.store(active_s, std::memory_order_relaxed);
         health_.prefix_snaps.store(pcache_.valid_snapshot_count(), std::memory_order_relaxed);
+        health_.ddr5_cached_snaps.store(pcache_.ddr5_cached_snaps(), std::memory_order_relaxed);
+        health_.ddr5_used_bytes.store(pcache_.ddr5_used_bytes(), std::memory_order_relaxed);
+        health_.ddr5_hits.store(pcache_.ddr5_hits(), std::memory_order_relaxed);
         health_.idle_stage.store(rt_.session().idle_stage(), std::memory_order_relaxed);
     }
 
@@ -268,7 +316,7 @@ class NcServeEngine {
                 }
                 const auto &front = *pending_.front();
                 const uint32_t plen = uint32_t(front.prompt_tokens.size());
-                const uint32_t max_prompt_toks = NcPrefixCache::max_admissible_prompt_tokens(pcache_.num_pages());
+                const uint32_t max_prompt_toks = pcache_.max_admissible_prompt_tokens();
                 if (plen == 0u || plen > max_prompt_toks) {
                     cand = std::move(pending_.front());
                     pending_.pop_front();
@@ -276,7 +324,7 @@ class NcServeEngine {
                 } else {
                     const NcPrefixCache::MatchResult m =
                         cfg_.enable_prefix_cache
-                            ? pcache_.find_longest_match(front.prompt_tokens, front.image_spans)
+                            ? pcache_.find_longest_match(front.prompt_tokens, front.image_spans, front.req.tenant)
                             : NcPrefixCache::MatchResult{};
                     const uint32_t need = NcPrefixCache::estimate_new_pages(plen + 1u, m.matched_tokens) + 2u;
                     uint32_t reserved_uninit = 0u;
@@ -298,7 +346,7 @@ class NcServeEngine {
                 break;
             }
             const uint32_t plen = uint32_t(cand->prompt_tokens.size());
-            const uint32_t max_prompt_toks = NcPrefixCache::max_admissible_prompt_tokens(pcache_.num_pages());
+            const uint32_t max_prompt_toks = pcache_.max_admissible_prompt_tokens();
             if (plen == 0u || plen > max_prompt_toks) {
                 send_error(cand->req, 400,
                            "Prompt length (" + std::to_string(plen) + " tokens) exceeds KV cache capacity (" +
@@ -408,8 +456,9 @@ class NcServeEngine {
         const uint32_t u = st.slot_id;
         const uint32_t plen = uint32_t(pr.prompt_tokens.size());
         const NcPrefixCache::MatchResult m =
-            cfg_.enable_prefix_cache ? pcache_.find_longest_match(pr.prompt_tokens, pr.image_spans)
-                                     : NcPrefixCache::MatchResult{};
+            cfg_.enable_prefix_cache
+                ? pcache_.find_or_restore_longest_match(pr.prompt_tokens, pr.image_spans, pr.req.tenant)
+                : NcPrefixCache::MatchResult{};
         st.matched_snap_idx = m.snap_idx;
         st.cached_tokens = m.matched_tokens;
         if (m.snap_idx >= 0) {
@@ -465,6 +514,7 @@ class NcServeEngine {
     std::mutex q_mu_;
     std::condition_variable cv_;
     std::deque<std::unique_ptr<PreparedRequest>> pending_;
+    std::deque<std::shared_ptr<EvictReq>> evict_reqs_;
     std::atomic<bool> stop_flag_{false};
     std::thread worker_;
     std::chrono::steady_clock::time_point last_active_ts_ = std::chrono::steady_clock::now();

@@ -1,0 +1,45 @@
+spec: ttx.bundle/v1
+name: deepseek-v4.1-flash
+description: Bare-metal DeepSeek-V4.1 (MLA + 256-expert MoE + MTP + Host-RAM KV) on QuietBox 2 (experimental)
+homepage: https://github.com/LottoLottoLotto/qb2-baremetal
+kind: baremetal
+arch: blackhole
+devices: 4
+topology: P300x2
+min_kmd: "2.11.0"
+min_ram_gib: 192
+min_disk_gib: 300
+max_model_len: 32768
+max_num_seqs: 1
+vision: false
+weights:
+  repo_id: deepseek-ai/DeepSeek-V4.1
+runtime:
+  binary: runtime/ds-serve
+  source:
+    repo: https://github.com/LottoLottoLotto/qb2-baremetal.git
+    ref: main
+    build:
+      - python3
+      - make.py
+      - _out/libds_regen.so
+    artifact: _out/libds_regen.so
+default_profile: mxfp4-hybrid
+profiles:
+  mxfp4-hybrid:
+    description: Stage-35 MXFP4 MoE + lossless BFP8 attention/shared-expert + PCIe adaptive LRU experts
+  lossless-bfp8:
+    description: Lossless BFP8 baseline profile (slower expert streaming, zero expert quant loss)
+serve:
+  command:
+    - "{bundle_dir}/run.sh"
+    - --host
+    - "{host}"
+    - --port
+    - "{port}"
+    - --model-name
+    - "{name}"
+    - --packed-dir
+    - "{cache_dir}"
+  health_path: /health
+  ctx_flag: --max-ctx

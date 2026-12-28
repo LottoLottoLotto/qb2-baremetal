@@ -1,0 +1,58 @@
+spec: ttx.bundle/v1
+name: ling-3.3-flash
+description: Bare-metal inclusionAI/Ling-3.3-flash (72L KDA + CSA + 256-expert MoE + DSpark speculative drafter) on QuietBox 2 (experimental)
+homepage: https://github.com/LottoLottoLotto/qb2-baremetal
+kind: baremetal
+arch: blackhole
+devices: 4
+topology: P300x2
+min_kmd: "2.11.0"
+min_ram_gib: 192
+min_disk_gib: 240
+max_model_len: 65536
+max_num_seqs: 1
+vision: false
+weights:
+  repo_id: inclusionAI/Ling-3.3-flash
+runtime:
+  binary: runtime/ling-serve
+  source:
+    repo: https://github.com/LottoLottoLotto/qb2-baremetal.git
+    ref: main
+    build:
+      - python3
+      - make.py
+      - _out/ling-serve
+      - _out/ling-pack-stream
+      - _out/libling_regen.so
+    artifact: _out/ling-serve
+prepare:
+  marker: completed_shards.txt
+  command:
+    - "{bundle_dir}/run.sh"
+    - --prepare-only
+    - --packed-dir
+    - "{cache_dir}"
+default_profile: dspark
+profiles:
+  dspark:
+    description: Lossless BFP8 attention/dense + MXFP4 MoE + DSpark speculative drafter
+    args:
+      - --spec
+  greedy:
+    description: Disable DSpark speculative drafting (single-token target decode)
+    args:
+      - --no-dspark
+serve:
+  command:
+    - "{bundle_dir}/run.sh"
+    - --host
+    - "{host}"
+    - --port
+    - "{port}"
+    - --model-name
+    - "{name}"
+    - --packed-dir
+    - "{cache_dir}"
+  health_path: /health
+  ctx_flag: --max-ctx

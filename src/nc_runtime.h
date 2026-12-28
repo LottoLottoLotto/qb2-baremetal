@@ -266,8 +266,27 @@ class NcRuntime {
     void zero_slot_fast(uint32_t slot, uint32_t gdp_phys_slot, uint32_t mtp_h_row = UINT32_MAX);
     void page_clone(uint32_t src_pid, uint32_t dst_pid);
     uint32_t num_kv_pages() const {
+        return ledger_.max_kv_pages;
+    }
+    uint32_t max_pages_per_user() const {
         return base_cfg_.max_pages_per_user;
     }
+    static constexpr size_t kHostKvPageBytes = 9ull * 8ull * 2u * NC_DSA_BLK_BYTES;
+    static constexpr size_t kHostGdpSnapChipBytes = 8ull * 32ull * (24576ull + 4608ull);
+    static constexpr size_t kHostDsaSnapBytes = 9ull * 20480ull + kDim * 2ull;
+    size_t host_kv_page_bytes() const {
+        return kHostKvPageBytes;
+    }
+    size_t host_gdp_snap_bytes() const {
+        return sess_.num_chips() * kHostGdpSnapChipBytes;
+    }
+    size_t host_dsa_snap_bytes() const {
+        return kHostDsaSnapBytes;
+    }
+    void read_kv_page_host(uint32_t pid, uint8_t *dst) const;
+    void write_kv_page_host(uint32_t pid, const uint8_t *src);
+    void read_snap_state_host(uint32_t snap_slot, uint8_t *gdp_all_chips_dst, uint8_t *dsa_ch0_dst) const;
+    void write_snap_state_host(uint32_t snap_slot, const uint8_t *gdp_all_chips_src, const uint8_t *dsa_ch0_src);
     uint32_t num_prefix_snap_slots() const {
         return (base_cfg_.num_snap_slots > 1u) ? (base_cfg_.num_snap_slots - 1u) : 0u;
     }

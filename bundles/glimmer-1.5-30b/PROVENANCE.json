@@ -1,0 +1,12 @@
+{
+  "schema_version": "6",
+  "status": "experimental",
+  "engine": "qb2-baremetal / ttmx baremetal experimental Glimmer-1.5-30B build",
+  "weights": {
+    "distribution": "upstream_local_pack",
+    "repo_id": "meta-llama/Muse-Glimmer-1.5-30B"
+  },
+  "hardware": "Tenstorrent Blackhole QuietBox 2 (2x p300c / 4 chips, KMD >= 2.11.0)",
+  "github_repo": "https://github.com/LottoLottoLotto/qb2-baremetal",
+  "hf_bundle": "https://huggingface.co/Lottolabs/Muse-Glimmer-1.5-30B-TT-QB2-Experimental"
+}

@@ -21,8 +21,10 @@ struct NcServeConfig {
     std::string draft_lmh_ttq_path;
     std::string vision_ttq_path;
     std::string tekken_path;
+    std::string api_key; // optional bearer/x-api-key auth (from --api-key, TTX_API_KEY, or NC_API_KEY)
     uint32_t max_batch = 8u;
-    uint32_t kv_pages = 0u; // 0=full runtime KV pool (6144 pages = 1,572,864 KV tokens); >=4 clamps pool
+    uint32_t kv_pages = 0u;       // 0=full runtime KV pool (~9,560 pages = ~2.45M KV tokens); >=4 clamps pool
+    double ddr5_cache_gib = 0.0;  // 0=disabled; >0 spills evicted GDDR6 CoW snapshots into bounded host DDR5 LRU
     uint32_t media_threads = 4u;
     uint32_t idle_stage1_sec = 5u;
     uint32_t idle_stage2_sec = 30u;

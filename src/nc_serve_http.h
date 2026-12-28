@@ -271,6 +271,9 @@ struct HttpRequest {
     std::string url;
     std::string body;
     std::string x_request_id;
+    std::string authorization;
+    std::string x_api_key;
+    std::string x_emx_tenant;
     bool keep_alive = true;
     bool expect_100 = false;
 };
@@ -284,6 +287,9 @@ struct HttpConn {
     std::string cur_hdr_field;
     std::string cur_hdr_val;
     std::string cur_x_req_id;
+    std::string cur_authorization;
+    std::string cur_x_api_key;
+    std::string cur_x_emx_tenant;
     bool saw_hdr_val = false;
     std::string cur_body;
     bool cur_expect_100 = false;
@@ -372,11 +378,17 @@ struct HttpConn {
             req.url = std::move(c->cur_url);
             req.body = std::move(c->cur_body);
             req.x_request_id = std::move(c->cur_x_req_id);
+            req.authorization = std::move(c->cur_authorization);
+            req.x_api_key = std::move(c->cur_x_api_key);
+            req.x_emx_tenant = std::move(c->cur_x_emx_tenant);
             req.keep_alive = (llhttp_should_keep_alive(p) != 0);
             req.expect_100 = c->cur_expect_100;
             c->cur_url.clear();
             c->cur_body.clear();
             c->cur_x_req_id.clear();
+            c->cur_authorization.clear();
+            c->cur_x_api_key.clear();
+            c->cur_x_emx_tenant.clear();
             c->cur_hdr_field.clear();
             c->cur_hdr_val.clear();
             c->saw_hdr_val = false;
@@ -416,6 +428,28 @@ struct HttpConn {
             for (unsigned char ch : cur_hdr_val) {
                 if (ch >= 0x20u && ch < 0x7Fu && cur_x_req_id.size() < 128u) {
                     cur_x_req_id.push_back(char(ch));
+                }
+            }
+        } else if (ieq(cur_hdr_field, "authorization")) {
+            cur_authorization.clear();
+            for (unsigned char ch : cur_hdr_val) {
+                if (ch >= 0x20u && ch < 0x7Fu && cur_authorization.size() < 512u) {
+                    cur_authorization.push_back(char(ch));
+                }
+            }
+        } else if (ieq(cur_hdr_field, "x-api-key")) {
+            cur_x_api_key.clear();
+            for (unsigned char ch : cur_hdr_val) {
+                if (ch >= 0x20u && ch < 0x7Fu && cur_x_api_key.size() < 512u) {
+                    cur_x_api_key.push_back(char(ch));
+                }
+            }
+        } else if (ieq(cur_hdr_field, "x-emx-tenant")) {
+            // Sanitize to single printable non-space ASCII word (matching ttmx/emx tenant token contract)
+            cur_x_emx_tenant.clear();
+            for (unsigned char ch : cur_hdr_val) {
+                if (ch > 0x20u && ch < 0x7Fu && cur_x_emx_tenant.size() < 128u) {
+                    cur_x_emx_tenant.push_back(char(ch));
                 }
             }
         }

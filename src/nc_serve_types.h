@@ -76,6 +76,7 @@ struct ServeRequest {
     EndpointKind endpoint = EndpointKind::ChatCompletions;
     std::string model;
     std::string req_id;
+    std::string tenant = "default";
     int64_t created_unix = 0;
     uint64_t conn_id = 0u;
     bool keep_alive = true;
@@ -283,10 +284,15 @@ struct ServeHealthSnapshot {
     std::atomic<uint32_t> kv_free_pages{0u};
     std::atomic<uint32_t> kv_cached_pages{0u};
     std::atomic<uint32_t> kv_total_pages{0u};
+    std::atomic<uint32_t> max_slot_pages{0u};
     std::atomic<uint32_t> active_slots{0u};
     std::atomic<uint32_t> max_slots{NC_MAX_BATCH};
     std::atomic<uint32_t> queued_requests{0u};
     std::atomic<uint32_t> prefix_snaps{0u};
+    std::atomic<uint32_t> ddr5_cached_snaps{0u};
+    std::atomic<uint64_t> ddr5_used_bytes{0u};
+    std::atomic<uint64_t> ddr5_budget_bytes{0u};
+    std::atomic<uint64_t> ddr5_hits{0u};
     std::atomic<int> idle_stage{0};
     std::atomic<uint64_t> total_requests{0u};
     std::atomic<uint64_t> total_gen_tokens{0u};

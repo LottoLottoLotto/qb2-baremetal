@@ -82,7 +82,64 @@ void send_http_json(int fd, int status, const char *reason, const std::string &b
     }
 }
 
-bool read_http_request(int fd, std::string &method, std::string &path, std::string &body) {
+bool const_time_eq_ling(std::string_view a, std::string_view b) {
+    if (a.size() != b.size()) return false;
+    unsigned int diff = 0u;
+    for (size_t i = 0u; i < a.size(); ++i) {
+        diff |= static_cast<unsigned int>(static_cast<unsigned char>(a[i]) ^ static_cast<unsigned char>(b[i]));
+    }
+    return diff == 0u;
+}
+
+std::string url_decode_ling(std::string_view s) {
+    std::string out;
+    out.reserve(s.size());
+    auto hex_v = [](char c) -> int {
+        if (c >= '0' && c <= '9') return c - '0';
+        if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
+        if (c >= 'A' && c <= 'F') return 10 + (c - 'A');
+        return -1;
+    };
+    for (size_t i = 0u; i < s.size(); ++i) {
+        if (s[i] == '%' && i + 2u < s.size()) {
+            const int hi = hex_v(s[i + 1u]), lo = hex_v(s[i + 2u]);
+            if (hi >= 0 && lo >= 0) {
+                out.push_back(char((hi << 4) | lo));
+                i += 2u;
+                continue;
+            }
+        }
+        out.push_back(s[i]);
+    }
+    return out;
+}
+
+struct LingHttpHeaders {
+    std::string authorization;
+    std::string x_api_key;
+    std::string x_emx_tenant = "default";
+};
+
+bool check_ling_auth(std::string_view expected, const LingHttpHeaders &hdrs) {
+    if (expected.empty()) return true;
+    if (!hdrs.x_api_key.empty() && const_time_eq_ling(expected, hdrs.x_api_key)) return true;
+    constexpr std::string_view kBearer = "bearer ";
+    if (hdrs.authorization.size() >= kBearer.size()) {
+        bool pfx = true;
+        for (size_t i = 0u; i < kBearer.size(); ++i) {
+            char c = hdrs.authorization[i];
+            if (c >= 'A' && c <= 'Z') c = char(c + ('a' - 'A'));
+            if (c != kBearer[i]) { pfx = false; break; }
+        }
+        if (pfx && const_time_eq_ling(expected, std::string_view(hdrs.authorization).substr(kBearer.size()))) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool read_http_request(int fd, std::string &method, std::string &path, std::string &body, LingHttpHeaders &hdrs) {
+    hdrs = LingHttpHeaders{};
     std::string raw;
     raw.reserve(4096u);
     char buf[4096];
@@ -109,15 +166,34 @@ bool read_http_request(int fd, std::string &method, std::string &path, std::stri
     const size_t qpos = path.find('?');
     if (qpos != std::string::npos) path.resize(qpos);
 
-    // Case-insensitive Content-Length scan
-    std::string hdr_low = raw.substr(0u, header_end);
-    for (char &ch : hdr_low) {
-        if (ch >= 'A' && ch <= 'Z') ch = char(ch + ('a' - 'A'));
-    }
-    const size_t cl_pos = hdr_low.find("content-length:");
-    if (cl_pos != std::string::npos) {
-        const size_t val_start = cl_pos + 15u;
-        content_length = size_t(std::strtoull(hdr_low.c_str() + val_start, nullptr, 10));
+    // Parse header lines case-insensitively
+    size_t pos = line_end + 2u;
+    while (pos < header_end) {
+        size_t nl = raw.find("\r\n", pos);
+        if (nl == std::string::npos || nl > header_end) nl = header_end;
+        const std::string_view line(raw.data() + pos, nl - pos);
+        const size_t col = line.find(':');
+        if (col != std::string_view::npos) {
+            std::string key(line.substr(0u, col));
+            for (char &ch : key) if (ch >= 'A' && ch <= 'Z') ch = char(ch + ('a' - 'A'));
+            size_t vs = col + 1u;
+            while (vs < line.size() && (line[vs] == ' ' || line[vs] == '\t')) ++vs;
+            const std::string_view val = line.substr(vs);
+            if (key == "content-length") {
+                content_length = size_t(std::strtoull(std::string(val).c_str(), nullptr, 10));
+            } else if (key == "authorization") {
+                hdrs.authorization.assign(val.substr(0u, std::min<size_t>(val.size(), 512u)));
+            } else if (key == "x-api-key") {
+                hdrs.x_api_key.assign(val.substr(0u, std::min<size_t>(val.size(), 512u)));
+            } else if (key == "x-emx-tenant") {
+                std::string t;
+                for (unsigned char ch : val) {
+                    if (ch > 0x20u && ch < 0x7Fu && t.size() < 128u) t.push_back(char(ch));
+                }
+                if (!t.empty()) hdrs.x_emx_tenant = std::move(t);
+            }
+        }
+        pos = nl + 2u;
     }
     if (content_length > (16u << 20)) return false;
 
@@ -133,13 +209,15 @@ bool read_http_request(int fd, std::string &method, std::string &path, std::stri
 
 struct PrefixSlotTracker {
     std::vector<std::vector<int32_t>> slot_tokens;
+    std::vector<std::string> slot_tenants;
     std::vector<uint64_t> last_used;
     uint64_t clock = 0u;
 
-    explicit PrefixSlotTracker(size_t n_slots) : slot_tokens(n_slots), last_used(n_slots, 0u) {}
+    explicit PrefixSlotTracker(size_t n_slots)
+        : slot_tokens(n_slots), slot_tenants(n_slots), last_used(n_slots, 0u) {}
 
-    // Pick slot with longest common prefix (must be strictly < prompt.size() or exact), or LRU slot if none match.
-    int select_slot(const std::vector<int32_t> &prompt) {
+    // Pick slot with longest common prefix for the SAME tenant, or LRU slot if none match.
+    int select_slot(const std::string &tenant, const std::vector<int32_t> &prompt, bool *tenant_mismatch_out = nullptr) {
         if (slot_tokens.empty()) return 0;
         size_t best_match = 0u;
         int best_slot = -1;
@@ -147,7 +225,7 @@ struct PrefixSlotTracker {
         for (size_t s = 0u; s < slot_tokens.size(); ++s) {
             if (last_used[s] < last_used[lru_slot]) lru_slot = s;
             const auto &st = slot_tokens[s];
-            if (st.empty() || st.size() > prompt.size()) continue;
+            if (st.empty() || slot_tenants[s] != tenant || st.size() > prompt.size()) continue;
             size_t m = 0u;
             while (m < st.size() && st[m] == prompt[m]) ++m;
             if (m == st.size() && m > best_match) {
@@ -156,15 +234,39 @@ struct PrefixSlotTracker {
             }
         }
         const int chosen = (best_slot >= 0) ? best_slot : int(lru_slot);
+        if (tenant_mismatch_out) {
+            *tenant_mismatch_out = (best_slot < 0) || (slot_tenants[size_t(chosen)] != tenant);
+        }
         last_used[size_t(chosen)] = ++clock;
         return chosen;
     }
 
-    void record_slot(int slot, const std::vector<int32_t> &tokens) {
+    void record_slot(int slot, const std::string &tenant, const std::vector<int32_t> &tokens) {
         if (slot >= 0 && size_t(slot) < slot_tokens.size()) {
             slot_tokens[size_t(slot)] = tokens;
+            slot_tenants[size_t(slot)] = tenant;
             last_used[size_t(slot)] = ++clock;
         }
+    }
+
+    uint32_t evict_tenant(const std::string &tenant, std::vector<int> *evicted_slots = nullptr) {
+        uint32_t n = 0u;
+        for (size_t s = 0u; s < slot_tokens.size(); ++s) {
+            if (!slot_tokens[s].empty() && slot_tenants[s] == tenant) {
+                slot_tokens[s].clear();
+                slot_tenants[s].clear();
+                last_used[s] = 0u;
+                if (evicted_slots) evicted_slots->push_back(int(s));
+                ++n;
+            }
+        }
+        return n;
+    }
+
+    uint32_t occupied_count() const {
+        uint32_t n = 0u;
+        for (const auto &st : slot_tokens) if (!st.empty()) ++n;
+        return n;
     }
 };
 
@@ -189,6 +291,9 @@ int main(int argc, char **argv) {
     float conf_thresh = 0.35f;
     bool default_thinking = true;
     std::string model_name = "inclusionAI/Ling-3.3-flash";
+    std::string api_key;
+    if (const char *ak = std::getenv("TTX_API_KEY"); ak && *ak) api_key = ak;
+    else if (const char *lak = std::getenv("LING_API_KEY"); lak && *lak) api_key = lak;
 
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
@@ -196,6 +301,7 @@ int main(int argc, char **argv) {
         else if (a == "--tokenizer" && i + 1 < argc) tokenizer_path = argv[++i];
         else if (a == "--host" && i + 1 < argc) host = argv[++i];
         else if (a == "--port" && i + 1 < argc) port = std::atoi(argv[++i]);
+        else if (a == "--api-key" && i + 1 < argc) api_key = argv[++i];
         else if (a == "--sim") { cfg.use_sim = 1u; cfg.num_chips = 1u; }
         else if (a == "--sim-path" && i + 1 < argc) { cfg.use_sim = 1u; cfg.num_chips = 1u; cfg.sim_path = argv[++i]; }
         else if (a == "--chips" && i + 1 < argc) cfg.num_chips = uint32_t(std::atoi(argv[++i]));
@@ -272,7 +378,8 @@ int main(int argc, char **argv) {
         if (cfd < 0) continue;
 
         std::string method, path, body;
-        if (!read_http_request(cfd, method, path, body)) {
+        LingHttpHeaders hdrs{};
+        if (!read_http_request(cfd, method, path, body, hdrs)) {
             ::close(cfd);
             continue;
         }
@@ -281,12 +388,12 @@ int main(int argc, char **argv) {
                      "HTTP/1.1 204 No Content\r\n"
                      "Access-Control-Allow-Origin: *\r\n"
                      "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
-                     "Access-Control-Allow-Headers: Content-Type, Authorization\r\n"
+                     "Access-Control-Allow-Headers: Content-Type, Authorization, x-api-key, X-EMX-Tenant\r\n"
                      "Connection: close\r\n\r\n");
             ::close(cfd);
             continue;
         }
-        if (method == "GET" && path == "/health") {
+        if (method == "GET" && (path == "/health" || path == "/healthz")) {
             char j[512];
             std::snprintf(j, sizeof(j),
                           "{\"status\":\"ok\",\"model\":\"%s\",\"layers\":%u,\"chips\":%u,\"aiclk_mhz\":%u,"
@@ -297,11 +404,55 @@ int main(int argc, char **argv) {
             ::close(cfd);
             continue;
         }
+        if (method == "GET" && path == "/props") {
+            char j[512];
+            std::snprintf(j, sizeof(j),
+                          "{\"total_slots\":1,\"n_ctx\":%u,\"modalities\":{\"vision\":false},"
+                          "\"spec_mode\":\"%s\",\"default_generation_settings\":{\"n_ctx\":%u}}\n",
+                          cfg.max_context, (use_spec && eng.has_dspark()) ? "dspark" : "none", cfg.max_context);
+            send_http_json(cfd, 200, "OK", j);
+            ::close(cfd);
+            continue;
+        }
+        if (!check_ling_auth(api_key, hdrs)) {
+            send_http_json(cfd, 401, "Unauthorized",
+                           "{\"error\":{\"message\":\"Unauthorized\",\"type\":\"authentication_error\"}}\n");
+            ::close(cfd);
+            continue;
+        }
         if (method == "GET" && path == "/v1/models") {
             char j[512];
             std::snprintf(j, sizeof(j),
-                          "{\"object\":\"list\",\"data\":[{\"id\":\"%s\",\"object\":\"model\",\"owned_by\":\"localmaxxing\"}]}\n",
+                          "{\"object\":\"list\",\"data\":[{\"id\":\"%s\",\"object\":\"model\","
+                          "\"owned_by\":\"localmaxxing\",\"max_model_len\":%u}]}\n",
+                          json_escape(model_name).c_str(), cfg.max_context);
+            send_http_json(cfd, 200, "OK", j);
+            ::close(cfd);
+            continue;
+        }
+        if (method == "GET" && path == "/admin/status") {
+            char j[512];
+            std::snprintf(j, sizeof(j),
+                          "{\"free_slots\":1,\"active_slots\":0,\"kv_slots_total\":%zu,\"prefix_snaps\":%u,"
+                          "\"max_model_len\":%u,\"resident_models\":[\"%s\"]}\n",
+                          tracker.slot_tokens.size(), tracker.occupied_count(), cfg.max_context,
                           json_escape(model_name).c_str());
+            send_http_json(cfd, 200, "OK", j);
+            ::close(cfd);
+            continue;
+        }
+        if (method == "POST" && path.rfind("/admin/tenants/", 0u) == 0u &&
+            path.size() > 21u && path.compare(path.size() - 6u, 6u, "/evict") == 0) {
+            const std::string tenant = url_decode_ling(path.substr(15u, path.size() - 21u));
+            std::vector<int> evicted_slots;
+            const uint32_t n_ev = tracker.evict_tenant(tenant, &evicted_slots);
+            for (int es : evicted_slots) {
+                eng.reset();
+                eng.kv_save_slot(es, nullptr, 0);
+            }
+            char j[512];
+            std::snprintf(j, sizeof(j), "{\"tenant\":\"%s\",\"evicted_snapshots\":%u}\n",
+                          json_escape(tenant).c_str(), n_ev);
             send_http_json(cfd, 200, "OK", j);
             ::close(cfd);
             continue;
@@ -388,7 +539,13 @@ int main(int argc, char **argv) {
 
         const uint64_t req_id = ++req_counter;
         const long long created = static_cast<long long>(std::time(nullptr));
-        const int slot = tracker.select_slot(prompt_ids);
+        bool tenant_mismatch = false;
+        const int slot = tracker.select_slot(hdrs.x_emx_tenant, prompt_ids, &tenant_mismatch);
+        if (tenant_mismatch) {
+            // Zero slot before reuse by another tenant so zero cross-tenant prefix match is possible!
+            eng.reset();
+            eng.kv_save_slot(slot, nullptr, 0);
+        }
         int cached_toks = 0;
         ling_step_stats_t pf_stats{};
         const int first_tok = eng.prefill_cached(slot, prompt_ids.data(), int(prompt_ids.size()), 1, &cached_toks, &pf_stats);
@@ -397,7 +554,7 @@ int main(int argc, char **argv) {
             ::close(cfd);
             continue;
         }
-        tracker.record_slot(slot, prompt_ids);
+        tracker.record_slot(slot, hdrs.x_emx_tenant, prompt_ids);
 
         auto decode_tok_text = [&](int32_t tid) -> std::string {
             if (has_tok) return tok.decode_piece(tid, true);

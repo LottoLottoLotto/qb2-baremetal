@@ -80,29 +80,89 @@ inline std::string format_health_json(const ServeHealthSnapshot &h) {
     }
     out.append(",\"model\":");
     json_append_escaped(out, h.model);
-    char buf[512];
+    char buf[768];
     std::snprintf(buf, sizeof(buf),
                   ",\"kv_active_pages\":%u,\"kv_free_pages\":%u,\"kv_cached_pages\":%u,"
-                  "\"kv_total_pages\":%u,\"active_slots\":%u,\"max_slots\":%u,\"queued_requests\":%u,"
-                  "\"queued\":%u,\"prefix_snaps\":%u,\"prefix_cache_entries\":%u,\"idle_stage\":%d}",
+                  "\"kv_total_pages\":%u,\"max_slot_pages\":%u,\"active_slots\":%u,\"max_slots\":%u,"
+                  "\"queued_requests\":%u,\"queued\":%u,\"prefix_snaps\":%u,\"prefix_cache_entries\":%u,"
+                  "\"ddr5_cached_snaps\":%u,\"ddr5_used_bytes\":%llu,\"ddr5_budget_bytes\":%llu,"
+                  "\"ddr5_hits\":%llu,\"idle_stage\":%d}",
                   h.kv_active_pages.load(std::memory_order_relaxed),
                   h.kv_free_pages.load(std::memory_order_relaxed),
                   h.kv_cached_pages.load(std::memory_order_relaxed),
                   h.kv_total_pages.load(std::memory_order_relaxed),
+                  h.max_slot_pages.load(std::memory_order_relaxed),
                   h.active_slots.load(std::memory_order_relaxed),
                   h.max_slots.load(std::memory_order_relaxed),
                   queued, queued, snaps, snaps,
+                  h.ddr5_cached_snaps.load(std::memory_order_relaxed),
+                  static_cast<unsigned long long>(h.ddr5_used_bytes.load(std::memory_order_relaxed)),
+                  static_cast<unsigned long long>(h.ddr5_budget_bytes.load(std::memory_order_relaxed)),
+                  static_cast<unsigned long long>(h.ddr5_hits.load(std::memory_order_relaxed)),
                   h.idle_stage.load(std::memory_order_relaxed));
     out.append(buf);
     return out;
 }
 
-inline std::string format_models_json(const std::string &model_id, int64_t created_unix) {
+inline std::string format_props_json(const ServeHealthSnapshot &h, bool has_vision, bool has_mtp) {
+    const uint32_t max_slot_pages = h.max_slot_pages.load(std::memory_order_relaxed);
+    const uint32_t total_pages = h.kv_total_pages.load(std::memory_order_relaxed);
+    const uint32_t n_ctx = max_slot_pages * NC_DSA_PAGE_TOKS;
+    const uint32_t kv_pool_tokens = total_pages * NC_DSA_PAGE_TOKS;
+    const uint32_t total_slots = h.max_slots.load(std::memory_order_relaxed);
+    const unsigned long long ddr5_budget = static_cast<unsigned long long>(h.ddr5_budget_bytes.load(std::memory_order_relaxed));
+    char buf[512];
+    std::snprintf(buf, sizeof(buf),
+                  "{\"total_slots\":%u,\"n_ctx\":%u,\"kv_pool_tokens\":%u,"
+                  "\"ddr5_cache_budget_bytes\":%llu,\"modalities\":{\"vision\":%s},"
+                  "\"spec_mode\":\"%s\",\"default_generation_settings\":{\"n_ctx\":%u}}",
+                  total_slots, n_ctx, kv_pool_tokens, ddr5_budget,
+                  has_vision ? "true" : "false", has_mtp ? "mtp3" : "none", n_ctx);
+    return std::string(buf);
+}
+
+inline std::string format_admin_status_json(const ServeHealthSnapshot &h) {
+    const uint32_t max_s = h.max_slots.load(std::memory_order_relaxed);
+    const uint32_t act_s = h.active_slots.load(std::memory_order_relaxed);
+    const uint32_t free_s = (max_s > act_s) ? (max_s - act_s) : 0u;
+    const uint32_t kv_tot = h.kv_total_pages.load(std::memory_order_relaxed);
+    const uint32_t kv_free = h.kv_free_pages.load(std::memory_order_relaxed);
+    const uint32_t kv_cached = h.kv_cached_pages.load(std::memory_order_relaxed);
+    const uint32_t max_slot_p = h.max_slot_pages.load(std::memory_order_relaxed);
+    std::string out = "{";
+    char buf[768];
+    std::snprintf(buf, sizeof(buf),
+                  "\"free_slots\":%u,\"active_slots\":%u,\"queued_requests\":%u,"
+                  "\"kv_pages_free\":%u,\"kv_pages_total\":%u,\"kv_pages_cached\":%u,"
+                  "\"max_slot_tokens\":%u,\"kv_pool_tokens\":%u,\"prefix_snaps\":%u,"
+                  "\"ddr5_cached_snaps\":%u,\"ddr5_used_bytes\":%llu,\"ddr5_budget_bytes\":%llu,"
+                  "\"ddr5_hits\":%llu,\"resident_models\":[",
+                  free_s, act_s, h.queued_requests.load(std::memory_order_relaxed),
+                  kv_free, kv_tot, kv_cached,
+                  max_slot_p * NC_DSA_PAGE_TOKS, kv_tot * NC_DSA_PAGE_TOKS,
+                  h.prefix_snaps.load(std::memory_order_relaxed),
+                  h.ddr5_cached_snaps.load(std::memory_order_relaxed),
+                  static_cast<unsigned long long>(h.ddr5_used_bytes.load(std::memory_order_relaxed)),
+                  static_cast<unsigned long long>(h.ddr5_budget_bytes.load(std::memory_order_relaxed)),
+                  static_cast<unsigned long long>(h.ddr5_hits.load(std::memory_order_relaxed)));
+    out.append(buf);
+    json_append_escaped(out, h.model);
+    out.append("]}");
+    return out;
+}
+
+inline std::string format_models_json(const std::string &model_id, int64_t created_unix,
+                                      uint32_t max_model_len = 0u) {
     std::string out = "{\"object\":\"list\",\"data\":[{\"id\":";
     json_append_escaped(out, model_id);
     out.append(",\"object\":\"model\",\"created\":");
     out.append(std::to_string(created_unix > 0 ? created_unix : 1700000000LL));
-    out.append(",\"owned_by\":\"mistralai\"}]}");
+    out.append(",\"owned_by\":\"mistralai\"");
+    if (max_model_len > 0u) {
+        out.append(",\"max_model_len\":");
+        out.append(std::to_string(max_model_len));
+    }
+    out.append("}]}");
     return out;
 }
 

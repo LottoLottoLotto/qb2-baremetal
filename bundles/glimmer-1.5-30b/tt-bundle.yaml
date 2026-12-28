@@ -1,0 +1,38 @@
+spec: ttx.bundle/v1
+name: glimmer-1.5-30b
+description: Experimental Muse-Glimmer-1.5-30B bundle for Tenstorrent Blackhole QuietBox 2
+homepage: https://github.com/LottoLottoLotto/qb2-baremetal
+kind: baremetal
+arch: blackhole
+devices: 4
+topology: P300x2
+min_kmd: "2.11.0"
+min_ram_gib: 64
+min_disk_gib: 80
+max_model_len: 32768
+max_num_seqs: 4
+vision: false
+weights:
+  repo_id: meta-llama/Muse-Glimmer-1.5-30B
+runtime:
+  binary: runtime/glimmer-serve
+  source:
+    repo: https://github.com/LottoLottoLotto/qb2-baremetal.git
+    ref: main
+default_profile: bfp8
+profiles:
+  bfp8:
+    description: BFP8 dense + KV cache profile on 4x Blackhole p300c
+serve:
+  command:
+    - "{bundle_dir}/run.sh"
+    - --host
+    - "{host}"
+    - --port
+    - "{port}"
+    - --model-name
+    - "{name}"
+    - --model-dir
+    - "{cache_dir}"
+  health_path: /health
+  ctx_flag: --max-ctx

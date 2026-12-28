@@ -51,6 +51,7 @@ const char *http_reason(int status) {
     switch (status) {
     case 200: return "OK";
     case 400: return "Bad Request";
+    case 401: return "Unauthorized";
     case 404: return "Not Found";
     case 405: return "Method Not Allowed";
     case 413: return "Payload Too Large";
@@ -58,6 +59,68 @@ const char *http_reason(int status) {
     case 503: return "Service Unavailable";
     default: return "Internal Server Error";
     }
+}
+
+bool const_time_eq(std::string_view a, std::string_view b) {
+    if (a.size() != b.size()) {
+        return false;
+    }
+    unsigned int diff = 0u;
+    for (size_t i = 0u; i < a.size(); ++i) {
+        diff |= static_cast<unsigned int>(static_cast<unsigned char>(a[i]) ^ static_cast<unsigned char>(b[i]));
+    }
+    return diff == 0u;
+}
+
+bool check_api_key_auth(std::string_view expected, const serve::HttpRequest &req) {
+    if (expected.empty()) {
+        return true;
+    }
+    if (!req.x_api_key.empty() && const_time_eq(expected, req.x_api_key)) {
+        return true;
+    }
+    constexpr std::string_view kBearer = "Bearer ";
+    if (req.authorization.size() >= kBearer.size()) {
+        bool pfx = true;
+        for (size_t i = 0u; i < kBearer.size(); ++i) {
+            char c = req.authorization[i];
+            if (c >= 'A' && c <= 'Z') c = char(c + ('a' - 'A'));
+            char e = kBearer[i];
+            if (e >= 'A' && e <= 'Z') e = char(e + ('a' - 'A'));
+            if (c != e) {
+                pfx = false;
+                break;
+            }
+        }
+        if (pfx && const_time_eq(expected, std::string_view(req.authorization).substr(kBearer.size()))) {
+            return true;
+        }
+    }
+    return false;
+}
+
+std::string url_decode_segment(std::string_view s) {
+    std::string out;
+    out.reserve(s.size());
+    auto hex_val = [](char c) -> int {
+        if (c >= '0' && c <= '9') return c - '0';
+        if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
+        if (c >= 'A' && c <= 'F') return 10 + (c - 'A');
+        return -1;
+    };
+    for (size_t i = 0u; i < s.size(); ++i) {
+        if (s[i] == '%' && i + 2u < s.size()) {
+            const int hi = hex_val(s[i + 1u]);
+            const int lo = hex_val(s[i + 2u]);
+            if (hi >= 0 && lo >= 0) {
+                out.push_back(char((hi << 4) | lo));
+                i += 2u;
+                continue;
+            }
+        }
+        out.push_back(s[i]);
+    }
+    return out;
 }
 
 std::string strip_url_query(std::string_view url) {
@@ -71,6 +134,7 @@ struct RawHttpJob {
     EndpointKind ep = EndpointKind::ChatCompletions;
     bool is_tokenize = false;
     bool keep_alive = true;
+    std::string tenant = "default";
     std::string body;
     std::shared_ptr<std::atomic<bool>> disconnect_flag;
 };
@@ -156,6 +220,7 @@ class RequestPrepPool {
             auto pr = std::make_unique<PreparedRequest>();
             parse_serve_request(job.ep, job.body, default_model_, gcache_, pr->req);
             pr->req.req_id = make_req_id(job.ep, job.req_seq);
+            pr->req.tenant = job.tenant.empty() ? std::string("default") : job.tenant;
             pr->req.conn_id = job.conn_id;
             pr->req.keep_alive = job.keep_alive;
             pr->req.disconnect_flag = job.disconnect_flag;
@@ -304,9 +369,67 @@ void run_http_event_loop(int listen_fd, int wake_rfd, const NcServeConfig &cfg, 
             c.flush_writes();
             return;
         }
+        if (req.method == "GET" && path == "/props") {
+            c.queue_write(serve::build_http_json_response(
+                200, "OK", format_props_json(health, cfg.enable_vision, cfg.enable_mtp), req.x_request_id,
+                req.keep_alive));
+            c.close_after_write = !req.keep_alive;
+            c.flush_writes();
+            return;
+        }
+        if (!check_api_key_auth(cfg.api_key, req)) {
+            c.queue_write(serve::build_http_error_response(401, "Unauthorized", "Unauthorized", req.x_request_id,
+                                                           "authentication_error"));
+            c.close_after_write = true;
+            c.flush_writes();
+            return;
+        }
         if (req.method == "GET" && path == "/v1/models") {
-            c.queue_write(serve::build_http_json_response(200, "OK", format_models_json(cfg.model_id, created_unix),
+            const uint32_t n_ctx = health.max_slot_pages.load(std::memory_order_relaxed) * NC_DSA_PAGE_TOKS;
+            c.queue_write(serve::build_http_json_response(
+                200, "OK", format_models_json(cfg.model_id, created_unix, n_ctx), req.x_request_id, req.keep_alive));
+            c.close_after_write = !req.keep_alive;
+            c.flush_writes();
+            return;
+        }
+        if (req.method == "GET" && path == "/admin/status") {
+            c.queue_write(serve::build_http_json_response(200, "OK", format_admin_status_json(health),
                                                           req.x_request_id, req.keep_alive));
+            c.close_after_write = !req.keep_alive;
+            c.flush_writes();
+            return;
+        }
+        if (req.method == "GET" && path == "/slots") {
+            const uint32_t max_s = health.max_slots.load(std::memory_order_relaxed);
+            const uint32_t act_s = health.active_slots.load(std::memory_order_relaxed);
+            std::string body = "{\"slots\":[";
+            for (uint32_t si = 0u; si < max_s; ++si) {
+                if (si > 0u) body.push_back(',');
+                body += "{\"id\":" + std::to_string(si) + ",\"state\":\"" + (si < act_s ? "busy" : "idle") + "\"}";
+            }
+            body += "]}";
+            c.queue_write(serve::build_http_json_response(200, "OK", body, req.x_request_id, req.keep_alive));
+            c.close_after_write = !req.keep_alive;
+            c.flush_writes();
+            return;
+        }
+        if (req.method == "POST" && path.rfind("/admin/tenants/", 0u) == 0u &&
+            path.size() > 21u && path.compare(path.size() - 6u, 6u, "/evict") == 0) {
+            const std::string raw_tenant = path.substr(15u, path.size() - 21u);
+            const std::string tenant = url_decode_segment(raw_tenant);
+            if (tenant.empty()) {
+                c.queue_write(serve::build_http_error_response(400, "Bad Request", "Missing tenant id",
+                                                               req.x_request_id));
+                c.close_after_write = true;
+                c.flush_writes();
+                return;
+            }
+            const TenantEvictStats st = engine.evict_tenant_sync(tenant);
+            std::string body = "{\"tenant\":";
+            json_append_escaped(body, tenant);
+            body += ",\"evicted_snapshots\":" + std::to_string(st.gddr_evicted) +
+                    ",\"evicted_ddr5_snapshots\":" + std::to_string(st.ddr5_evicted) + "}";
+            c.queue_write(serve::build_http_json_response(200, "OK", body, req.x_request_id, req.keep_alive));
             c.close_after_write = !req.keep_alive;
             c.flush_writes();
             return;
@@ -354,6 +477,7 @@ void run_http_event_loop(int listen_fd, int wake_rfd, const NcServeConfig &cfg, 
         job.ep = ep;
         job.is_tokenize = is_tok;
         job.keep_alive = req.keep_alive && !req.expect_100;
+        job.tenant = req.x_emx_tenant.empty() ? std::string("default") : req.x_emx_tenant;
         job.body = std::move(req.body);
         job.disconnect_flag = c.active_disconnect_flag;
         pool.submit(std::move(job));
@@ -566,6 +690,14 @@ int run_nc_serve_cli(int argc, char **argv) {
     if (const char *fed = std::getenv("TT_NC_FAULT_EXIT_DELAY_MS"); fed && *fed) {
         cfg.fault_exit_delay_ms = int(std::strtol(fed, nullptr, 10));
     }
+    if (const char *ak = std::getenv("TTX_API_KEY"); ak && *ak) {
+        cfg.api_key = ak;
+    } else if (const char *nak = std::getenv("NC_API_KEY"); nak && *nak) {
+        cfg.api_key = nak;
+    }
+    if (const char *dc = std::getenv("TT_NC_DDR5_CACHE_GIB"); dc && *dc) {
+        cfg.ddr5_cache_gib = std::max(0.0, std::strtod(dc, nullptr));
+    }
     for (int i = 0; i < argc; ++i) {
         const std::string a = argv[i];
         const bool hv = (i + 1 < argc);
@@ -579,6 +711,8 @@ int run_nc_serve_cli(int argc, char **argv) {
                         "  --accuracy-mode           Alias for --mode accuracy (Tier 3 All-BFP8)\n"
                         "  --users N                 Maximum concurrent sequences (alias for --max-batch, default: 8)\n"
                         "  --kv-pages N              Cap active KV pool pages (>= 4, default: full runtime pool)\n"
+                        "  --ddr5-cache-gib GIB      Host DDR5 CoW snapshot spill budget in GiB (default: 0=off)\n"
+                        "  --api-key KEY             Require Bearer/x-api-key auth (default: TTX_API_KEY/NC_API_KEY env)\n"
                         "  --served-model-name NAME  Served model ID (aliases: --model-id, --model)\n"
                         "  --ttq PATH                Override backbone .ttq path\n"
                         "  --mtp-ttq PATH            Override MTP drafter .ttq path\n"
@@ -634,6 +768,14 @@ int run_nc_serve_cli(int argc, char **argv) {
                 std::fprintf(stderr, "Invalid --kv-pages %u (expected >= 4)\n", cfg.kv_pages);
                 return 2;
             }
+        } else if (a == "--ddr5-cache-gib" && hv) {
+            cfg.ddr5_cache_gib = std::strtod(argv[++i], nullptr);
+            if (cfg.ddr5_cache_gib < 0.0 || cfg.ddr5_cache_gib > 220.0) {
+                std::fprintf(stderr, "Invalid --ddr5-cache-gib %.2f (expected 0..220)\n", cfg.ddr5_cache_gib);
+                return 2;
+            }
+        } else if (a == "--api-key" && hv) {
+            cfg.api_key = argv[++i];
         } else if (a == "--media-threads" && hv) {
             cfg.media_threads = uint32_t(std::stoul(argv[++i]));
         } else if (a == "--idle-stage1-sec" && hv) {
@@ -783,11 +925,13 @@ int run_nc_serve_cli(int argc, char **argv) {
 
     engine.start();
     const uint32_t eff_kv_pages = health.kv_total_pages.load(std::memory_order_relaxed);
-    std::printf("[nc-serve] READY on http://%s:%u (model=%s, kv_pages=%u [%u toks], snaps=%u, pcache=%s, B=%u, "
-                "spec_r=%u(batch=%u), pf_q=%u, dec_per_pf=%u, tail_max=%u, "
+    const uint32_t eff_slot_pages = health.max_slot_pages.load(std::memory_order_relaxed);
+    std::printf("[nc-serve] READY on http://%s:%u (model=%s, kv_pages=%u [%u toks, max_slot=%u toks], snaps=%u, "
+                "ddr5_gib=%.2f, auth=%s, pcache=%s, B=%u, spec_r=%u(batch=%u), pf_q=%u, dec_per_pf=%u, tail_max=%u, "
                 "pf_fmax=%uMHz, vis_fmax=%uMHz, idle=%us/%us)\n",
                 cfg.host.c_str(), unsigned(cfg.port), cfg.model_id.c_str(), eff_kv_pages,
-                eff_kv_pages * NC_DSA_PAGE_TOKS, rt.num_prefix_snap_slots(),
+                eff_kv_pages * NC_DSA_PAGE_TOKS, eff_slot_pages * NC_DSA_PAGE_TOKS, rt.num_prefix_snap_slots(),
+                cfg.ddr5_cache_gib, cfg.api_key.empty() ? "off" : "on",
                 cfg.enable_prefix_cache ? "on" : "off", cfg.max_batch, cfg.spec_r, cfg.spec_r_batch,
                 cfg.prefill_quantum, cfg.decode_steps_per_pf, cfg.decode_tail_max,
                 rt.prefill_fmax_mhz(), rt.vision_fmax_mhz(), cfg.idle_stage1_sec, cfg.idle_stage2_sec);

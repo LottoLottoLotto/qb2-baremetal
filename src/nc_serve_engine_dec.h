@@ -145,7 +145,7 @@ inline bool NcServeEngine::step_prefill() {
             if (saving_ckpt) {
                 const bool is_sys = (pr.sys_end > 0u && st.pf_cursor == pr.sys_end);
                 const int sid = pcache_.save_slot_snapshot(u, u, pr.prompt_tokens.data(), st.pf_cursor, pr.image_spans,
-                                                           is_sys, st.matched_snap_idx);
+                                                           is_sys, st.matched_snap_idx, pr.req.tenant);
                 if (sid >= 0) {
                     st.matched_snap_idx = sid;
                     pcache_.cow_clone_boundary_if_shared(u, st.pf_cursor, sid);
@@ -169,7 +169,7 @@ inline void NcServeEngine::finish_slot_prefill(ActiveSlot &st) {
     const uint32_t plen = uint32_t(pr.prompt_tokens.size());
     if (cfg_.enable_prefix_cache) {
         const int sid = pcache_.save_slot_snapshot(u, u, pr.prompt_tokens.data(), plen, pr.image_spans, false,
-                                                   st.matched_snap_idx);
+                                                   st.matched_snap_idx, pr.req.tenant);
         if (sid >= 0) {
             st.matched_snap_idx = sid;
             pcache_.cow_clone_boundary_if_shared(u, plen, sid);
@@ -969,6 +969,7 @@ inline void NcServeEngine::run_loop() {
     last_active_ts_ = std::chrono::steady_clock::now();
     while (!stop_flag_.load(std::memory_order_acquire)) {
         try {
+            process_evict_reqs();
             sweep_disconnected();
             admit_pending();
 
@@ -1054,7 +1055,7 @@ inline void NcServeEngine::run_loop() {
             maybe_enter_idle();
             std::unique_lock<std::mutex> lk(q_mu_);
             cv_.wait_for(lk, std::chrono::milliseconds(100), [&]() {
-                return stop_flag_.load(std::memory_order_acquire) || !pending_.empty();
+                return stop_flag_.load(std::memory_order_acquire) || !pending_.empty() || !evict_reqs_.empty();
             });
         } catch (const std::exception &ex) {
             const std::string reason = ex.what();

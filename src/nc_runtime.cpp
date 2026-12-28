@@ -1148,14 +1148,15 @@ void NcRuntime::upload_weights(TtqReader &rd, bool load_prefill_weights, uint32_
     //     Reserve 128 MiB on ch0 at the tail for metadata + 40-slot GDP conv + 24-slot DSA tails +
     //     65-slot DSA snaps (11.8 MiB) + grammar masks (192 KiB) + C=4096 scratch + snaps!
     constexpr uint32_t kDsaPageChBytes = 2u * NC_DSA_BLK_BYTES; // 21,760 B/ch/page
-    constexpr uint32_t kMaxKvPages = 6144u;                     // 1,572,864 max KV tokens (exact B=8 L1-safe ceiling: 8*6144*4B=192 KiB)
-    static_assert(kMaxKvPages <= 6144u, "kMaxKvPages must stay <= 6144 so B=8 page tables fit in 192 KiB NC_DEC_Y_L1_ADDR");
+    constexpr uint32_t kMaxSlotKvPages = 6144u;                 // 1,572,864 max KV tokens per single active slot (exact B=8 L1-safe ceiling: 8*6144*4B=192 KiB)
+    constexpr uint32_t kMaxPhysicalKvPages = 10240u;            // up to 2,621,440 total physical GDDR6 KV tokens across concurrent slots & CoW snapshots
+    static_assert(kMaxSlotKvPages <= 6144u, "kMaxSlotKvPages must stay <= 6144 so B=8 page tables fit in 192 KiB NC_DEC_Y_L1_ADDR");
     constexpr uint64_t kCh0TailBudget = 128ull * 1024ull * 1024ull;
     const uint64_t avail_ch = (arena_.ch_cap > arena_.ch_off[0] + kCh0TailBudget)
                                   ? (arena_.ch_cap - arena_.ch_off[0] - kCh0TailBudget)
                                   : 0ull;
     const uint64_t per_page_9l_ch = 9ull * uint64_t(kDsaPageChBytes);
-    const uint32_t max_pages = uint32_t(std::min<uint64_t>(kMaxKvPages, avail_ch / per_page_9l_ch));
+    const uint32_t max_pages = uint32_t(std::min<uint64_t>(kMaxPhysicalKvPages, avail_ch / per_page_9l_ch));
     if (max_pages < 32u) {
         throw std::runtime_error("Insufficient GDDR6 headroom for 9-layer DSA KV+Indexer pool");
     }
@@ -1255,10 +1256,11 @@ void NcRuntime::upload_weights(TtqReader &rd, bool load_prefill_weights, uint32_
     }
 
     const uint64_t ch0_rt_start = arena_.ch_off[0];
-    const uint32_t default_pages_per_slot = max_pages / NC_MAX_BATCH;
+    const uint32_t slot_max_pages = std::min<uint32_t>(max_pages, kMaxSlotKvPages);
+    const uint32_t default_pages_per_slot = std::min<uint32_t>(slot_max_pages, max_pages / NC_MAX_BATCH);
     active_batch_pages_ = default_pages_per_slot;
-    base_cfg_.max_pages_per_user = max_pages; // 1,024 pages = 4,096 B/user (full 256K capacity at B=1!)
-    base_cfg_.page_table_addr = arena_.alloc_ch0(pad64_u64(uint64_t(NC_MAX_BATCH) * max_pages * 4u));
+    base_cfg_.max_pages_per_user = slot_max_pages; // <= 6,144 pages/slot (1,572,864 tok/slot, 192 KiB B=8 L1-safe)
+    base_cfg_.page_table_addr = arena_.alloc_ch0(pad64_u64(uint64_t(NC_MAX_BATCH) * slot_max_pages * 4u));
     base_cfg_.embed_in_dram_addr = arena_.alloc_ch0(pad64(32u * kDim * 2u));
     base_cfg_.mtp_hidden_dram_addr = arena_.alloc_ch0(pad64(NC_MAX_M * kDim * 2u));
     base_cfg_.mtp_step_h_dram_addr = arena_.alloc_ch0(pad64(NC_MAX_M * kDim * 2u));
@@ -3421,6 +3423,11 @@ void NcRuntime::write_page_table_slot(uint32_t slot, const uint32_t *pages, uint
     if (n_pages == 0u || pages == nullptr) {
         return;
     }
+    for (uint32_t i = 0u; i < n_pages; ++i) {
+        if (pages[i] >= ledger_.max_kv_pages) {
+            throw std::runtime_error("write_page_table_slot: physical page id out of range");
+        }
+    }
     const uint32_t dst = base_cfg_.page_table_addr + slot * base_cfg_.max_pages_per_user * 4u;
     const size_t chips = sess_.num_chips();
     for (size_t r = 0; r < chips; ++r) {
@@ -3462,7 +3469,7 @@ void NcRuntime::zero_slot_fast(uint32_t slot, uint32_t gdp_phys_slot, uint32_t m
 }
 
 void NcRuntime::page_clone(uint32_t src_pid, uint32_t dst_pid) {
-    if (src_pid >= base_cfg_.max_pages_per_user || dst_pid >= base_cfg_.max_pages_per_user) {
+    if (src_pid >= ledger_.max_kv_pages || dst_pid >= ledger_.max_kv_pages) {
         throw std::runtime_error("page_clone: page id out of range");
     }
     if (src_pid == dst_pid) {
@@ -3488,6 +3495,100 @@ void NcRuntime::page_clone(uint32_t src_pid, uint32_t dst_pid) {
         sess_.write_l1_u32(r, root, NC_DEC_CMD_ADDR, seq);
     }
     poll_decode_done(seq, 10000u);
+}
+
+void NcRuntime::read_kv_page_host(uint32_t pid, uint8_t *dst) const {
+    if (pid >= ledger_.max_kv_pages || dst == nullptr) {
+        throw std::runtime_error("read_kv_page_host: invalid page id or buffer");
+    }
+    constexpr size_t kPageChB = 2u * NC_DSA_BLK_BYTES; // 21,760 B
+    size_t off = 0u;
+    for (uint32_t bi = 0u; bi < kNumBlocks; ++bi) {
+        if (blocks_[bi].mixer != MixerKind::Dsa) {
+            continue;
+        }
+        const uint32_t addr = layers_[bi].state_primary_addr + pid * layers_[bi].state_primary_stride;
+        for (uint32_t ch = 0u; ch < 8u; ++ch) {
+            const_cast<TtQb2Session &>(sess_).read_dram(0u, ch, addr, dst + off, kPageChB);
+            off += kPageChB;
+        }
+    }
+    {
+        const uint32_t addr =
+            layers_[NC_MTP_LAYER_IDX].state_primary_addr + pid * layers_[NC_MTP_LAYER_IDX].state_primary_stride;
+        for (uint32_t ch = 0u; ch < 8u; ++ch) {
+            const_cast<TtQb2Session &>(sess_).read_dram(0u, ch, addr, dst + off, kPageChB);
+            off += kPageChB;
+        }
+    }
+}
+
+void NcRuntime::write_kv_page_host(uint32_t pid, const uint8_t *src) {
+    if (pid >= ledger_.max_kv_pages || src == nullptr) {
+        throw std::runtime_error("write_kv_page_host: invalid page id or buffer");
+    }
+    constexpr size_t kPageChB = 2u * NC_DSA_BLK_BYTES; // 21,760 B
+    const size_t chips = sess_.num_chips();
+    size_t off = 0u;
+    for (uint32_t bi = 0u; bi < kNumBlocks; ++bi) {
+        if (blocks_[bi].mixer != MixerKind::Dsa) {
+            continue;
+        }
+        const uint32_t addr = layers_[bi].state_primary_addr + pid * layers_[bi].state_primary_stride;
+        for (uint32_t ch = 0u; ch < 8u; ++ch) {
+            for (size_t r = 0u; r < chips; ++r) {
+                sess_.write_dram(r, ch, addr, src + off, kPageChB);
+            }
+            off += kPageChB;
+        }
+    }
+    {
+        const uint32_t addr =
+            layers_[NC_MTP_LAYER_IDX].state_primary_addr + pid * layers_[NC_MTP_LAYER_IDX].state_primary_stride;
+        for (uint32_t ch = 0u; ch < 8u; ++ch) {
+            for (size_t r = 0u; r < chips; ++r) {
+                sess_.write_dram(r, ch, addr, src + off, kPageChB);
+            }
+            off += kPageChB;
+        }
+    }
+}
+
+void NcRuntime::read_snap_state_host(uint32_t snap_slot, uint8_t *gdp_all_chips_dst, uint8_t *dsa_ch0_dst) const {
+    if (snap_slot >= base_cfg_.num_snap_slots || gdp_all_chips_dst == nullptr || dsa_ch0_dst == nullptr) {
+        throw std::runtime_error("read_snap_state_host: invalid snap_slot or buffer");
+    }
+    constexpr size_t kGdpSlotChB = 32ull * (24576ull + 4608ull); // 933,888 B/ch
+    const uint32_t gdp_addr = base_cfg_.gdp_snap_dram_addr + snap_slot * uint32_t(kGdpSlotChB);
+    const size_t chips = sess_.num_chips();
+    size_t off = 0u;
+    for (size_t r = 0u; r < chips; ++r) {
+        for (uint32_t ch = 0u; ch < 8u; ++ch) {
+            const_cast<TtQb2Session &>(sess_).read_dram(r, ch, gdp_addr, gdp_all_chips_dst + off, kGdpSlotChB);
+            off += kGdpSlotChB;
+        }
+    }
+    const uint32_t dsa_addr = base_cfg_.dsa_snap_dram_addr + snap_slot * uint32_t(kHostDsaSnapBytes);
+    const_cast<TtQb2Session &>(sess_).read_dram(0u, 0u, dsa_addr, dsa_ch0_dst, kHostDsaSnapBytes);
+}
+
+void NcRuntime::write_snap_state_host(uint32_t snap_slot, const uint8_t *gdp_all_chips_src,
+                                      const uint8_t *dsa_ch0_src) {
+    if (snap_slot >= base_cfg_.num_snap_slots || gdp_all_chips_src == nullptr || dsa_ch0_src == nullptr) {
+        throw std::runtime_error("write_snap_state_host: invalid snap_slot or buffer");
+    }
+    constexpr size_t kGdpSlotChB = 32ull * (24576ull + 4608ull); // 933,888 B/ch
+    const uint32_t gdp_addr = base_cfg_.gdp_snap_dram_addr + snap_slot * uint32_t(kGdpSlotChB);
+    const uint32_t dsa_addr = base_cfg_.dsa_snap_dram_addr + snap_slot * uint32_t(kHostDsaSnapBytes);
+    const size_t chips = sess_.num_chips();
+    size_t off = 0u;
+    for (size_t r = 0u; r < chips; ++r) {
+        for (uint32_t ch = 0u; ch < 8u; ++ch) {
+            sess_.write_dram(r, ch, gdp_addr, gdp_all_chips_src + off, kGdpSlotChB);
+            off += kGdpSlotChB;
+        }
+        sess_.write_dram(r, 0u, dsa_addr, dsa_ch0_src, kHostDsaSnapBytes);
+    }
 }
 
 void NcRuntime::read_mtp_step_h(uint32_t row_idx, std::vector<float> &out) const {

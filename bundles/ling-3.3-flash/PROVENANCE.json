@@ -1,0 +1,19 @@
+{
+  "schema_version": "6",
+  "status": "experimental",
+  "engine": "qb2-baremetal ling-serve + libling_regen.so (C++20 + Blackhole RISC-V firmware)",
+  "weights": {
+    "distribution": "upstream_stream_pack",
+    "repo_id": "inclusionAI/Ling-3.3-flash",
+    "license": "mit"
+  },
+  "hardware": "Tenstorrent Blackhole QuietBox 2 (2x p300c / 4 chips, KMD >= 2.11.0, >= 192 GiB host DDR5)",
+  "features": [
+    "dspark-speculative",
+    "host-ram-prefix-cache",
+    "tenant-isolation",
+    "ttx-api-key"
+  ],
+  "github_repo": "https://github.com/LottoLottoLotto/qb2-baremetal",
+  "hf_bundle": "https://huggingface.co/Lottolabs/Ling-3.3-Flash-TT-Baremetal-QB2-Experimental"
+}
