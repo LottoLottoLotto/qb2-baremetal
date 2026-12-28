@@ -10,6 +10,7 @@
 #include "ckernel_ops.h"
 #include "fw.h"
 #include "ling_fw_common.h"
+#include "ling_5risc_kernels.h"
 #include "nc_tramp.h"
 #include "qb2_eth.h"
 
@@ -82,6 +83,30 @@ static inline volatile LingWorkerMailbox &wmb() {
 }
 static inline volatile LingMvmulDesc &mm_desc() {
     return *(volatile LingMvmulDesc *)LING_L1_MVMUL_DESC_ADDR;
+}
+static inline volatile Ling5RiscTaskDesc &task_desc() {
+    return *(volatile Ling5RiscTaskDesc *)LING_L1_MVMUL_DESC_ADDR;
+}
+static inline uint32_t start_5r_workers(uint32_t cmd) {
+    volatile LingWorkerMailbox &m = wmb();
+    const uint32_t seq = ++g_worker_seq;
+    m.cmd = cmd;
+    FENCE();
+    m.go = seq;
+    FENCE();
+    return seq;
+}
+static inline void wait_5r_workers(uint32_t seq) {
+    volatile LingWorkerMailbox &m = wmb();
+    for (uint32_t r = 1u; r <= 4u; ++r) {
+        while (m.done[r] != seq) FENCE();
+    }
+    FENCE();
+}
+[[gnu::noinline, gnu::optimize("Os")]] static void run_5r_task(uint32_t cmd) {
+    const uint32_t seq = start_5r_workers(cmd);
+    ling_5r::run_worker_task(cmd, task_desc(), wmb(), 0u);
+    wait_5r_workers(seq);
 }
 static inline uint32_t wall_clock() {
     return PHYS_RD32(0xFFB121F0u);

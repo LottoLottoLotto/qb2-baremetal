@@ -5,11 +5,41 @@
 // Blackhole persistent bare-metal overlay.
 // Supports hardware wfmt=0 (BFP8_b 272 B/tile, 2-phase HiFi) and wfmt=1 (K-BFP4 BFP4_b
 // 144 B/tile, 1-phase LoFi) MVMUL with ZERO software weight unpack overhead!
+#include <stddef.h>
 #include <stdint.h>
 
 #include "ckernel_ops.h"
 #include "fw.h"
 #include "ling_fw_common.h"
+#include "ling_5risc_kernels.h"
+
+extern "C" [[gnu::optimize("Os")]] void *memset(void *dst, int v, size_t n) {
+    const uint8_t b = uint8_t(v);
+    if ((((uintptr_t)dst | n) & 3u) == 0u) {
+        auto *d = (uint32_t *)dst;
+        const uint32_t w = uint32_t(b) | (uint32_t(b) << 8) | (uint32_t(b) << 16) | (uint32_t(b) << 24);
+        const size_t nw = n >> 2;
+        for (size_t i = 0u; i < nw; ++i) d[i] = w;
+    } else {
+        auto *p = (uint8_t *)dst;
+        for (size_t i = 0u; i < n; ++i) p[i] = b;
+    }
+    return dst;
+}
+
+extern "C" [[gnu::optimize("Os")]] void *memcpy(void *dst, const void *src, size_t n) {
+    if ((((uintptr_t)dst | (uintptr_t)src | n) & 3u) == 0u) {
+        auto *d = (uint32_t *)dst;
+        const auto *s = (const uint32_t *)src;
+        const size_t nw = n >> 2;
+        for (size_t i = 0u; i < nw; ++i) d[i] = s[i];
+    } else {
+        auto *d = (uint8_t *)dst;
+        const auto *s = (const uint8_t *)src;
+        for (size_t i = 0u; i < n; ++i) d[i] = s[i];
+    }
+    return dst;
+}
 
 #ifndef LING_WORKER_RISC
 #error "Compile with -DLING_WORKER_RISC=1|2|3|4"
@@ -23,6 +53,9 @@ static inline volatile LingWorkerMailbox &wmb() {
 
 static inline volatile LingMvmulDesc &mm_desc() {
     return *(volatile LingMvmulDesc *)LING_L1_MVMUL_DESC_ADDR;
+}
+static inline const volatile Ling5RiscTaskDesc &task_desc() {
+    return *(const volatile Ling5RiscTaskDesc *)LING_L1_MVMUL_DESC_ADDR;
 }
 
 static inline void disable_dcache_and_sg() {
@@ -366,6 +399,8 @@ extern "C" [[gnu::optimize("Os")]] void worker_5r_main() {
 #elif LING_WORKER_RISC == LING_RISC_TRISC2
             run_mvmul_trisc2();
 #endif
+        } else if (cmd >= LING_WCMD_KDA_PASS1 && cmd <= LING_WCMD_CSA_IDX) {
+            ling_5r::run_worker_task(cmd, task_desc(), m, LING_WORKER_RISC);
         }
         m.done[LING_WORKER_RISC] = g;
         FENCE();

@@ -83,40 +83,6 @@ static_assert(sizeof(KdaHeadPack) == 2064u, "KdaHeadPack must be 2064 B (16B ali
     out->beta = ds_math::fast_sigmoid(b_logit);
 }
 
-[[gnu::noinline, gnu::optimize("O2")]] static void kda_slice_pass1_o2(
-    float *__restrict__ S_slice, const float *__restrict__ alpha_slice, const float *__restrict__ k_slice,
-    uint32_t k_rows, float *__restrict__ v_hat_part) {
-    constexpr uint32_t D = LING_FW_KDA_HEAD_DIM;
-    for (uint32_t v = 0u; v < D; ++v) v_hat_part[v] = 0.0f;
-    for (uint32_t k = 0u; k < k_rows; ++k) {
-        const float ak = alpha_slice[k];
-        const float kk = k_slice[k];
-        float *Sk = S_slice + k * D;
-        for (uint32_t v = 0u; v < D; ++v) {
-            const float sv = Sk[v] * ak;
-            Sk[v] = sv;
-            v_hat_part[v] += kk * sv;
-        }
-    }
-}
-
-[[gnu::noinline, gnu::optimize("O2")]] static void kda_slice_pass2_o2(
-    float *__restrict__ S_slice, const float *__restrict__ k_slice, const float *__restrict__ q_slice,
-    const float *__restrict__ delta, float beta, uint32_t k_rows, float *__restrict__ o_part) {
-    constexpr uint32_t D = LING_FW_KDA_HEAD_DIM;
-    for (uint32_t v = 0u; v < D; ++v) o_part[v] = 0.0f;
-    for (uint32_t k = 0u; k < k_rows; ++k) {
-        const float bk = beta * k_slice[k];
-        const float qk = q_slice[k];
-        float *Sk = S_slice + k * D;
-        for (uint32_t v = 0u; v < D; ++v) {
-            const float sv = Sk[v] + bk * delta[v];
-            Sk[v] = sv;
-            o_part[v] += qk * sv;
-        }
-    }
-}
-
 [[gnu::noinline, gnu::optimize("O2")]] static void kda_sum4_norm_gate_o2(
     const float *o_parts, const float *g_out_h, const float *o_norm_w, uint16_t *out_bf16) {
     constexpr uint32_t D = LING_FW_KDA_HEAD_DIM;
@@ -134,66 +100,52 @@ static_assert(sizeof(KdaHeadPack) == 2064u, "KdaHeadPack must be 2064 B (16B ali
     }
 }
 
+// 4-RISC shared-L1 KDA Pass 1 & Pass 2 dispatchers (0-ULP bit-exact vs single-RISC!).
+[[gnu::noinline, gnu::optimize("Os")]] static void kda_slice_pass1_4r(
+    uint32_t s_l1, uint32_t alpha_l1, uint32_t k_l1, uint32_t k_rows, uint32_t v_hat_l1) {
+    volatile Ling5RiscTaskDesc &td = task_desc();
+    td.p0 = s_l1;
+    td.p1 = alpha_l1;
+    td.p2 = k_l1;
+    td.p3 = v_hat_l1;
+    td.n0 = k_rows;
+    FENCE();
+    run_5r_task(LING_WCMD_KDA_PASS1);
+}
+
+[[gnu::noinline, gnu::optimize("Os")]] static void kda_slice_pass2_4r(
+    uint32_t s_l1, uint32_t k_l1, uint32_t q_l1, uint32_t delta_l1, float beta, uint32_t k_rows, uint32_t o_l1) {
+    volatile Ling5RiscTaskDesc &td = task_desc();
+    td.p0 = s_l1;
+    td.p1 = k_l1;
+    td.p2 = q_l1;
+    td.p3 = delta_l1;
+    td.p4 = o_l1;
+    td.n0 = k_rows;
+    uint32_t bb = 0u;
+    memcpy(&bb, &beta, 4u);
+    td.f0_bits = bb;
+    FENCE();
+    run_5r_task(LING_WCMD_KDA_PASS2);
+}
+
 [[gnu::noinline, gnu::optimize("O2")]] static void kda_head_recurrence_o2(
     float *S, float *q_h, float *k_h, const float *v_h, const float *f_h, const float *g_out_h,
     float b_logit, float exp_A, const float *dt_bias_h, const float *o_norm_w, uint16_t *out_bf16) {
     constexpr uint32_t D = LING_FW_KDA_HEAD_DIM;
-    constexpr float kInvSqrtD = 0.08838834764831845f; // 1 / sqrt(128)
-
-    // 1. Per-head L2-norm on q and k (+ scale 1/sqrt(128) on q)
-    float q_sq = 0.0f, k_sq = 0.0f;
-    for (uint32_t i = 0u; i < D; ++i) {
-        q_sq += q_h[i] * q_h[i];
-        k_sq += k_h[i] * k_h[i];
-    }
-    const float q_inv = ds_math::fast_rsqrt(q_sq + 1.0e-6f) * kInvSqrtD;
-    const float k_inv = ds_math::fast_rsqrt(k_sq + 1.0e-6f);
-    for (uint32_t i = 0u; i < D; ++i) {
-        q_h[i] *= q_inv;
-        k_h[i] *= k_inv;
-    }
-
-    // 2. Lower-bounded safe gate: alpha[k] = exp(-5.0 * sigmoid(exp_A * (f[k] + dt_bias[k]))), beta = sigmoid(b)
-    float alpha[D];
-    for (uint32_t i = 0u; i < D; ++i) {
-        const float lg = -5.0f * ds_math::fast_sigmoid(exp_A * (f_h[i] + dt_bias_h[i]));
-        alpha[i] = ds_math::fast_exp(lg);
-    }
-    const float beta = ds_math::fast_sigmoid(b_logit);
-
-    // 3. Pass 1: S[k, v] *= alpha[k], v_hat[v] = sum_k k[k] * S[k, v]
-    float v_hat[D];
-    for (uint32_t v = 0u; v < D; ++v) v_hat[v] = 0.0f;
-    for (uint32_t k = 0u; k < D; ++k) {
-        const float ak = alpha[k];
-        const float kk = k_h[k];
-        float *Sk = S + k * D;
-        for (uint32_t v = 0u; v < D; ++v) {
-            const float sv = Sk[v] * ak;
-            Sk[v] = sv;
-            v_hat[v] += kk * sv;
-        }
-    }
-
-    // 4. Pass 2: delta[v] = v[v] - v_hat[v]; S[k, v] += (beta * k[k]) * delta[v]; o[v] = sum_k q[k] * S[k, v]
-    float delta[D];
-    float o_h[D];
-    for (uint32_t v = 0u; v < D; ++v) {
-        delta[v] = v_h[v] - v_hat[v];
-        o_h[v] = 0.0f;
-    }
-    for (uint32_t k = 0u; k < D; ++k) {
-        const float bk = beta * k_h[k];
-        const float qk = q_h[k];
-        float *Sk = S + k * D;
-        for (uint32_t v = 0u; v < D; ++v) {
-            const float sv = Sk[v] + bk * delta[v];
-            Sk[v] = sv;
-            o_h[v] += qk * sv;
-        }
-    }
-
-    // 5. FusedRMSNormGated(o_h, g_out_h, activation='sigmoid', eps=1e-6) -> BF16
+    // Stage vectors in shared L1 (LING_L1_OUT_RING_ADDR) so all 4 RISCs run identical 4-RISC path even on nc<64!
+    auto *hp = (KdaHeadPack *)LING_L1_OUT_RING_ADDR;
+    auto *v_hat = (float *)(LING_L1_OUT_RING_ADDR + 0x1000u);
+    auto *delta = (float *)(LING_L1_OUT_RING_ADDR + 0x1400u);
+    auto *o_h = (float *)(LING_L1_OUT_RING_ADDR + 0x1800u);
+    kda_prep_head_o2(q_h, k_h, v_h, f_h, b_logit, exp_A, dt_bias_h, hp);
+    FENCE();
+    kda_slice_pass1_4r((uint32_t)(uintptr_t)S, (uint32_t)(uintptr_t)hp->alpha, (uint32_t)(uintptr_t)hp->k_norm, D,
+                       (uint32_t)(uintptr_t)v_hat);
+    for (uint32_t v = 0u; v < D; ++v) delta[v] = hp->v_conv[v] - v_hat[v];
+    FENCE();
+    kda_slice_pass2_4r((uint32_t)(uintptr_t)S, (uint32_t)(uintptr_t)hp->k_norm, (uint32_t)(uintptr_t)hp->q_norm,
+                       (uint32_t)(uintptr_t)delta, hp->beta, D, (uint32_t)(uintptr_t)o_h);
     float o_sq = 0.0f;
     for (uint32_t v = 0u; v < D; ++v) o_sq += o_h[v] * o_h[v];
     const float o_inv = ds_math::fast_rsqrt(o_sq * (1.0f / float(D)) + 1.0e-6f);
@@ -329,8 +281,8 @@ static_assert(sizeof(KdaHeadPack) == 2064u, "KdaHeadPack must be 2064 B (16B ali
             const uint32_t st_addr = ld.kda_state_addr + (h >> 3) * 65536u + g * 16384u;
             noc0_read_sync(c.dram_noc0[st_ch], st_addr, LING_L1_SCRATCH_ADDR, 16384u);
             const auto *hp = (const KdaHeadPack *)kKdaPackAddr;
-            auto *vh_p = (float *)(kKdaVhatBase + g * 512u);
-            kda_slice_pass1_o2((float *)LING_L1_SCRATCH_ADDR, hp->alpha + k0, hp->k_norm + k0, 32u, vh_p);
+            kda_slice_pass1_4r(LING_L1_SCRATCH_ADDR, (uint32_t)(uintptr_t)(hp->alpha + k0),
+                               (uint32_t)(uintptr_t)(hp->k_norm + k0), 32u, kKdaVhatBase + g * 512u);
             FENCE();
             if (g > 0u) {
                 noc0_write_sync(c.all_coords[h], kKdaVhatBase + g * 512u, kKdaVhatBase + g * 512u, 512u);
@@ -364,9 +316,9 @@ static_assert(sizeof(KdaHeadPack) == 2064u, "KdaHeadPack must be 2064 B (16B ali
             const uint32_t st_ch = h & 7u;
             const uint32_t st_addr = ld.kda_state_addr + (h >> 3) * 65536u + g * 16384u;
             const auto *hp = (const KdaHeadPack *)kKdaPackAddr;
-            auto *op = (float *)(kKdaOutPBase + g * 512u);
-            kda_slice_pass2_o2((float *)LING_L1_SCRATCH_ADDR, hp->k_norm + k0, hp->q_norm + k0,
-                               (const float *)kKdaDeltaAddr, hp->beta, 32u, op);
+            kda_slice_pass2_4r(LING_L1_SCRATCH_ADDR, (uint32_t)(uintptr_t)(hp->k_norm + k0),
+                               (uint32_t)(uintptr_t)(hp->q_norm + k0), kKdaDeltaAddr, hp->beta, 32u,
+                               kKdaOutPBase + g * 512u);
             FENCE();
             noc0_write_sync(c.dram_noc0[st_ch], st_addr, LING_L1_SCRATCH_ADDR, 16384u);
             if (g > 0u) {

@@ -491,7 +491,7 @@ def rules(ctx):
 
     add_fw_bin_inc(
         'brisc_ling_dec',
-        ['src/brisc_entry.S', 'src/brisc_ling_dec.cpp', 'src/brisc_nc_dec.ld'],
+        ['src/brisc_entry.S', 'src/brisc_ling_dec.cpp', 'src/ling_5risc_kernels.h', 'src/brisc_nc_dec.ld'],
         [sfpi_gxx, *sfpi_opts, '-Isrc', '-MMD', '-MF', '_out/brisc_ling_dec.d', '-nostdlib',
          '-Wl,-T,src/brisc_nc_dec.ld', '-Wl,--no-warn-rwx-segments',
          '-o', '_out/brisc_ling_dec.elf', 'src/brisc_entry.S', 'src/brisc_ling_dec.cpp'],
@@ -507,7 +507,7 @@ def rules(ctx):
         ling_fw_incs.append(f'_out/{w_name}.inc')
         add_fw_bin_inc(
             w_name,
-            ['src/worker_5r_entry.S', 'src/worker_ling_dec.cpp', 'src/worker_5r_dec.ld'],
+            ['src/worker_5r_entry.S', 'src/worker_ling_dec.cpp', 'src/ling_5risc_kernels.h', 'src/worker_5r_dec.ld'],
             [sfpi_gxx, *sfpi_opts, '-Isrc', f'-DLING_WORKER_RISC={risc_id}',
              f'-DWORKER_5R_STACK_TOP={stack_top}', '-MMD', '-MF', f'_out/{w_name}.d',
              '-nostdlib', '-Wl,-T,src/worker_5r_dec.ld', f'-Wl,--defsym=WORKER_5R_BASE={base_addr}',

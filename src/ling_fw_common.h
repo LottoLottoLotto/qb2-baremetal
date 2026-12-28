@@ -68,6 +68,12 @@
 // Worker opcodes (NCRISC/TRISC0/1/2)
 #define LING_WCMD_NOP        0u
 #define LING_WCMD_MVMUL      1u
+#define LING_WCMD_KDA_PASS1  2u
+#define LING_WCMD_KDA_PASS2  3u
+#define LING_WCMD_CSA_WKC    4u
+#define LING_WCMD_CSA_WVC    5u
+#define LING_WCMD_CSA_ATTN   6u
+#define LING_WCMD_CSA_IDX    7u
 #define LING_WCMD_STOP       0xFFFFu
 
 #define LING_RISC_NCRISC     1u
@@ -177,6 +183,32 @@ struct alignas(64) LingMvmulDesc {
     uint32_t _pad[2];
 };
 static_assert(sizeof(LingMvmulDesc) == 64u, "LingMvmulDesc must be 64 B");
+
+// Overlaid at LING_L1_MVMUL_DESC_ADDR when cmd in [LING_WCMD_KDA_PASS1 .. LING_WCMD_CSA_IDX].
+struct alignas(64) Ling5RiscTaskDesc {
+    uint32_t p0;
+    uint32_t p1;
+    uint32_t p2;
+    uint32_t p3;
+    uint32_t p4;
+    uint32_t p5;
+    uint32_t n0;
+    uint32_t n1;
+    uint32_t n2;
+    uint32_t n3;
+    uint32_t f0_bits;
+    uint32_t flags;
+    uint32_t _pad[4];
+};
+static_assert(sizeof(Ling5RiscTaskDesc) == 64u, "Ling5RiscTaskDesc must be 64 B");
+
+struct alignas(16) LingCsaPartial {
+    float m_max;
+    float l_sum;
+    uint32_t _pad[2];
+    float ctx[LING_FW_KV_LORA];
+};
+static_assert(sizeof(LingCsaPartial) == 2064u, "LingCsaPartial must be 2064 B (16B aligned)");
 
 // Per-layer DRAM address descriptor (256 B exact).
 // For KDA layers, fields kda_* are populated; for CSA layers, fields csa_* are populated.

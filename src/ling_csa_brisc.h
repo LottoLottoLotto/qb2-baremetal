@@ -109,130 +109,41 @@ constexpr uint32_t kCsaL1Step3Out = LING_L1_ACT_ADDR + 0x3C000u; // 1,216 B [0x3
     }
 }
 
-// Sliced paired-BF16 Q absorption: q_slice[d_rows] @ w_kc_slice[d_rows, 512] -> q_abs_part[512]
-[[gnu::noinline, gnu::optimize("O2")]] static void csa_absorb_q_slice_o2(
-    const float *__restrict__ q_slice, const uint16_t *__restrict__ w_kc_slice, uint32_t d_rows,
-    float *__restrict__ q_abs_part512) {
-    constexpr uint32_t kHi = 0xFFFF0000u;
-    for (uint32_t r = 0u; r < LING_FW_KV_LORA; ++r) q_abs_part512[r] = 0.0f;
-    for (uint32_t d = 0u; d < d_rows; ++d) {
-        const float qd = q_slice[d];
-        const auto *w32 = (const uint32_t *)(w_kc_slice + d * LING_FW_KV_LORA);
-        for (uint32_t i = 0u; i < (LING_FW_KV_LORA >> 1u); i += 2u) {
-            const uint32_t w0 = w32[i + 0u];
-            const uint32_t w1 = w32[i + 1u];
-            const uint32_t r = i << 1u;
-            q_abs_part512[r + 0u] += qd * ds_math::u2f(w0 << 16);
-            q_abs_part512[r + 1u] += qd * ds_math::u2f(w0 & kHi);
-            q_abs_part512[r + 2u] += qd * ds_math::u2f(w1 << 16);
-            q_abs_part512[r + 3u] += qd * ds_math::u2f(w1 & kHi);
-        }
-    }
+using CsaPartial = LingCsaPartial;
+
+// 4-RISC shared-L1 CSA w_kc & w_vc dispatchers (0-ULP bit-exact vs single-RISC!).
+[[gnu::noinline, gnu::optimize("Os")]] static void csa_absorb_q_4r(
+    uint32_t q_base_l1, uint32_t q_stride_f, uint32_t w_kc_l1, uint32_t d_rows,
+    uint32_t out_base_l1, uint32_t out_stride_f, uint32_t m_rows) {
+    volatile Ling5RiscTaskDesc &td = task_desc();
+    td.p0 = q_base_l1;
+    td.p1 = w_kc_l1;
+    td.p2 = out_base_l1;
+    td.n0 = d_rows;
+    td.n1 = q_stride_f;
+    td.n2 = out_stride_f;
+    td.n3 = m_rows;
+    FENCE();
+    run_5r_task(LING_WCMD_CSA_WKC);
 }
 
-// Sliced paired-BF16 V projection: ctx_slice[r_rows] @ w_vc_slice[r_rows, 128] -> out_part[128]
-[[gnu::noinline, gnu::optimize("O2")]] static void csa_project_v_slice_o2(
-    const float *__restrict__ ctx_slice, const uint16_t *__restrict__ w_vc_slice, uint32_t r_rows,
-    float *__restrict__ out_part128) {
-    constexpr uint32_t kHi = 0xFFFF0000u;
-    for (uint32_t d = 0u; d < LING_FW_QK_NOPE; ++d) out_part128[d] = 0.0f;
-    for (uint32_t r = 0u; r < r_rows; ++r) {
-        const float cr = ctx_slice[r];
-        const auto *w32 = (const uint32_t *)(w_vc_slice + r * LING_FW_QK_NOPE);
-        for (uint32_t i = 0u; i < (LING_FW_QK_NOPE >> 1u); i += 2u) {
-            const uint32_t w0 = w32[i + 0u];
-            const uint32_t w1 = w32[i + 1u];
-            const uint32_t d = i << 1u;
-            out_part128[d + 0u] += cr * ds_math::u2f(w0 << 16);
-            out_part128[d + 1u] += cr * ds_math::u2f(w0 & kHi);
-            out_part128[d + 2u] += cr * ds_math::u2f(w1 << 16);
-            out_part128[d + 3u] += cr * ds_math::u2f(w1 & kHi);
-        }
-    }
+[[gnu::noinline, gnu::optimize("Os")]] static void csa_project_v_4r(
+    uint32_t ctx_base_l1, uint32_t ctx_stride_f, uint32_t w_vc_l1, uint32_t r_rows,
+    uint32_t out_base_l1, uint32_t out_stride_f, uint32_t m_rows) {
+    volatile Ling5RiscTaskDesc &td = task_desc();
+    td.p0 = ctx_base_l1;
+    td.p1 = w_vc_l1;
+    td.p2 = out_base_l1;
+    td.n0 = r_rows;
+    td.n1 = ctx_stride_f;
+    td.n2 = out_stride_f;
+    td.n3 = m_rows;
+    FENCE();
+    run_5r_task(LING_WCMD_CSA_WVC);
 }
 
-[[gnu::noinline, gnu::optimize("O2")]] static float csa_idx_score_blk_o2(
-    const float *q_idx_32x128, const float *w_idx32, const uint16_t *k_blk_128) {
-    float kf[128];
-    for (uint32_t d = 0u; d < 128u; ++d) kf[d] = ds_math::bf16_to_f32(k_blk_128[d]);
-    float total = 0.0f;
-    for (uint32_t h = 0u; h < LING_FW_IDX_HEADS; ++h) {
-        const float *qh = q_idx_32x128 + h * 128u;
-        float dot = 0.0f;
-        for (uint32_t d = 0u; d < 128u; ++d) dot += qh[d] * kf[d];
-        if (dot > 0.0f) total += dot * w_idx32[h];
-    }
-    return total;
-}
-
-struct alignas(16) CsaPartial {
-    float m_max;
-    float l_sum;
-    uint32_t _pad[2];
-    float ctx[LING_FW_KV_LORA];
-};
-static_assert(sizeof(CsaPartial) == 2064u, "CsaPartial must be 2064 B (16B aligned)");
-
-// Hot -O2 paired-BF16 inner online-softmax loop over `sub` KV rows in L1 scratch (16B aligned).
-[[gnu::noinline, gnu::optimize("O2")]] static void csa_online_softmax_batch_o2(
-    const float *__restrict__ q_abs, const float *__restrict__ q_rot, const uint16_t *__restrict__ kv_batch,
-    uint32_t sub, float &m_max, float &l_sum, float *__restrict__ ctx) {
-    constexpr float kAttnScale = 0.07216878364870323f; // 1 / sqrt(192)
-    constexpr uint32_t kHi = 0xFFFF0000u;
-    for (uint32_t j = 0u; j < sub; ++j) {
-        const auto *kv32 = (const uint32_t *)(kv_batch + j * LING_FW_CSA_KV_DIM);
-        float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
-        for (uint32_t i = 0u; i < (LING_FW_KV_LORA >> 1u); i += 4u) {
-            const uint32_t w0 = kv32[i + 0u], w1 = kv32[i + 1u];
-            const uint32_t w2 = kv32[i + 2u], w3 = kv32[i + 3u];
-            const uint32_t r = i << 1u;
-            d0 += q_abs[r + 0u] * ds_math::u2f(w0 << 16) + q_abs[r + 1u] * ds_math::u2f(w0 & kHi);
-            d1 += q_abs[r + 2u] * ds_math::u2f(w1 << 16) + q_abs[r + 3u] * ds_math::u2f(w1 & kHi);
-            d2 += q_abs[r + 4u] * ds_math::u2f(w2 << 16) + q_abs[r + 5u] * ds_math::u2f(w2 & kHi);
-            d3 += q_abs[r + 6u] * ds_math::u2f(w3 << 16) + q_abs[r + 7u] * ds_math::u2f(w3 & kHi);
-        }
-        const uint32_t *kr32 = kv32 + (LING_FW_KV_LORA >> 1u);
-        for (uint32_t i = 0u; i < (LING_FW_QK_ROPE >> 1u); i += 4u) {
-            const uint32_t w0 = kr32[i + 0u], w1 = kr32[i + 1u];
-            const uint32_t w2 = kr32[i + 2u], w3 = kr32[i + 3u];
-            const uint32_t r = i << 1u;
-            d0 += q_rot[r + 0u] * ds_math::u2f(w0 << 16) + q_rot[r + 1u] * ds_math::u2f(w0 & kHi);
-            d1 += q_rot[r + 2u] * ds_math::u2f(w1 << 16) + q_rot[r + 3u] * ds_math::u2f(w1 & kHi);
-            d2 += q_rot[r + 4u] * ds_math::u2f(w2 << 16) + q_rot[r + 5u] * ds_math::u2f(w2 & kHi);
-            d3 += q_rot[r + 6u] * ds_math::u2f(w3 << 16) + q_rot[r + 7u] * ds_math::u2f(w3 & kHi);
-        }
-        const float logit = ((d0 + d1) + (d2 + d3)) * kAttnScale;
-        if (logit > m_max) {
-            const float corr = (l_sum > 0.0f) ? ds_math::fast_exp(m_max - logit) : 0.0f;
-            m_max = logit;
-            l_sum = l_sum * corr + 1.0f;
-            for (uint32_t i = 0u; i < (LING_FW_KV_LORA >> 1u); i += 2u) {
-                const uint32_t w0 = kv32[i + 0u];
-                const uint32_t w1 = kv32[i + 1u];
-                const uint32_t r = i << 1u;
-                ctx[r + 0u] = ctx[r + 0u] * corr + ds_math::u2f(w0 << 16);
-                ctx[r + 1u] = ctx[r + 1u] * corr + ds_math::u2f(w0 & kHi);
-                ctx[r + 2u] = ctx[r + 2u] * corr + ds_math::u2f(w1 << 16);
-                ctx[r + 3u] = ctx[r + 3u] * corr + ds_math::u2f(w1 & kHi);
-            }
-        } else {
-            const float p = ds_math::fast_exp(logit - m_max);
-            l_sum += p;
-            for (uint32_t i = 0u; i < (LING_FW_KV_LORA >> 1u); i += 2u) {
-                const uint32_t w0 = kv32[i + 0u];
-                const uint32_t w1 = kv32[i + 1u];
-                const uint32_t r = i << 1u;
-                ctx[r + 0u] += p * ds_math::u2f(w0 << 16);
-                ctx[r + 1u] += p * ds_math::u2f(w0 & kHi);
-                ctx[r + 2u] += p * ds_math::u2f(w1 << 16);
-                ctx[r + 3u] += p * ds_math::u2f(w1 & kHi);
-            }
-        }
-    }
-}
-
-[[gnu::noinline, gnu::optimize("O2")]] static void csa_merge_partials_o2(
-    const CsaPartial *parts, uint32_t ng, float *ctx_out) {
+[[gnu::noinline, gnu::optimize("O2")]] static void csa_merge_partials_unnorm_o2(
+    const CsaPartial *parts, uint32_t ng, float &m_out, float &l_out, float *ctx_out) {
     float m_all = -1.0e30f;
     for (uint32_t g = 0u; g < ng; ++g) {
         if (parts[g].l_sum > 0.0f && parts[g].m_max > m_all) m_all = parts[g].m_max;
@@ -248,13 +159,19 @@ static_assert(sizeof(CsaPartial) == 2064u, "CsaPartial must be 2064 B (16B align
             ctx_out[r] += cg[r] * w;
         }
     }
+    m_out = m_all;
+    l_out = l_all;
+}
+
+[[gnu::noinline, gnu::optimize("O2")]] static void csa_merge_partials_o2(
+    const CsaPartial *parts, uint32_t ng, float *ctx_out) {
+    float m_all = -1.0e30f, l_all = 0.0f;
+    csa_merge_partials_unnorm_o2(parts, ng, m_all, l_all, ctx_out);
     const float inv_l = (l_all > 0.0f) ? ds_math::fast_rcp(l_all) : 0.0f;
     for (uint32_t r = 0u; r < LING_FW_KV_LORA; ++r) ctx_out[r] *= inv_l;
 }
 
-// Double-buffered 6-token ping-pong KV cache reader + online softmax (<= 6 in-flight NOC0 reads < 8 NIU limit!).
-// Overlaps GDDR6 DRAM reads of next 6 tokens 100% with csa_online_softmax_batch_o2 compute on current 6 tokens,
-// preserving exact sequential token order (IEEE-754 bit-exact vs non-overlapped!).
+// Double-buffered 6-token ping-pong KV cache reader + online softmax (used for tiny n < 10 slices).
 [[gnu::noinline, gnu::optimize("Os")]] static void csa_attend_range_pingpong(
     const volatile LingDecodeConfig &c, const volatile LingLayerDesc &ld, const uint32_t *sel_toks,
     uint32_t t_beg, uint32_t t_end, const float *q_abs, const float *q_rot, uint32_t pp_base,
@@ -290,12 +207,75 @@ static_assert(sizeof(CsaPartial) == 2064u, "CsaPartial must be 2064 B (16B align
                 ++rd_target;
             }
         }
-        csa_online_softmax_batch_o2(q_abs, q_rot, (const uint16_t *)(pp_base + cur * 0x2000u), sub_cur,
-                                    m_max, l_sum, ctx);
+        ling_5r::csa_online_softmax_batch_o2(q_abs, q_rot, (const uint16_t *)(pp_base + cur * 0x2000u), sub_cur,
+                                             m_max, l_sum, ctx);
         i0 = next_i0;
         sub_cur = sub_nxt;
         cur = nxt;
     }
+}
+
+// 5-RISC (BRISC + NCRISC + TRISC0..2) Overlapped Streaming Online Softmax!
+// Uses LING_L1_W_RING_ADDR (320 KiB, holds W <= 256 KV rows = 288 KiB) & LING_L1_OUT_RING_ADDR (5 x CsaPartial).
+// Identical call in both M=1 and M=2..8 -> 100% IEEE-754 bit-exact (max_diff_vs_M1 == 0.0f)!
+[[gnu::noinline, gnu::optimize("Os")]] static void csa_attend_range_5risc(
+    const volatile LingDecodeConfig &c, const volatile LingLayerDesc &ld, const uint32_t *sel_toks,
+    uint32_t t_beg, uint32_t t_end, const float *q_abs, const float *q_rot, uint32_t pp_base,
+    float &m_max, float &l_sum, float *ctx) {
+    if (t_beg >= t_end) return;
+    const uint32_t total = t_end - t_beg;
+    if (total < 10u) {
+        csa_attend_range_pingpong(c, ld, sel_toks, t_beg, t_end, q_abs, q_rot, pp_base, m_max, l_sum, ctx);
+        return;
+    }
+    constexpr uint32_t kWin = 256u; // 256 * 1,152 B = 294,912 B <= 320 KiB LING_L1_W_RING_ADDR
+    constexpr uint32_t kBurst = 6u; // Strictly <= 6 < 8 NIU in-flight reads (Hard Law #1)
+    constexpr uint32_t kRowB = LING_FW_CSA_KV_DIM * 2u;
+    const uint32_t vc = c.core_rank & 3u;
+
+    auto *lparts = (CsaPartial *)LING_L1_OUT_RING_ADDR;
+    for (uint32_t r = 0u; r < 5u; ++r) {
+        lparts[r].m_max = -1.0e30f;
+        lparts[r].l_sum = 0.0f;
+        for (uint32_t k = 0u; k < LING_FW_KV_LORA; ++k) lparts[r].ctx[k] = 0.0f;
+    }
+    FENCE();
+
+    for (uint32_t w0 = t_beg; w0 < t_end; w0 += kWin) {
+        const uint32_t W = ((t_end - w0) > kWin) ? kWin : (t_end - w0);
+        const uint32_t sub_c = (W + 4u) / 5u;
+
+        volatile Ling5RiscTaskDesc &td = task_desc();
+        td.p0 = (uint32_t)(uintptr_t)q_abs;
+        td.p1 = (uint32_t)(uintptr_t)q_rot;
+        td.p2 = LING_L1_W_RING_ADDR;
+        td.p3 = LING_L1_OUT_RING_ADDR;
+        td.n0 = W;
+        td.n1 = sub_c;
+        wmb().w_ready = 0u;
+        FENCE();
+        const uint32_t seq = start_5r_workers(LING_WCMD_CSA_ATTN);
+
+        // BRISC streams all W KV rows in 6-row bursts, advancing wmb().w_ready so workers 1..4 compute overlapped!
+        for (uint32_t j0 = 0u; j0 < W; j0 += kBurst) {
+            const uint32_t bn = ((W - j0) > kBurst) ? kBurst : (W - j0);
+            uint32_t rd_target = PHYS_RD32(kNoc0RdResp);
+            for (uint32_t b = 0u; b < bn; ++b) {
+                const uint32_t tok = sel_toks[w0 + j0 + b];
+                noc0_read_raw(c.dram_noc0[tok & 7u], ld.csa_kv_cache_addr + (tok >> 3u) * kRowB,
+                              LING_L1_W_RING_ADDR + (j0 + b) * kRowB, kRowB, 0u, vc);
+                ++rd_target;
+            }
+            while ((int32_t)(PHYS_RD32(kNoc0RdResp) - rd_target) < 0 || !noc_id_idle(kNoc0, 0u)) {}
+            FENCE();
+            wmb().w_ready = j0 + bn;
+            FENCE();
+        }
+        // BRISC runs its own r_id=0 slice [0 .. sub_c) while workers 1..4 finish theirs!
+        ling_5r::csa_attn_5r_slice(td, wmb(), 0u);
+        wait_5r_workers(seq);
+    }
+    csa_merge_partials_unnorm_o2(lparts, 5u, m_max, l_sum, ctx);
 }
 
 [[gnu::noinline, gnu::optimize("Os")]] static void ling_run_csa_layer(uint32_t layer_idx, uint32_t pos) {
@@ -474,23 +454,50 @@ static_assert(sizeof(CsaPartial) == 2064u, "CsaPartial must be 2064 B (16B align
         sync_chip();
 
         const uint32_t n_blks = total_toks >> 2;
-        const auto *qi = (const float *)kCsaL1QIdx;
-        const auto *wp = (const float *)kCsaL1IdxWp;
-        auto *scores = (float *)kCsaL1BlkScr;
-        for (uint32_t blk = rank; blk < n_blks; blk += nc) {
-            noc0_read_sync(c.dram_noc0[blk & 7u], ld.csa_idx_blk_addr + (blk >> 3) * (LING_FW_IDX_DIM * 2u),
-                           LING_L1_SCRATCH_ADDR, LING_FW_IDX_DIM * 2u);
-            const float sc = csa_idx_score_blk_o2(qi, wp, (const uint16_t *)LING_L1_SCRATCH_ADDR);
-            scores[blk] = sc;
+        const uint32_t b_chunk = (n_blks + nc - 1u) / nc;
+        const uint32_t b_beg = (rank * b_chunk < n_blks) ? (rank * b_chunk) : n_blks;
+        const uint32_t b_end = (b_beg + b_chunk < n_blks) ? (b_beg + b_chunk) : n_blks;
+        if (b_beg < b_end) {
+            constexpr uint32_t kIdxWin = 64u; // 64 * 256 B = 16 KiB in LING_L1_SCRATCH_ADDR
+            for (uint32_t b0 = b_beg; b0 < b_end; b0 += kIdxWin) {
+                const uint32_t bn = ((b_end - b0) > kIdxWin) ? kIdxWin : (b_end - b0);
+                for (uint32_t j0 = 0u; j0 < bn; j0 += 6u) {
+                    const uint32_t sub = ((bn - j0) > 6u) ? 6u : (bn - j0);
+                    uint32_t rd_t = PHYS_RD32(kNoc0RdResp);
+                    for (uint32_t j = 0u; j < sub; ++j) {
+                        const uint32_t blk = b0 + j0 + j;
+                        noc0_read_raw(c.dram_noc0[blk & 7u],
+                                      ld.csa_idx_blk_addr + (blk >> 3u) * (LING_FW_IDX_DIM * 2u),
+                                      LING_L1_SCRATCH_ADDR + (j0 + j) * (LING_FW_IDX_DIM * 2u),
+                                      LING_FW_IDX_DIM * 2u, 0u, rank & 3u);
+                        ++rd_t;
+                    }
+                    while ((int32_t)(PHYS_RD32(kNoc0RdResp) - rd_t) < 0 || !noc_id_idle(kNoc0, 0u)) {}
+                }
+                FENCE();
+                volatile Ling5RiscTaskDesc &td = task_desc();
+                td.p0 = LING_L1_SCRATCH_ADDR;
+                td.p1 = kCsaL1QIdx;
+                td.p2 = kCsaL1IdxWp;
+                td.p3 = kCsaL1BlkScr + b0 * 4u;
+                td.n0 = bn;
+                td.n1 = 1u;
+                td.n2 = 1u;
+                td.n3 = bn;
+                FENCE();
+                run_5r_task(LING_WCMD_CSA_IDX);
+            }
             if (rank > 0u) {
                 FENCE();
-                noc0_write_sync(c.lead_coord, kCsaL1BlkScr + blk * 4u, kCsaL1BlkScr + blk * 4u, 4u);
+                noc0_write_sync(c.lead_coord, kCsaL1BlkScr + b_beg * 4u, kCsaL1BlkScr + b_beg * 4u,
+                                (b_end - b_beg) * 4u);
             }
         }
         sync_chip();
 
         if (rank == 0u) {
             // Select top-512 blocks via simple O(n_blks) min-heap of size 512 in L1 scratch (0 stack!)
+            const auto *scores = (const float *)kCsaL1BlkScr;
             auto *heap_idx = (uint32_t *)(LING_L1_SCRATCH_ADDR + 0x28000u);
             auto *heap_val = (float *)(LING_L1_SCRATCH_ADDR + 0x28800u);
             for (uint32_t i = 0u; i < LING_FW_IDX_BUDGET; ++i) {
@@ -576,8 +583,8 @@ static_assert(sizeof(CsaPartial) == 2064u, "CsaPartial must be 2064 B (16B align
             const uint32_t h_ch = h & 7u;
             const uint32_t h_off = (h >> 3) * 131072u + g * 32768u;
             noc0_read_sync(c.dram_noc0[h_ch], ld.csa_wkc_addr + h_off, LING_L1_SCRATCH_ADDR, 32768u);
-            auto *qp = (float *)(kCsaPartBase + g * 2048u);
-            csa_absorb_q_slice_o2(qh_in + g * 32u, (const uint16_t *)LING_L1_SCRATCH_ADDR, 32u, qp);
+            csa_absorb_q_4r((uint32_t)(uintptr_t)(qh_in + g * 32u), 0u, LING_L1_SCRATCH_ADDR, 32u,
+                            kCsaPartBase + g * 2048u, 0u, 1u);
             FENCE();
             if (g > 0u) {
                 noc0_write_sync(c.all_coords[h], kCsaPartBase + g * 2048u, kCsaPartBase + g * 2048u, 2048u);
@@ -623,8 +630,8 @@ static_assert(sizeof(CsaPartial) == 2064u, "CsaPartial must be 2064 B (16B align
                 float m_max = -1.0e30f;
                 float l_sum = 0.0f;
                 for (uint32_t r = 0u; r < LING_FW_KV_LORA; ++r) part->ctx[r] = 0.0f;
-                csa_attend_range_pingpong(c, ld, sel_toks, t_beg, t_end, q_abs, q_rot, LING_L1_SCRATCH_ADDR,
-                                          m_max, l_sum, part->ctx);
+                csa_attend_range_5risc(c, ld, sel_toks, t_beg, t_end, q_abs, q_rot, LING_L1_SCRATCH_ADDR,
+                                       m_max, l_sum, part->ctx);
                 part->m_max = m_max;
                 part->l_sum = l_sum;
                 FENCE();
@@ -653,8 +660,8 @@ static_assert(sizeof(CsaPartial) == 2064u, "CsaPartial must be 2064 B (16B align
                 float m_max = -1.0e30f;
                 float l_sum = 0.0f;
                 for (uint32_t r = 0u; r < LING_FW_KV_LORA; ++r) ctx_tmp[r] = 0.0f;
-                csa_attend_range_pingpong(c, ld, sel_toks, 0u, n_sel, q_abs, q_rot, LING_L1_SCRATCH_ADDR,
-                                          m_max, l_sum, ctx_tmp);
+                csa_attend_range_5risc(c, ld, sel_toks, 0u, n_sel, q_abs, q_rot, LING_L1_SCRATCH_ADDR,
+                                       m_max, l_sum, ctx_tmp);
                 const float inv_l = (l_sum > 0.0f) ? ds_math::fast_rcp(l_sum) : 0.0f;
                 auto *ctx_out = (float *)kCsaQPackAddr;
                 for (uint32_t r = 0u; r < LING_FW_KV_LORA; ++r) ctx_out[r] = ctx_tmp[r] * inv_l;
@@ -673,9 +680,8 @@ static_assert(sizeof(CsaPartial) == 2064u, "CsaPartial must be 2064 B (16B align
             const uint32_t h_ch = h & 7u;
             const uint32_t h_off = (h >> 3) * 131072u + g * 32768u;
             noc0_read_sync(c.dram_noc0[h_ch], ld.csa_wvc_addr + h_off, LING_L1_SCRATCH_ADDR, 32768u);
-            auto *vp = (float *)(kCsaPartBase + g * 512u);
-            csa_project_v_slice_o2((const float *)kCsaQPackAddr + g * 128u, (const uint16_t *)LING_L1_SCRATCH_ADDR,
-                                   128u, vp);
+            csa_project_v_4r(kCsaQPackAddr + g * 128u * 4u, 0u, LING_L1_SCRATCH_ADDR, 128u,
+                             kCsaPartBase + g * 512u, 0u, 1u);
             FENCE();
             if (g > 0u) {
                 noc0_write_sync(c.all_coords[h], kCsaPartBase + g * 512u, kCsaPartBase + g * 512u, 512u);
@@ -703,22 +709,23 @@ static_assert(sizeof(CsaPartial) == 2064u, "CsaPartial must be 2064 B (16B align
     } else {
         for (uint32_t h = rank; h < LING_FW_CSA_HEADS_CHIP; h += nc) {
             const auto *qh_in = (const float *)kCsaL1QStates + h * LING_FW_QK_HEAD_DIM;
-            float q_rot[LING_FW_QK_ROPE];
+            auto *q_abs = (float *)(LING_L1_SCRATCH_ADDR + 0x28000u);
+            auto *q_rot = (float *)(LING_L1_SCRATCH_ADDR + 0x28800u); // Shared L1 for 5-RISC workers!
             for (uint32_t d = 0u; d < LING_FW_QK_ROPE; ++d) q_rot[d] = qh_in[LING_FW_QK_NOPE + d];
             csa_apply_interleave_rope64_o2(q_rot, cos32, sin32);
 
             const uint32_t h_ch = h & 7u;
             const uint32_t h_off = (h >> 3) * 131072u;
             noc0_read_sync(c.dram_noc0[h_ch], ld.csa_wkc_addr + h_off, LING_L1_SCRATCH_ADDR, 131072u);
-            auto *q_abs = (float *)(LING_L1_SCRATCH_ADDR + 0x28000u);
             csa_absorb_q_o2(qh_in, (const uint16_t *)LING_L1_SCRATCH_ADDR, q_abs);
 
             float m_max = -1.0e30f;
             float l_sum = 0.0f;
-            auto *ctx = (float *)(LING_L1_SCRATCH_ADDR + 0x28800u);
+            auto *ctx = (float *)(LING_L1_SCRATCH_ADDR + 0x29000u);
             for (uint32_t r = 0u; r < LING_FW_KV_LORA; ++r) ctx[r] = 0.0f;
-            csa_attend_range_pingpong(c, ld, sel_toks, 0u, n_sel, q_abs, q_rot, LING_L1_SCRATCH_ADDR,
-                                      m_max, l_sum, ctx);
+            FENCE();
+            csa_attend_range_5risc(c, ld, sel_toks, 0u, n_sel, q_abs, q_rot, LING_L1_SCRATCH_ADDR,
+                                   m_max, l_sum, ctx);
             const float inv_l = (l_sum > 0.0f) ? ds_math::fast_rcp(l_sum) : 0.0f;
             for (uint32_t r = 0u; r < LING_FW_KV_LORA; ++r) ctx[r] *= inv_l;
 
